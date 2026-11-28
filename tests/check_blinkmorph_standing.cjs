@@ -1,0 +1,15 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs');
+const {view}=require('../console-web/src/components/blinkmorph.js');
+const backend={connected:true,execution_available:true,phase:'ready',standing:{available:true,stage:'waiting_for_measured_stop',reference_frame:8303,measured_neutral:false},metrics:{published:0}};
+assert.equal(view({backend}).standing?.stage,'waiting_for_measured_stop');
+assert.equal(view({backend}).standing?.referenceFrame,8303);
+backend.standing.stage='holding';backend.standing.measured_neutral=true;
+assert.equal(view({backend}).standing?.measuredNeutral,true);
+assert.equal(view({backend:{...backend,connected:false}}).standing?.measuredNeutral,false);
+assert.equal(view({backend:{...backend,runtime_read_only:true}}).standing?.measuredNeutral,false);
+assert.equal(view({backend:{connected:true}}).standing?.available,false);
+const html=fs.readFileSync('console-web/src/blinkmorph.html','utf8');
+for(const id of ['stand-up','stop-and-stand'])assert.match(html,new RegExp('id="'+id+'" disabled'));
+assert.match(html,/停止并回中立/);assert.match(html,/Controller/);assert.match(html,/播放动作/);assert.match(html,/失能/);
+console.log('Standing controls expose pose provenance and never retain stale neutral confirmation');

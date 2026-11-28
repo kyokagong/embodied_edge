@@ -1,0 +1,254 @@
+# 设计示例，不能交给现有脚本执行；其中 profiles/bundles/providers 尚未实现。
+# purpose: design 强制表示草案，未来 apply 必须拒绝此值。
+apiVersion: embodied.edge/v1alpha1
+kind: DeploymentPlan
+metadata:
+  name: q1-with-pico-design
+  purpose: design
+
+hosts:
+  robot:
+    architecture: aarch64
+    supervisor: systemd
+  operator:
+    architecture: x86_64
+    supervisor: systemd
+
+robot:
+  id: q1-lab-01
+  profile: profiles/robots/q1.yaml
+  instance: profiles/instances/q1-lab-01.yaml
+  calibration: profiles/calibrations/q1-lab-01.yaml
+  controlPlacement: local
+  motionResource: whole_body
+  autoArm: false
+
+packages:
+  policy:
+    path: bundles/q1-blinkmimic
+    manifest: manifest.yaml
+    adapter: blinkmimic-q1-v2
+  scene:
+    path: profiles/scenes/lab.yaml
+  pico:
+    path: profiles/inputs/pico-three-tracker.yaml
+
+services:
+  runtime:
+    role: robot-runtime
+    host: robot
+    provider: q1-runtime-adapter
+    release: releases/q1-runtime/manifest.yaml
+    required: true
+    dependsOn: []
+    provides:
+      execute:
+        transport: unix
+        address: /run/embodied/q1-lab-01/execute.sock
+        protocol: embodied.robot.execution/v1
+        codecs: [protobuf]
+      authority:
+        transport: unix
+        address: /run/embodied/q1-lab-01/authority.sock
+        protocol: embodied.robot.authority/v1
+        codecs: [protobuf]
+      state:
+        transport: unix
+        address: /run/embodied/q1-lab-01/state.sock
+        protocol: embodied.robot.state/v1
+        codecs: [protobuf]
+    resources:
+      schedulingProfile: profiles/runtime/q1-validated.yaml
+    restart:
+      mode: on-failure
+      maxAttempts: 3
+      initialState: control_unarmed
+
+  policy:
+    role: policy-runner
+    host: robot
+    provider: native-onnx-runner
+    release: releases/policy-runner/manifest.yaml
+    required: true
+    dependsOn: [runtime]
+    package: policy
+    provides:
+      tasks:
+        transport: unix
+        address: /run/embodied/q1-lab-01/policy.sock
+        protocol: embodied.policy.tasks/v1
+        codecs: [protobuf]
+    resources:
+      inferenceThreads: 1
+      limitsProfile: profiles/runtime/policy-budget.yaml
+
+  control:
+    role: control-core
+    host: robot
+    provider: control-core
+    release: releases/control-core/manifest.yaml
+    required: true
+    dependsOn: [runtime, policy]
+    scenePackage: scene
+    provides:
+      api:
+        transport: https
+        address: https://robot.example.invalid:8443
+        protocol: embodied.control/v1
+        codecs: [json]
+        authentication: operator-session
+      events:
+        transport: wss
+        address: wss://robot.example.invalid:8443/events
+        protocol: embodied.events/v1
+        codecs: [json]
+        authentication: operator-session
+
+  console:
+    role: console-web
+    host: robot
+    provider: static-console
+    release: releases/console/manifest.yaml
+    required: true
+    dependsOn: [control]
+
+  mocap_receive:
+    role: mocap-service-receive
+    host: robot
+    provider: canonical-mocap
+    release: releases/mocap/manifest.yaml
+    required: false
+    dependsOn: []
+    inputPackage: pico
+    provides:
+      ingest:
+        transport: websocket-over-ssh
+        address: ws://127.0.0.1:8781/ingest
+        tunnel: pico_ingest
+        protocol: embodied.mocap.frame/v1
+        codecs: [json]
+        authentication: source-token
+      snapshot:
+        transport: unix
+        address: /run/embodied/q1-lab-01/mocap.sock
+        protocol: embodied.mocap.snapshot/v1
+        codecs: [json]
+    resources:
+      maxFrameBytes: 32768
+      maxQueuedFrames: 8
+      overflow: drop-oldest-and-report
+
+  mocap_capture:
+    role: mocap-service-capture
+    host: operator
+    provider: pico-xrobotoolkit-native
+    release: releases/mocap-capture/manifest.yaml
+    required: false
+    dependsOn: []
+    inputPackage: pico
+    reconnect: fresh-session
+
+connections:
+  - id: policy_feedback
+    from: policy
+    to: runtime.state
+    protocol: embodied.robot.state/v1
+    codec: protobuf
+    delivery: latest-valid
+    timingProfile: profiles/timing/q1-policy.yaml
+  - id: policy_targets
+    from: policy
+    to: runtime.execute
+    protocol: embodied.robot.execution/v1
+    codec: protobuf
+    delivery: latest-valid
+    requires: [robot_identity, active_lease, current_control_epoch, current_task_generation, fresh_observation]
+    timingProfile: profiles/timing/q1-policy.yaml
+  - id: controller_authority
+    from: control
+    to: runtime.authority
+    protocol: embodied.robot.authority/v1
+    codec: protobuf
+    delivery: bounded-rpc
+  - id: controller_state
+    from: control
+    to: runtime.state
+    protocol: embodied.robot.state/v1
+    codec: protobuf
+    delivery: latest-valid
+  - id: policy_tasks
+    from: control
+    to: policy.tasks
+    protocol: embodied.policy.tasks/v1
+    codec: protobuf
+    delivery: bounded-rpc
+  - id: console_api
+    from: console
+    to: control.api
+    protocol: embodied.control/v1
+    codec: json
+    delivery: request-idempotent
+  - id: console_events
+    from: console
+    to: control.events
+    protocol: embodied.events/v1
+    codec: json
+    delivery: bounded-events
+  - id: pico_frames
+    from: mocap_capture
+    to: mocap_receive.ingest
+    protocol: embodied.mocap.frame/v1
+    codec: json
+    delivery: latest-valid
+    optional: true
+    timingProfile: profiles/timing/pico-data.yaml
+  - id: mocap_preview
+    from: control
+    to: mocap_receive.snapshot
+    protocol: embodied.mocap.snapshot/v1
+    codec: json
+    delivery: latest-valid
+    optional: true
+
+features:
+  motion.named: enabled-if-qualified
+  motion.velocity: disabled
+  mocap.capture: enabled-if-supported
+  teleop.full_body: disabled
+  expression.play: disabled
+  speech.input: disabled
+  gamepad.input: disabled
+
+tunnels:
+  pico_ingest:
+    clientHost: operator
+    serverHost: robot
+    localBind: 127.0.0.1:18781
+    remoteBind: 127.0.0.1:8781
+    credentialRef: pico_ssh
+    reconnectStartsNewStream: true
+
+credentials:
+  operator-session:
+    source: service-managed-session
+  source-token:
+    source: local-secret-file
+    path: /etc/embodied/secrets/pico-source-token
+  pico_ssh:
+    source: local-secret-file
+    path: /etc/embodied/secrets/pico-tunnel-key
+
+lifecycle:
+  startup: dependency-order-then-contract-handshake
+  shutdown: revoke-stop-confirm-then-reverse-order
+  healthCheck: provider-manifest
+  readiness: identity-contract-feedback-and-mode
+  update: validate-stage-quiesce-switch-check
+  rollback: previous-compatible-release-control_unarmed
+  automaticMotionResume: false
+
+observability:
+  directory: /var/log/embodied/q1-lab-01
+  queuePolicy: bounded-nonblocking
+  include: [robot_id, runtime_session, control_epoch, task_id, task_generation, model_generation, request_id, stream_id]
+  quotaProfile: profiles/logging/lab.yaml

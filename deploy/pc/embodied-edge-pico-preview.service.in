@@ -1,0 +1,29 @@
+# Managed-By: embodied-edge/scripts/pico/install-pc-units.py
+[Unit]
+Description=Embodied Edge single PICO native preview and recording
+Requires=embodied-edge-pico-service.service
+After=embodied-edge-pico-service.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+WorkingDirectory=@REPOSITORY_ROOT@
+Environment=PICO_BIN_DIR=@PC_BIN_DIR@
+Environment=PICO_RUNTIME_DIR=/run/embodied-edge-pico
+Environment=PICO_RECORD_ROOT=@REPOSITORY_ROOT@/artifacts/pico/native-recordings
+RuntimeDirectory=embodied-edge-pico
+RuntimeDirectoryMode=0700
+ExecStart=@REPOSITORY_ROOT@/scripts/pico/run-managed-preview.sh
+ExecStop=/usr/bin/touch /run/embodied-edge-pico/preview.stop
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=false
+
+[Install]
+WantedBy=multi-user.target

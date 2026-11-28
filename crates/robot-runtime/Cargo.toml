@@ -1,0 +1,69 @@
+[package]
+name = "robot-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autobins = false
+
+[[example]]
+name = "execution-cycle-bench"
+path = "examples/execution-cycle-bench.rs"
+required-features = ["execution-v3"]
+
+[features]
+default = []
+execution-v3=["dep:libc","dep:sha2","edge-core/execution-v3"]
+supermimic=["dep:libc","dep:bincode","dep:hmac","dep:sha2"]
+ros2=["dep:r2r","dep:futures"]
+scheduler-probe=["dep:libc"]
+[dependencies]
+tokio={version="1",features=["rt-multi-thread","macros","signal"]}
+edge-core = { path = "../edge-core", features=["q1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+r2r = { version = "=0.9.7", optional = true }
+futures = { version = "0.3", optional = true }
+libc = { version = "0.2", optional = true }
+bincode = { version = "1.3", optional = true }
+hmac = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+rand = "0.8"
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name="q1-rt"
+path="src/bin/q1-rt.rs"
+required-features=["ros2","supermimic"]
+[[bin]]
+name="q1-air-check"
+path="src/bin/q1-air-check.rs"
+required-features=["supermimic"]
+[[bin]]
+name="q1-guard-net"
+path="src/bin/q1-guard-net.rs"
+required-features=["supermimic"]
+[[bin]]
+name="scheduler-probe"
+path="src/bin/scheduler-probe.rs"
+required-features=["scheduler-probe"]
+
+[[bin]]
+name="q1-execution-v3"
+path="src/bin/q1-execution-v3.rs"
+required-features=["execution-v3"]
+
+[[bin]]
+name="q1-sdk-inspect"
+path="src/bin/q1-sdk-inspect.rs"
+required-features=["ros2"]
+
+[[bin]]
+name="q1-sdk-server"
+path="src/bin/q1-sdk-server.rs"
+required-features=["ros2","execution-v3"]
+
+[[bin]]
+name="bumi-sdk-server"
+path="src/bin/bumi-sdk-server.rs"
+required-features=["execution-v3"]

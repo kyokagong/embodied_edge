@@ -1,0 +1,22 @@
+# Managed-By: embodied-edge/scripts/pico/install-pc-units.py
+[Unit]
+Description=Embodied Edge PICO preparation page on PC port 8771
+Wants=embodied-edge-pico-preview.service
+After=network-online.target embodied-edge-pico-preview.service
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+WorkingDirectory=@REPOSITORY_ROOT@
+Environment=PICO_BIN_DIR=@PC_BIN_DIR@
+Environment=PC_CONSOLE_IP=@PC_LISTEN_IP@
+ExecStart=@REPOSITORY_ROOT@/scripts/pico/run-managed-console.sh setup
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

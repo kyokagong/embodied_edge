@@ -1,0 +1,30 @@
+# Managed-By: embodied-edge-q1-readonly-v1
+[Unit]
+Description=Embodied Edge Q1 authenticated read-only SDK runtime
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=run
+Group=run
+WorkingDirectory=/home/run
+ExecStart=/usr/bin/python3 /usr/local/lib/embodied-edge-q1-readonly/manage.py exec
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group
+UMask=0077
+RuntimeDirectory=embodied-edge-q1-readonly
+RuntimeDirectoryMode=0700
+Environment=ROS_LOG_DIR=/run/embodied-edge-q1-readonly/ros
+TemporaryFileSystem=/run/embodied-edge-q1-readonly/ros:rw,size=16M,mode=0700,uid=1000,gid=1000
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadOnlyPaths=/home/run/embodied-edge-sdk /home/run/.config/embodied-edge
+PrivateTmp=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

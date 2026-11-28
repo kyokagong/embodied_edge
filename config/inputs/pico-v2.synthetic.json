@@ -1,0 +1,118 @@
+{
+  "calibration": {
+    "epoch": 1,
+    "hash": "43679c01fb5d9f31399d29ceb8eba137b134aa0a6701922b5e2e193097e6609b",
+    "id": "synthetic-identity-NOT-HUMAN-CALIBRATED",
+    "joints": [
+      {
+        "joint_rotation_wxyz": [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "local_offset_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "source_slot": 0
+      },
+      {
+        "joint_rotation_wxyz": [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "local_offset_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "source_slot": 7
+      },
+      {
+        "joint_rotation_wxyz": [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "local_offset_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "source_slot": 8
+      },
+      {
+        "joint_rotation_wxyz": [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "local_offset_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "source_slot": 20
+      },
+      {
+        "joint_rotation_wxyz": [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "local_offset_m": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "source_slot": 21
+      }
+    ],
+    "scale": 1.0,
+    "world_basis": [
+      [
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "world_translation_m": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "calibration_status": "synthetic_fixture",
+  "clock_offset_max_ns": 0,
+  "clock_offset_min_ns": 0,
+  "clock_valid_until_receiver_ns": 86400000000000,
+  "clock_verified": false,
+  "device_id": "NO-DEVICE-SYNTHETIC",
+  "max_age_ns": 100000000,
+  "max_skew_ns": 20000000,
+  "native_enabled": false,
+  "native_token_sha256": null,
+  "producer": "embodied-synthetic-fixture/v2",
+  "producer_verified": false,
+  "profile": "pico-anatomical-five/v2",
+  "schema": "embodied.mocap.receiver-config/v2",
+  "source_clock_id": "unverified",
+  "source_id": "pico-synthetic"
+}

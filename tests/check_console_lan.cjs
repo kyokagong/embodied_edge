@@ -1,0 +1,11 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {webcrypto}=require('node:crypto');
+const {randomId}=require('../console-web/src/components/blinkmorph.js');
+const insecureHttpCrypto={getRandomValues:array=>webcrypto.getRandomValues(array)};
+const ids=Array.from({length:100},()=>randomId(insecureHttpCrypto));
+assert.equal(new Set(ids).size,100);
+for(const id of ids)assert.match(id,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+assert.equal(randomId({randomUUID:()=> 'existing-uuid'}),'existing-uuid');
+assert.throws(()=>randomId({}),/随机|random|crypto/i);
+console.log('LAN HTTP identifiers work without randomUUID and require cryptographic randomness');

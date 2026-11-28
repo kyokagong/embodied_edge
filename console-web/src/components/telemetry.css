@@ -1,0 +1,39 @@
+.q1-telemetry{margin:24px 0;padding:22px;border:1px solid #36505b;border-radius:12px;background:#14232b;color:#dfedf1;font-size:13px;line-height:1.55;min-width:0}
+.q1-telemetry h2{margin:0 0 14px;color:#e6faf7;font-size:20px}
+.q1-telemetry p{margin:8px 0}.q1-telemetry a{color:#8fe2d8;margin-right:12px}
+.q1-telemetry-scroll{overflow:auto;margin:14px 0;border:1px solid #36505b;border-radius:6px;scrollbar-gutter:stable}
+.q1-telemetry table{width:100%;table-layout:fixed;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.q1-telemetry caption{text-align:left;background:#1c333e;color:#bfe4e3;padding:8px 10px;font-weight:600;line-height:22px}
+.q1-telemetry th,.q1-telemetry td{box-sizing:border-box;padding:5px 9px;text-align:left;border-bottom:1px solid #2b414c;height:38px;white-space:nowrap;overflow:hidden}
+.q1-telemetry thead th{background:#1c333e;color:#bfe4e3;font-size:12px;white-space:normal;height:48px}
+.q1-telemetry tbody th{font-weight:400;color:#8fe2d8}
+.q1-telemetry-value{display:block;width:100%;height:26px;line-height:26px;overflow:auto;white-space:nowrap;scrollbar-width:thin;overscroll-behavior:contain;font-variant-numeric:tabular-nums}
+.q1-telemetry td .q1-telemetry-value{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.q1-telemetry .q1-fields-table{min-width:680px}.q1-fields-table th:nth-child(odd),.q1-fields-table td:nth-child(odd){width:18%}.q1-fields-table td:nth-child(even){width:32%}
+.q1-telemetry .q1-joints-table{min-width:1450px}.q1-joints-table th:first-child{width:230px}.q1-joints-table th:not(:first-child),.q1-joints-table td{text-align:right}
+.q1-telemetry .q1-quality-table{min-width:1050px}.q1-quality-table th:first-child{width:70px}.q1-quality-table th:nth-child(5){width:220px}
+.q1-telemetry .q1-time-table{min-width:680px}.q1-time-table th:first-child{width:210px}
+.q1-telemetry .q1-imu-table{min-width:620px}.q1-imu-table th:first-child{width:190px}
+.q1-telemetry details{margin:10px 0;border:1px solid #36505b;border-radius:6px;padding:9px 12px;min-width:0}
+.q1-telemetry summary{cursor:pointer;color:#bfe4e3;line-height:24px}
+.q1-telemetry details .q1-telemetry-scroll{max-height:280px;margin-bottom:0}
+.q1-telemetry .q1-telemetry-note{color:#a8bdc7;font-size:12px}
+@media(max-width:700px){.q1-telemetry{padding:14px;margin:18px 0}.q1-telemetry h2{font-size:18px}}
+/* The shared console status tables also keep long IDs/errors from reflowing. */
+.control-data-section{margin-bottom:20px}.control-data-scroll{overflow:auto;border:1px solid #34424c;border-radius:8px;margin:12px 0;min-width:0;scrollbar-gutter:stable}
+.control-data-table{table-layout:fixed;width:100%;min-width:500px;font-variant-numeric:tabular-nums}
+.control-data-table th,.control-data-table td{height:46px;padding:6px 12px;border-bottom:1px solid #34424c;overflow:hidden}
+.control-data-table th:first-child{width:185px;color:#a9c9cc;font-weight:500}.control-data-table thead{background:#1c333e}
+.control-cell{height:32px;line-height:28px;white-space:nowrap;overflow:auto;font-variant-numeric:tabular-nums;scrollbar-width:thin;overscroll-behavior:contain}
+#message{height:56px;overflow:auto;white-space:nowrap;line-height:30px}
+#operation-message{height:auto;min-height:32px;white-space:pre-wrap;overflow-wrap:anywhere}
+.form-grid label{min-width:0}.form-grid select{width:100%;max-width:100%}
+#pico-preview{display:block;width:100%;max-width:680px;height:auto}
+.notice.status-connected{border-color:#63cdbb}.notice.status-warning{border-color:#d5ae61}.notice.status-fault{border-color:#ee8b83;color:#ffd3cd}
+.fault-panel{height:220px;overflow:auto}.fault-table{min-width:1080px}.fault-table th:first-child{width:140px}.fault-table th:nth-child(2){width:260px}.fault-table th:nth-child(3){width:280px}.fault-table th:nth-child(4){width:400px}
+.fault-table td{height:88px}.fault-table .control-cell{height:76px;line-height:22px;white-space:pre-wrap;overflow-wrap:anywhere}
+
+#temperature-blockers{white-space:pre-line;color:#ffcc93}
+
+[hidden] { display: none !important; }
+.q1-telemetry pre { max-width: 100%; overflow: auto; }

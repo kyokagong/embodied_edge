@@ -1,0 +1,67 @@
+apiVersion: embodied.edge/v1alpha1
+kind: DeploymentPlan
+metadata: {name: native-high-design, purpose: design}
+hosts:
+  robot: {architecture: aarch64, supervisor: systemd}
+robot:
+  id: second-robot-01
+  profile: profiles/robots/confirmed.yaml
+  instance: profiles/instances/lab.yaml
+  calibration: profiles/calibrations/lab.yaml
+  controlPlacement: local
+  motionResource: whole_body
+  autoArm: false
+packages: {}
+services:
+  runtime:
+    role: robot-runtime
+    host: robot
+    provider: confirmed-vendor-highlevel-runtime
+    release: releases/native/manifest.yaml
+    required: true
+    dependsOn: []
+    provides:
+      authority:
+        transport: unix
+        address: /run/embodied/second-robot-01/authority.sock
+        protocol: embodied.robot.authority/v1
+        codecs: [protobuf]
+  control:
+    role: control-core
+    host: robot
+    provider: control-core
+    release: releases/control/manifest.yaml
+    required: true
+    dependsOn: [runtime]
+    provides:
+      api:
+        transport: https
+        address: https://robot.example.invalid:8443
+        protocol: embodied.control/v1
+        codecs: [json]
+  console:
+    role: console-web
+    host: robot
+    provider: static-console
+    release: releases/console/manifest.yaml
+    required: true
+    dependsOn: [control]
+connections:
+  - {id: authority, from: control, to: runtime.authority, protocol: embodied.robot.authority/v1, codec: protobuf, delivery: bounded-rpc}
+  - {id: console, from: console, to: control.api, protocol: embodied.control/v1, codec: json, delivery: request-idempotent}
+features: {motion.named: enabled-if-qualified, teleop.full_body: disabled}
+tunnels: {}
+credentials: {}
+lifecycle:
+  startup: dependency-order-then-contract-handshake
+  shutdown: revoke-stop-confirm-then-reverse-order
+  healthCheck: provider-manifest
+  readiness: identity-contract-feedback-and-mode
+  update: validate-stage-quiesce-switch-check
+  rollback: previous-compatible-release-control_unarmed
+  automaticMotionResume: false
+observability:
+  directory: /var/log/embodied/second-robot-01
+  queuePolicy: bounded-nonblocking
+  include: [robot_id, runtime_session, control_epoch, task_generation]
+  quotaProfile: profiles/logging/lab.yaml

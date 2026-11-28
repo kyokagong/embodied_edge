@@ -1,0 +1,20 @@
+# Managed-By: embodied-edge/scripts/pico/install-pc-units.py
+[Unit]
+Description=Embodied Edge Q1 authenticated read-only runtime SSH tunnel
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+ExecStart=/usr/bin/ssh -F /dev/null -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=8 -o ServerAliveInterval=3 -o ServerAliveCountMax=3 -i @SSH_IDENTITY@ -L 127.0.0.1:9733:127.0.0.1:9733 run@192.168.54.41
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

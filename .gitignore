@@ -1,0 +1,22 @@
+/target/
+
+**/__pycache__/
+**/*.py[cod]
+/deploy/q1/supermimic/private/
+/resources/robots/q1/config/local.json
+/legacy/q1-python/.venv*/
+/legacy/q1-python/runtime/
+
+# Local generated packages, cross toolchains and supplied immutable models
+/artifacts/
+/toolchains/
+/resources/policies/q1/blinkmimic/
+/resources/policies/q1/supermimic/iter22100-onnx/
+
+/resources/policies/q1/blinkmorph/
+
+/.local/blinkmorph/
+
+/.local/q1-sdk/
+
+/resources/policies/q1/blinkmorph-split/

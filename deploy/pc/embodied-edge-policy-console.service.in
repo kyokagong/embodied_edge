@@ -1,0 +1,23 @@
+# Managed-By: embodied-edge/scripts/pico/install-pc-units.py
+[Unit]
+Description=Embodied Edge BlinkMorph policy console on PC port 8772
+Wants=embodied-edge-q1-tunnel.service embodied-edge-pico-preview.service
+After=network-online.target embodied-edge-q1-tunnel.service embodied-edge-pico-preview.service
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+WorkingDirectory=@REPOSITORY_ROOT@
+Environment=PICO_BIN_DIR=@PC_BIN_DIR@
+Environment=PC_CONSOLE_IP=@PC_LISTEN_IP@
+Environment=ORT_DYLIB_PATH=@ORT_LIBRARY@
+ExecStart=@REPOSITORY_ROOT@/scripts/pico/run-managed-console.sh policy
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

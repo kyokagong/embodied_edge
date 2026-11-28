@@ -1,0 +1,111 @@
+{
+  "schema": "embodied.vendor-provenance/v1",
+  "verified_at_utc": "2026-11-10T13:49:50.977975+00:00",
+  "repository": "https://github.com/XR-Robotics/XRoboToolkit-PC-Service",
+  "source_commit": "85bac4dbc1fd5cef42c74a160d9c30aa3491f122",
+  "release_tag": "v1.0.0",
+  "debian_version": "1.0.0.0",
+  "os": "Ubuntu 24.04",
+  "architecture": "x86_64",
+  "package": {
+    "url": "https://github.com/XR-Robotics/XRoboToolkit-PC-Service/releases/download/v1.0.0/XRoboToolkit_PC_Service_1.0.0_ubuntu_24.04_amd64.deb",
+    "github_asset_id": 283009289,
+    "size_bytes": 114806920,
+    "sha256": "bce661f0be0b8a246ceecb2e5f1675a81c26b834648dc7fdf23f8c0bfe2a5d19",
+    "github_digest_verified": true
+  },
+  "native_library": {
+    "package_path": "opt/apps/roboticsservice/SDK/x64/libPXREARobotSDK.so",
+    "source_tree_path": "RoboticsService/SDK/linux/64/libPXREARobotSDK.so",
+    "sha256": "2348e1b0bf7f05cd13d95d628f04237b6b9fc50c6008b82f9bf4b046fc9373e6",
+    "git_blob_sha1": "2d651c2e4f7bdce1f7bdf0db211ada335aff5bf4",
+    "size_bytes": 23835456,
+    "release_matches_fixed_commit_blob": true
+  },
+  "service": {
+    "package_path": "opt/apps/roboticsservice/RoboticsServiceProcess",
+    "sha256": "fe6f4963a468178e7667a103374a80b87bbdc63d2e6c2b4006f1cd9e1f6f1bbc"
+  },
+  "vendored_files": {
+    "PXREARobotSDK.h": "4665952f6505d721fadff1c442fbed7fb3d0cc97637f3f18bdb75dac838f3dae",
+    "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "THIRD_PARTY_NOTICE.txt": "dabc9f5b8df4ced86e063cd22581c0e657fc374859f3145069652d2cb081bbc7"
+  },
+  "header_source_path": "RoboticsService/PXREARobotSDK/PXREARobotSDK.h",
+  "release_header_matches_fixed_source": true,
+  "abi": {
+    "enum_size_bytes": 4,
+    "state_size_bytes": 16384,
+    "state_alignment": 1,
+    "state_device_id_bytes": 32,
+    "state_json_offset": 32,
+    "state_json_bytes": 16352,
+    "custom_message_size_bytes": 48,
+    "custom_message_data_size_offset": 32,
+    "custom_message_data_pointer_offset": 40,
+    "callback_event_values": {
+      "server_connect": 4,
+      "server_disconnect": 8,
+      "device_find": 16,
+      "device_missing": 32,
+      "device_connect": 512,
+      "state_json": 33554432,
+      "custom_message": 67108864
+    },
+    "exported_symbols": [
+      "PXREAInit",
+      "PXREADeinit",
+      "PXREADeviceControlJson",
+      "PXREASendBytesToDevice"
+    ],
+    "maximum_active_feedback_subscribers": 1
+  },
+  "producer_reference": {
+    "repository": "https://github.com/XR-Robotics/XRoboToolkit-Unity-Client",
+    "commit": "cdc53166b0bf412efae71046c6a225eb5091605f",
+    "encoder": "Assets/Scripts/TrackingData.cs",
+    "envelope": "Assets/Scripts/Network/TcpHandler.cs",
+    "reference_only_not_installed_apk": true
+  },
+  "installation": {
+    "method": "dpkg-deb --extract (local only, package hooks not executed)",
+    "relative_root": "toolchains/pico/releases/v1.0.0-ubuntu24.04-amd64",
+    "system_packages_installed": false,
+    "service_enabled": false
+  },
+  "runtime_verification": {
+    "sdk_without_service": {
+      "init": 0,
+      "callbacks": 0,
+      "deinit": 0,
+      "deinit_ms": 500
+    },
+    "sdk_with_service": {
+      "init": 0,
+      "server_connect_events": 1,
+      "state_packets": 0,
+      "deinit": 0,
+      "deinit_ms": 499
+    },
+    "service_disconnect": {
+      "server_connect_events": 1,
+      "server_disconnect_events": 1,
+      "deinit": 0,
+      "deinit_ms": 483
+    },
+    "service_tcp_listeners": [
+      "127.0.0.1:60061",
+      "*:63901"
+    ],
+    "inherited_proxy_must_be_cleared_for_child": true,
+    "headset_detected": false,
+    "body_data_verified": false,
+    "robot_actions_sent": false,
+    "test_processes_stopped": true,
+    "discovery": {
+      "tcp_port": 63901,
+      "udp_broadcast_destination_port": 29888,
+      "interval_ms": 5000
+    }
+  }
+}

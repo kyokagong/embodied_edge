@@ -1,0 +1,24 @@
+{
+  "schema": "embodied.policy.runner/v1",
+  "engine": "onnx",
+  "model_contract": "blinkmorph-v1",
+  "policy": {
+    "package": "resources/policies/q1/blinkmorph/q1-blinkmorph-20000-9482b60e0ed60743",
+    "split_models": {
+      "manifest": "resources/policies/q1/blinkmorph-split/20000-q1/manifest.json",
+      "sha256": "6eca1c3125e04efbc2f4ac6c5dac1685c1bd674366a346aaa5e3f8d718bab71d"
+    },
+    "runtime": "127.0.0.1:9733",
+    "key_file": "<实际本地凭据路径>",
+    "principal": "policy",
+    "hardware_profile": "<实际已有SDK配置标识>",
+    "environment": "hardware",
+    "pico_state": "127.0.0.1:8770",
+    "journal": "<实际策略日志命名空间>",
+    "collection": {
+      "root": "<实际Q1采集索引目录>",
+      "pc_recording": "127.0.0.1:8773",
+      "sdk_journal_directory": "<实际SDK会话日志目录>"
+    }
+  }
+}

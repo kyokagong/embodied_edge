@@ -1,0 +1,98 @@
+{
+  "training_manifest_sha256": "8e77139fa7ddfef4cb2bb7fb9977d1f0fdcad30c94778ecc16c919969253547e",
+  "source_windows_sha256": "1fcb8c17e1acecb5340edd77fa2394d5e2cb6cce303809086eb4bafdf4338da4",
+  "fps": 50,
+  "target_frame": 11446,
+  "windows": [
+    {
+      "robot": "q1",
+      "category": "lying",
+      "file": "references/q1/fallAndGetUp2_subject3__neutral_lying_016.npz",
+      "sha256": "83e8cad8c7ff4c17fa477a37df4f7fb4595d0ba6a9ee23e6d1184573c27eb07b",
+      "human_file": "references/human50/q1/fallAndGetUp2_subject3__neutral_lying_016.npz",
+      "human_sha256": "fa3a6149cf84bb2c0d7fba035ac72b7c3377d07727d647f2dc663a4b7e35614b",
+      "start_frame": 139,
+      "hold_frame": 277
+    },
+    {
+      "robot": "bumi",
+      "category": "lying",
+      "file": "references/bumi/fallAndGetUp2_subject2__neutral_lying_041.npz",
+      "sha256": "6b3c8b558da5f03a11dc953fa6d5ce8eae5223b302bc9cdc568c14356279e890",
+      "human_file": "references/human50/bumi/fallAndGetUp2_subject2__neutral_lying_041.npz",
+      "human_sha256": "0bd01ee1a141cd39a90a8df6e726a889a51ec0aa291c5fe60c07fedca2ac1022",
+      "start_frame": 324,
+      "hold_frame": 672
+    },
+    {
+      "robot": "g1",
+      "category": "lying",
+      "file": "references/g1/fallAndGetUp3_subject1__neutral_lying_116.npz",
+      "sha256": "19088fe1f7b7ad7518464df78d0a3d989275a07fcd3a67ba0708f59e4765fb84",
+      "human_file": "references/human50/g1/fallAndGetUp3_subject1__neutral_lying_116.npz",
+      "human_sha256": "093d884596569d298388a79785a37ffe84d99cec46a6965aa1e651f5454224df",
+      "start_frame": 157,
+      "hold_frame": 290
+    },
+    {
+      "robot": "q1",
+      "category": "seated",
+      "file": "references/q1/fallAndGetUp2_subject3__neutral_seated_020.npz",
+      "sha256": "cf75df2aa9b0f2c00db807d4ebe27caffbea56173369f2a9a1397c583b6b8f1e",
+      "human_file": "references/human50/q1/fallAndGetUp2_subject3__neutral_seated_020.npz",
+      "human_sha256": "7b3100ce121d819f5dbb09fe00c699da75c2fcfdf038e45dff41e7c034ad91bd",
+      "start_frame": 215,
+      "hold_frame": 374
+    },
+    {
+      "robot": "bumi",
+      "category": "seated",
+      "file": "references/bumi/fallAndGetUp1_subject4__neutral_seated_029.npz",
+      "sha256": "5b54de7a5d1471de9b42b22e9888ef6a14b5559296f15d75e8e3bb11ebde6f10",
+      "human_file": "references/human50/bumi/fallAndGetUp1_subject4__neutral_seated_029.npz",
+      "human_sha256": "c5606e9860d23a6b913ba86cd5b736abe1515e4a75fc1a5a93e74901b71dded3",
+      "start_frame": 251,
+      "hold_frame": 466
+    },
+    {
+      "robot": "g1",
+      "category": "seated",
+      "file": "references/g1/fallAndGetUp2_subject3__neutral_seated_105.npz",
+      "sha256": "344abda65fd04465f60b57392069aa6b99b0b1e30dc194f1eead54f930245ded",
+      "human_file": "references/human50/g1/fallAndGetUp2_subject3__neutral_seated_105.npz",
+      "human_sha256": "a31acb2cb466b14a2db45f05efab09e277bc43ea57584fdc4f65d39ee66207b7",
+      "start_frame": 290,
+      "hold_frame": 609
+    },
+    {
+      "robot": "q1",
+      "category": "half_squat",
+      "file": "references/q1/fallAndGetUp1_subject5__neutral_half_squat_006.npz",
+      "sha256": "6bc47a0052137a3889ae215c873bec7812d7e9f942b6d373f36058ac7c280c82",
+      "human_file": "references/human50/q1/fallAndGetUp1_subject5__neutral_half_squat_006.npz",
+      "human_sha256": "d24c596d87336716c26aef21047e6c4ac7e7152067757b0c3b3b0ffdc6101d45",
+      "start_frame": 100,
+      "hold_frame": 152
+    },
+    {
+      "robot": "bumi",
+      "category": "half_squat",
+      "file": "references/bumi/fallAndGetUp1_subject4__neutral_half_squat_032.npz",
+      "sha256": "91a172341a0a1d497584cc037b506b00915b5a76925bf7e9bd44eee836977650",
+      "human_file": "references/human50/bumi/fallAndGetUp1_subject4__neutral_half_squat_032.npz",
+      "human_sha256": "6c9a8fc9d0ed10ad27407016391a5f563a7c06eb33a3647f2411ecdf157c2e76",
+      "start_frame": 100,
+      "hold_frame": 152
+    },
+    {
+      "robot": "g1",
+      "category": "half_squat",
+      "file": "references/g1/fallAndGetUp2_subject2__neutral_half_squat_093.npz",
+      "sha256": "52ecb75401690b4b5a98cd22dd97e568046cf60446428c28b3975c3c7d8a6f81",
+      "human_file": "references/human50/g1/fallAndGetUp2_subject2__neutral_half_squat_093.npz",
+      "human_sha256": "53c8d0d2c71d5304efa6658b425a3266d1501417b1352a9bcb1613968b5e036c",
+      "start_frame": 100,
+      "hold_frame": 152
+    }
+  ]
+}

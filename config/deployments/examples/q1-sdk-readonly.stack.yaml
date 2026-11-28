@@ -1,0 +1,18 @@
+# Real Q1 SDK subscriptions only. This stack does not enable a publisher or TCP execution.
+# --root defaults to the repository; SourceConfig examples need real topic names filled in.
+apiVersion: embodied.edge/v1alpha1
+kind: SdkStack
+name: q1-sdk-readonly
+sdkMode: readonly
+automaticMotionResume: false
+startupTimeoutMs: 15000
+stopTimeoutMs: 10000
+services:
+  sdk:
+    program: q1-sdk-server
+    args:
+      - --config
+      - config/runtime/q1-sdk.readonly.example.json
+      - --seconds
+      - '3600'
+    dependsOn: []

@@ -1,0 +1,9 @@
+{
+  "package": "resources/policies/q1/blinkmorph/q1-blinkmorph-5000-85e91489dc1308a6",
+  "runtime": "127.0.0.1:9733",
+  "key_file": ".local/q1-sdk/runtime.key",
+  "principal": "policy",
+  "hardware_profile": "REPLACE_WITH_Q1_SDK_PROFILE_ID",
+  "environment": "hardware",
+  "pico_state": null
+}

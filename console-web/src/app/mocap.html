@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PICO · 动捕数据</title><link rel="stylesheet" href="/mocap.css"><script defer src="/mocap.js"></script></head>
+<body><main>
+<header><div><span class="eyebrow">PICO / MOTION CAPTURE</span><h1>动捕数据</h1></div><a href="/">返回控制台</a></header>
+<p class="notice">本页只读展示采集数据。人体数据不会生成机器人目标；运动遥操尚未接通。</p>
+<section class="metrics"><div>来源<strong id="source">未连接</strong></div><div>接收状态<strong id="streaming">等待</strong></div>
+<div>数据校验<strong id="ready">数据未通过严格校验</strong></div><div>接收年龄<strong id="age">—</strong></div></section>
+<section class="metrics"><div>头显<pre id="head-pose">位姿未知 / 本包缺失</pre></div>
+<div>左手柄<pre id="left-pose">位姿未知 / 本包缺失</pre></div><div>右手柄<pre id="right-pose">位姿未知 / 本包缺失</pre></div></section>
+<section class="grid"><div class="card"><h2>人体骨架 · 源坐标 X/Y 投影</h2><canvas id="skeleton" width="560" height="440" aria-label="只读人体骨架"></canvas>
+<p>24 个骨架点来自上游解算，不代表 24 枚实体 Tracker。源坐标预览不等于机器人坐标或标定完成。</p></div>
+<div class="card"><h2>数据身份</h2><p>包序号 <strong id="sequence">—</strong></p><p>坐标 profile <span id="profile">未确认</span></p>
+<h3>未就绪原因</h3><pre id="reason">等待来源连接</pre><h3>录制状态</h3><pre id="recording">—</pre><h3>计数</h3><pre id="counts">—</pre></div></section>
+<footer>上游缺失分项时间或状态时，允许录制和预览，但不会标为严格就绪。断流、回放及合成测试会分别显示。</footer>
+</main></body></html>

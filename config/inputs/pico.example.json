@@ -1,0 +1,16 @@
+{
+  "schema": "embodied.input.pico/v1",
+  "service": "mocap-service",
+  "receive_listen": "127.0.0.1:8770",
+  "native_endpoint": "ws://127.0.0.1:8770/v1/mocap/native",
+  "source_id": "pico",
+  "device_id": "REPLACE_WITH_DIAGNOSED_ACTUAL_DEVICE_ID",
+  "token_file": "/run/user/1000/embodied-pico/source-token",
+  "producer_schema": "xrobotoolkit-unity/cdc53166-legacy",
+  "frame_profile_id": "pico-raw-unverified/v1",
+  "tracker_roles": ["waist", "left_ankle", "right_ankle"],
+  "source_timeout_ms": 100,
+  "data_ready_supported": false,
+  "teleop_available": false,
+  "note": "Documentation example only; CLI flags configure this initial implementation."
+}

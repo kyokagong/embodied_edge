@@ -1,0 +1,43 @@
+[package]
+name = "control-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autobins = false
+
+[features]
+default = []
+supermimic=["dep:policy-runner","policy-runner/supermimic"]
+[dependencies]
+rand="0.8"
+edge-core = { path = "../edge-core", features=["q1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.8"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "sync"] }
+clap = { version = "4", features = ["derive"] }
+policy-runner = {path="../policy-runner", optional=true}
+
+[[bin]]
+name="q1-policy"
+path="src/bin/q1-policy.rs"
+required-features=["supermimic"]
+[[bin]]
+name="mocap-console"
+path="src/bin/mocap-console.rs"
+[dev-dependencies]
+http-body-util="0.1"
+tower={version="0.5",features=["util"]}
+
+[[bin]]
+name="blinkmorph-console"
+path="src/bin/blinkmorph-console.rs"
+required-features=["supermimic"]
+
+[[bin]]
+name="control-core"
+path="src/bin/control-core.rs"

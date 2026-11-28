@@ -1,0 +1,21 @@
+# Managed-By: embodied-edge/scripts/pico/install-pc-units.py
+[Unit]
+Description=Embodied Edge PICO PC Service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+WorkingDirectory=@REPOSITORY_ROOT@
+ExecStart=@REPOSITORY_ROOT@/scripts/pico/run-pc-service.sh
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

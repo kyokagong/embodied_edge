@@ -1,0 +1,34 @@
+[package]
+name = "q1-legacy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autobins = false
+
+[features]
+default = []
+supermimic=["dep:policy-runner","policy-runner/supermimic","robot-runtime/supermimic"]
+ros2=["robot-runtime/ros2"]
+[dependencies]
+edge-core = { path = "../edge-core", features=["q1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "sync"] }
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+control-core={path="../control-core"}
+policy-runner={path="../policy-runner",optional=true}
+robot-runtime={path="../robot-runtime"}
+
+[[bin]]
+name="q1-edge"
+path="src/main.rs"
+[[bin]]
+name="q1-stand"
+path="src/bin/q1-stand.rs"
+required-features=["supermimic"]
+[[bin]]
+name="q1-console-proxy"
+path="src/bin/q1-console-proxy.rs"

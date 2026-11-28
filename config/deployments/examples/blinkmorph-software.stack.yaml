@@ -1,0 +1,50 @@
+# Software-only local stack. Paths resolve under --root; generation installs private
+# credentials, synthetic receiver config and mock console config under .local/blinkmorph.
+apiVersion: embodied.edge/v1alpha1
+kind: SoftwareStack
+name: blinkmorph-q1-synthetic
+automaticMotionResume: false
+startupTimeoutMs: 60000
+stopTimeoutMs: 10000
+services:
+  runtime:
+    program: q1-execution-v3
+    args:
+      - mock-server
+      - --bind
+      - 127.0.0.1:9733
+      - --key-file
+      - .local/blinkmorph/runtime.key
+      - --principal
+      - policy
+      - --ownership-lock
+      - .local/blinkmorph/mock-sdk.lock
+      - --model-package
+      - q1-blinkmorph-6000-16b375b0e98f3f80
+      - --hardware-profile
+      - mock-hardware
+    dependsOn: []
+    readiness: {tcp: '127.0.0.1:9733'}
+  mocap:
+    program: mocap-service
+    args:
+      - receive-v2
+      - --config
+      - .local/blinkmorph/pico.synthetic.json
+      - --token-file
+      - .local/blinkmorph/pico.token
+      - --listen
+      - 127.0.0.1:8773
+      - --stop-file
+      - .local/blinkmorph/mocap.stop
+    dependsOn: [runtime]
+    readiness: {tcp: '127.0.0.1:8773'}
+  console:
+    program: blinkmorph-console
+    args:
+      - --config
+      - .local/blinkmorph/console.mock.json
+      - --listen
+      - 127.0.0.1:8772
+    dependsOn: [runtime, mocap]
+    readiness: {tcp: '127.0.0.1:8772'}

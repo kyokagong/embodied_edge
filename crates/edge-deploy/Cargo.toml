@@ -1,0 +1,18 @@
+[package]
+name = "edge-deploy"
+default-run = "edge-deploy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr = "=2.1.1"
+clap = { version = "4", features = ["derive"] }
+http = "1"
+libc = "0.2"
+sha2 = "0.10"
+mocap-service = { path = "../mocap-service" }
+robot-runtime = { path = "../robot-runtime", features = ["execution-v3"] }

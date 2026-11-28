@@ -1,0 +1,219 @@
+{
+  "schema_version": 1,
+  "files": {
+    "export_mimic_deploy.py": "528c0d561f44311d153c628e76dade5867f7a9d1a8ea28d55cc83f5389477b9d",
+    "human_h10.onnx": "9e34bc1002d5979d1d056038ca8a11838e69f6a669fc2e85bcee1c5f7ae08b87",
+    "metadata.json": "b234262c20ab518351b1f34c127b5a69b65e9e744796c116fb7bcb8c4c643122",
+    "motion.onnx": "134a200af414cfb532b9c75fc00b3691093374fc8a3ae29fe62a58104296ad52",
+    "verification/human_h10.original.onnx": "74a9415d2b51540a0e9fd70488ac6169e443d1106ed895ac1fdee6f11c38c42f",
+    "verification/inputs.npz": "4bae47b60420fbd3f74fbfba4cc685290048a1c9499b5c39684f7915e323734b",
+    "verification/motion.original.onnx": "8d419d91fe934f99d596294f47bf787267c2e866064c93ace212844f692dcbcc"
+  },
+  "source_files": {
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/__init__.py": "b2553c7b541155088ca1760236f566a413278404e34604a125140331afcd2057",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/constants.py": "4f10a7359526e3b7c246341f7d4352991824ba849bb6025c881cbba78801f3ac",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/__init__.py": "59f365dfab010b1f1c1da131c26f0c975f80bff419c812cb6fee2aba21ecfa7c",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/bvh.py": "a77755b1a9cb9c3f6ea70301afcc3a54f947af5483535f7163b5fe915b3052e6",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/contact_calibration.py": "7e59d13e059e16e59169a352717d1e382be2247d40b6fb8e9a8041541b5b10a1",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/filters.py": "ecea9cfcc84e917941de3cd5f60563e2acd945d6199137e701c5cb3da1614c3f",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/five_point_export.py": "36c3b034f4b389c8a5da5b730b6848d93e29d4ee6224d0c157590ddeb1a38857",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/human_convert.py": "7d10905a472810e7bf492bb8bcd48f7cacc09ede90275c318f77be9d2d59787d",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/human_prepare.py": "45533cbe1e6bea7c3ae68e59d444c9f0c95f39733eba42fd662d95133df91b83",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/lafan_convert.py": "52a22906eb0c1dd2ce162969bc4b05d0bda8a24415ab75f011989a2f7e342003",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/local_prepare.py": "7a0e1e7a94293969876a74f6144775c99027b3212e1c4849c27bcf39df3fd42d",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/manifest.py": "e14ad65ee3b3981ec82476835468e9a3900d468f6273849fbd7456a51a6a100c",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/motion_library.py": "9c5a5517012830863c4eb43edfe5c570daa45d4cf09618c3e8bce4081f4825ef",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/motiondecode.py": "df1fa93827df375f0a25635ac40bc74eb498ffbfae7d03a20a6cda2c1990fdb3",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/neutral_bookends.py": "554db06f1a05e91cf0fb2839840aaf9f21c9c0dadd43a89fe9c0499383ad6ad6",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/retarget_compat.py": "37353f48b87aff4eb231326515cb5614db404e3f1bc5c8d9787071fadaa66014",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/data/seed_convert.py": "3a4e429e6178b417b86666f1fdf1395cb089ed194ba3e955cd70178112a994af",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/__init__.py": "31323aeb73ef71ce8cd0cb8f7831069e511e2a7a334009d373a3b514a11dd0a8",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/actions.py": "e88956c8a047add1471f89c6e1d9aa106c85226bedaded826e97742ddd7d3b2b",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/commands.py": "00e4a9a38da39be7e1c53092199ac83ce6862b8737d6ba251266b87abf0616d6",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/control_graph.py": "00a6953f928c30561b4e95b5b8e95be1a3982e1bb8d2491a3ced4036b08f5643",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/controller_recording.py": "77c94dc394baf886637117fec84d5cc8c311688f0bd289f7de41a315653dc1fa",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/env_cfg.py": "5eca1f0c514de02a854bfec8157a6a5a5d30b335f0cb6338fb477941629c9bee",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/graph_delay.py": "fa4c062cc6f8630b3200890a11893818a9af31a1b75101fd70432398c6bc962f",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/graph_rewards.py": "dfc60741751ac89ac2e3517475b8e6393c0242d7155e42037204fa966a3a0889",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/masked_reset.py": "3f0834a7160de050b2c0fa0abbb9b16035247e312d5e4846b851011b960d3c43",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/morphmimic_env.py": "b0ec1991bbbf6ba015fcc305c05076719420fdd9fd88d59f002e08fe1f2e7faa",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/observations.py": "4fa8795b06be49e343879ef1d2497f0f384b3308e6922dcc7ec5e5a7c24fd57f",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/optimized_rewards.py": "9697e13d921eac4a5af1d1f48e7a102769d9eb709c133b39abb5fdd5f8099435",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/physics.py": "0e39db999beb76d5ec1e8016ae85f1c889568bbc7a75195fcfea65097ad28140",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/env/terminations.py": "7376561124a6535fe52dcf866d2b58d71d03b5686c102fa46ebe24bc763c4503",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/eval/__init__.py": "472732e31dd92f072d5305f769d7da70d63df799da307217f7c01b32c97a23e7",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/eval/benchmark.py": "6c1c76552fdc2b599a98591c80df3f6f38f4c4c6e88673638138c691935b615e",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/eval/checkpoint_batch.py": "8d954211d0a6af86bb09aefb7c9bd5d143b905d0680e81c00cf3d28336651543",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/eval/drift.py": "36aca934fc75b7f9a547507dc27359f4f9b765f6a64a2fc00fdaa3fbeeae0991",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/eval/kp_trace.py": "654cd539481b853e77e316cd42c2e392f73c19c2a54233320488d3b203f32efa",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/eval/policy_loader.py": "e35b0235b37328477116b967f1f771f2ebf5e2c506ae81e7335c0be789a4d4cc",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/controller.py": "2934580f21690ee0e1a59f4e2dfbde949e0017586ee80575320221e92c00c9f2",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/human.py": "a660907b2a9bb745d3afb0110b7e7808524d66d877ba25dabee0a9435bbf821d",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/kinematics.py": "b12f9658f07766e273218260f146b32188cb1bf44b924ffc66d6c0e22a0b34d8",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/nets.py": "ac286379a8c685983fd204a40c6d1c8c7ada7f99a66fd5e2122af2b0f94ee39a",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/policy.py": "ec6bd15f054df7477ef2c7c1a98bae5fba362f34a528aead40b44ec412a82bb4",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/ref_feedback.py": "c5cf511f4c9bcad86f0b9dfb7f0a03a713449d009d214b0a7d1fa3c2157021a8",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/rewards_torch.py": "e989e7692a882f995cedb4c75d5c1305f723bab046b1eacd01f2c6af05e677cd",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/state.py": "2ab8e7d09c1311f244cee8ad8d784a43852f7f6c07e89108df06c48757e1bf59",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/model/world_model.py": "d7aa735b9c4d9f65bb654893f1b8d08c6a22e8343b70c75c776c4384cd0dee9a",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/__init__.py": "5f2a089d2074dc13b4232d18987947f38e1da6a431297c7bbdf3c8bae29ca888",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/agibot_x2_ultra/__init__.py": "ee8e4fef41dcc9b0986a267a51265707a1e7732e82e7dfb354eee5f9be2dce80",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/agibot_x2_ultra/x2_ultra_constants.py": "cfb86da5cb797806d4cb678468fabc9c575731ee4797bdcd6b876cf935872e3e",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/booster_motor.py": "a59c590243d474e14a642cf29b56a6ff9f44dbb32f0439fe4d02cc85becfab61",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/booster_t2/__init__.py": "fc3b9dfe0bbcd4763039d84116dcb8efe2c6593e973b288b147a4a051b642f89",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/booster_t2/t2_constants.py": "3255e404cd3c1f040fa76b996c19126f05a1beaacfda167e3307526afa1c4c88",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/bumi.py": "9fa04d00268b19579a7e7cf47ff6b925c21866570c1a68cb84570ba7e0e48faa",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/g1.py": "626e13e1f1251955a6e68b1f9bc4c4df15c3dcd23863bfe8284d5225cec307a4",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/g1_amber.py": "653b95c82e5bd46ad1c25e6ec1d3e41a2306ce702471c63d3c4e2a504192d599",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/morphology.py": "82876bf87b76b92610327e6ca598808424b5b2f897f84a509f73f7860fc639f7",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/q1.py": "960c6811a4fcab259d75377423d9907abaa7a9bff1b7a2d98576cc5a825b5c1b",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/spec.py": "aefa891e1ee0d43c45f6c43b3c62f07d1994c15b24fe6b6b3abead7e38d7ca1b",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/t2.py": "fa161a87ec3bcd47fa8c48bda99cd745c48ea99c3fcbc820c1f4944162f34b43",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/t2_booster.py": "0f2f723c033191fdc25bf23f17dc1890bb10e593b17d66c99221d0c98f078d48",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/x2.py": "c28eab51f040aa35c11a5a1a1c85573bc40ea0406182ba30080a77e0364a91ff",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/robots/x2_agibot.py": "e910908e6d9e90939963fee638344f34669fc93540b743833dbcd3e914287845",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/__init__.py": "a74165ece3647432fa92b0c4cbffcceee4c3382bfc5e562cd241394a4150f7dc",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/calibrate_contact_floor.py": "e3af5b881e818ff65d7de47bd0e8297b7157a4ba86a3e9fc5d549a06814c4c78",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/eval.py": "baecfc4723cf3aaadeb045d57d0df4260e2a86e7fe494589aab0889c22833f4f",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/evaluate_human.py": "634136943812f8662733fff30ed591eb42a54b68b2c6b9e25fa55d5e58fa1f80",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/evaluate_human_batch.py": "7d6b29e3575272624c1caa02f77f2707be37598102e9d3ce312d1b983e1c03a5",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/export.py": "a1577230554c8b23681467d7f3e621251f3cf078daf9fc5bda0f448280a9348b",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/gpu_guard.py": "defb823349e7776a5fbefdde504f49bd93abba23db48841b01efd28a08e2958b",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/play.py": "190de1dfc6e171d461c81a5996e1c134c36a26477fd16a4f355344c2df6bf8be",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/prepare.py": "95b1eb2f9849eb40896f639a157e7e69b3d07af45357ec89fab0c4f656c7958e",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/prepare_human.py": "8ca08be474efb3301df265d592aaa45a2d78f58d954f07ac7469701d9ba4a467",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/prepare_motiondecode.py": "e197d1ed1bc1f23c08debee146b1ac1c2f50a85ddcb95c2efc7b8d00f9ed50b6",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/probe.py": "f8a393fcff3ea6569b5084559bea24beb50d667e03e26924a3e97c76b1bf794e",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/rebuild_motiondecode_bumi.py": "adbf5ba43f2ee301bd14a8ee275f65b83ac29e8cd2f8a351d44f4c522f539283",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/train.py": "44fbe10a0a9dc49a8ad2ff2ea24c776fc770a3d3f5caa31d5bfff88fbc924c3d",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/scripts/train_human.py": "42675a0034baa1c634fd9332e1220235cc41cd283009d30c4f5927a2867d5bea",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/standing.py": "28c03564d7356463db4c7b79372c7885aa17c375d03a47259f33814bbbc32b04",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/checkpoint_set.py": "cd85cbc8187b1ebbb52f7897ed1f3a5d474ce5dfd2fc0001c0fb224f62a0a82a",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/collector.py": "5f232dd3194b42a6ec65b3982a04e0a3f0c3d7b06f1aac6a621b27980241233d",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/cuda_graphs.py": "a218ef2349c550e808f439a02982b155b389c6eec30b58fce37c393d145a0bd1",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/dataset_transition.py": "6fdf505773a843957e57123f0005146c0dd54867dcabc9933d9fb8f59e3d2c68",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/distributed.py": "30423357374f3fb6e543a7ab227477df93f319ca031a8d3b5ba848b4850e97a7",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/fixed_replay.py": "1bfe687d136d6a8477300c90eb830146db93464af32330eb2b4f98d388f83f3c",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/human_adapt.py": "b3b766abe6bf25774d328f53bc334760abe6c4eac2376cab23cded6812d33ff5",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/imagination.py": "a0c730fa7e19c14ae436ff35ae0e41ad875bbee46e3d7888fe1eaf82c99ebe77",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/importance_sampling.py": "50f20d07f9d3b4d9136ce7686b4f6ab73c3de16679690d8720cbf3d8636f28a5",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/joint_initialization.py": "49b767ffa74826683c8f3eb10a58008b5dc1477b299d0286f02cfe71a7c2a40c",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/mirror.py": "6069063ffa9e64fed3ed594096765326774734284aa4075ce297229d831fa681",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/multi_robot.py": "5c1b5b07eda6feed580a14094326ddcc81312192b5c9a0c6d3b5f8c16bb65552",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/normalizers.py": "17465bc921b9e2fa14287f05c4bfb9bfb258d34cc7a74f212016446f7534d04e",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/obs_history.py": "0dce35dfd2b03eb430687f1c4c2f0d720b63ccce3a03baedef582c6a5f9351f2",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/optim.py": "b1f8b67e47a068723ff4f4116ad17fc23ec9af24c74121ff7f8f482e1c2bcd02",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/optimizations.py": "4ca603782d4f5100c5116abd7fd1ec3ee1c43c7534510b5ba57af8268c4b8ad8",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/probe_focus.py": "4bbf399d985a4bbcb64a5ec58cda8f0da43d6885bea2954f9eded6e980f50e79",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/probe_worker.py": "2dd0ad3cc79b4d1ebba3374efcdd8a0e412f01b8651a134af3d55c96dd46f91c",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/recovery.py": "5528a9f2c1c0bbb197811b6802617984222ff0b0028b2b69153eb6c1eaa3ce55",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/reference_contact.py": "039664ce7a1cb1a24b0ddf04e4488b80fb1075410309c9f571db3c0269707004",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/reference_reconstruction.py": "948829edb10f15070aed0e67a19a70a0fcaf4c76d1560102bbed3d22c6121e14",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/replay.py": "7acfefcccc8ae7f7287b0d9094b71a81a92f96c1666a1c40f1a4e8ee249ec551",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/run_identity.py": "cb74ee80df1edab8b3cf4be91583d2589cf4e52fa6c0761ea62065bd3a8e97a4",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/schedules.py": "96729d5290ded7f33af5f39f2c83dff90b13b93c7b720c4928648051ced818e4",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/single_gpu.py": "bb75f8620970b0ff00b2857b5020cac9e92383dc8046a4a136a383d2edfd223a",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/trainer.py": "b292bda38c1c0bce20524bfd26afd8763e6a1369ff2db88877a0b78be0200f9f",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/src/morphmimic/train/update_phases.py": "c75b7c6fdff8a818201712a0b1f3855f98d0f50907d878b6a7ffb92e0758ed47",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/source/deploy/export_onnx.py": "ff003ba68e64bfecc4f4796c9a6f001d65865a742199060edf0bbe50e0f96897",
+    "/data/kk/wammimic/scripts/export_mimic_deploy.py": "528c0d561f44311d153c628e76dade5867f7a9d1a8ea28d55cc83f5389477b9d",
+    "/data/kk/wammimic/runs/mimic-all-motion-resume12000-40000-20261122/q1/ckpt_40000.pt": "caf803c54dc50ef1f457acc036cb60231c823f3fd47bc46f5df445525375f453",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/manifest.json": "b2ec6ab0d28bf746dbc80acdc26c94e97352207cfb27d19b1362bd25f516bc35",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/q1/sprint1_subject2.npz": "a1c5fca3c4d6f95c1024f716e2dd19f2f097152f5db7febcbf381267f102500d",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/human50/q1/sprint1_subject2.npz": "b8ed53aa444fa388c86dafb11fe86a54b96646efb6a9410658b42578752233ad",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/keypoints50/q1/sprint1_subject2.npz": "b8ed53aa444fa388c86dafb11fe86a54b96646efb6a9410658b42578752233ad",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/q1/sprint1_subject4.npz": "ba93d0b5d6f5aa5ef68407ab63506e8b4c3defb828396a0fe8cd9853599d0047",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/human50/q1/sprint1_subject4.npz": "b70b68113131e1a1c3fa847410dce6312b1169204a3eac13804c9d5b99acf54c",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/keypoints50/q1/sprint1_subject4.npz": "b70b68113131e1a1c3fa847410dce6312b1169204a3eac13804c9d5b99acf54c",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/q1/dance_seed_dance_basic_chaines_306_R_001__A306.npz": "141607ec3a637342a55662e48ffaf085b1c853534f2b5dc1a10593e138083b84",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/human50/q1/dance_seed_dance_basic_chaines_306_R_001__A306.npz": "b6fdc12eaa6a001e4f51743fe8c28acf33bd2df00cf5e9a3c322c26a4a72e8c6",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/keypoints50/q1/dance_seed_dance_basic_chaines_306_R_001__A306.npz": "b6fdc12eaa6a001e4f51743fe8c28acf33bd2df00cf5e9a3c322c26a4a72e8c6",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/q1/motiondecode_dance_30sexy_7b395bf5.npz": "de9306bb4d87de7de8633519d18c43a46c5cf746ce1feacb0b12e23df8e6df58",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/robot_reference50/q1/motiondecode_dance_30sexy_7b395bf5.npz": "2cbd7c02a9fea2a11042c599a59ccfeaefe99f56579cc049b834f3d19abf27b6",
+    "/data/kk/wammimic/runs/mimic-official-recovery-training-20261122/data/keypoints50/q1/motiondecode_dance_30sexy_7b395bf5.npz": "2cbd7c02a9fea2a11042c599a59ccfeaefe99f56579cc049b834f3d19abf27b6"
+  },
+  "validation": {
+    "motion": {
+      "film_layers": 4,
+      "morph_concats": 2,
+      "nodes_before": 234,
+      "nodes_after": 70,
+      "native_base_max_abs_error": 3.337860107421875e-06,
+      "cases": 260,
+      "max_abs_error": {
+        "optimized_vs_original_onnx": 6.67572021484375e-06,
+        "optimized_vs_pytorch": 6.67572021484375e-06,
+        "original_onnx_vs_pytorch": 9.5367431640625e-06
+      },
+      "absolute_tolerance": 0.0001,
+      "invalid_feedback_guard": "passed",
+      "absent_actions_exactly_zero": true,
+      "inputs": {
+        "obs_history": [
+          1,
+          930
+        ],
+        "goal_motion": [
+          1,
+          670
+        ],
+        "ref_feedback": [
+          1,
+          160
+        ]
+      },
+      "output": {
+        "action_motion": [
+          1,
+          29
+        ]
+      },
+      "bytes": 37806468,
+      "original_bytes": 44008104
+    },
+    "human_h10": {
+      "film_layers": 4,
+      "morph_concats": 2,
+      "nodes_before": 303,
+      "nodes_after": 84,
+      "native_base_max_abs_error": 3.550201654434204e-06,
+      "cases": 260,
+      "max_abs_error": {
+        "optimized_vs_original_onnx": 4.76837158203125e-06,
+        "optimized_vs_pytorch": 8.463859558105469e-06,
+        "original_onnx_vs_pytorch": 8.58306884765625e-06
+      },
+      "absolute_tolerance": 0.0001,
+      "invalid_feedback_guard": "passed",
+      "absent_actions_exactly_zero": true,
+      "inputs": {
+        "obs_history": [
+          1,
+          930
+        ],
+        "goal_human": [
+          1,
+          2160
+        ],
+        "human_heading": [
+          1,
+          60
+        ],
+        "ref_feedback": [
+          1,
+          160
+        ]
+      },
+      "output": {
+        "action_human": [
+          1,
+          29
+        ]
+      },
+      "bytes": 50804834,
+      "original_bytes": 57009868
+    }
+  }
+}

@@ -1,0 +1,56 @@
+[package]
+name = "policy-runner"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+autobins = false
+
+[features]
+default = []
+supermimic = ["dep:ort","dep:ndarray","dep:ndarray-npy","dep:sha2","dep:libc","dep:zip","edge-core/execution-v3"]
+[dependencies]
+zip = { version = "2.6.1", default-features = false, features = ["deflate"], optional = true }
+edge-core = { path = "../edge-core", features=["q1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "load-dynamic"], optional = true }
+ndarray = { version = "0.16", optional = true }
+ndarray-npy = { version = "0.9", optional = true }
+sha2 = { version = "0.10", optional = true }
+libc = { version = "0.2", optional = true }
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name="q1-model-check"
+path="src/bin/q1-model-check.rs"
+required-features=["supermimic"]
+
+[[bin]]
+name="blinkmorph-check"
+path="src/bin/blinkmorph-check.rs"
+required-features=["supermimic"]
+
+[[bin]]
+name="blinkmorph-import"
+path="src/bin/blinkmorph-import.rs"
+required-features=["supermimic"]
+
+[[bin]]
+name="policy-runner"
+path="src/bin/policy-runner.rs"
+required-features=["supermimic"]
+
+[dev-dependencies]
+robot-runtime = { path = "../robot-runtime", features = ["execution-v3"] }
+
+[[bin]]
+name="mimic-compact-check"
+path="src/bin/mimic-compact-check.rs"
+required-features=["supermimic"]
+
+[[bin]]
+name="onnx-motion-bench"
+path="src/bin/onnx-motion-bench.rs"
+required-features=["supermimic"]

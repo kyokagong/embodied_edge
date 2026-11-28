@@ -1,0 +1,18 @@
+[package]
+name = "mocap-service"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+native = ["dep:libloading"]
+
+[dependencies]
+edge-core = { path = "../edge-core" }
+serde.workspace = true
+serde_json.workspace = true
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+libloading = { version = "0.8", optional = true }
+sha2 = "0.10"

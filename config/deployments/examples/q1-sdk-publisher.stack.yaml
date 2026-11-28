@@ -1,0 +1,21 @@
+# Operator-filled SDK entry file only. No hardware profile, approval, or calibration is generated.
+# Replace the all-zero SHA256 placeholder with the actual protected entry-file digest.
+# Merely validating this topology does not enable hardware or run SDK code.
+apiVersion: embodied.edge/v1alpha1
+kind: SdkStack
+name: q1-sdk-publisher
+sdkMode: publisher
+automaticMotionResume: false
+startupTimeoutMs: 15000
+stopTimeoutMs: 10000
+services:
+  sdk:
+    program: q1-sdk-server
+    args:
+      - --config
+      - .local/q1-sdk/entry.publisher.json
+      - --config-sha256
+      - '0000000000000000000000000000000000000000000000000000000000000000'
+      - --enable-publisher
+    dependsOn: []
+    readiness: {tcp: '127.0.0.1:9733'}
