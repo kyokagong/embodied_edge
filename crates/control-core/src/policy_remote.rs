@@ -18,8 +18,101 @@ use std::{
 };
 const POLL: Duration = Duration::from_millis(100);
 const STALE: Duration = Duration::from_secs(1);
+#[derive(Clone, Debug, Default)]
+pub struct RpentSnapshot {
+    pub connected: bool,
+    pub runtime_read_only: bool,
+    pub execution_available: bool,
+    pub phase: String,
+    pub generation: u64,
+    pub clips: Vec<String>,
+    pub selected_clip: Option<String>,
+    pub model_artifacts: Value,
+    pub rpent_state: Option<Value>,
+    pub rpent_task: Option<Value>,
+}
+
+#[derive(Clone)]
+pub struct RpentPolicyClient {
+    cache: Arc<Mutex<Cached>>,
+    commands: mpsc::SyncSender<Pending>,
+}
+
+impl RpentPolicyClient {
+    pub fn cached_snapshot(&self) -> RpentSnapshot {
+        let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if c.observed.is_some_and(|t| t.elapsed() <= STALE) {
+            c.rpent.clone()
+        } else {
+            RpentSnapshot {
+                connected: false,
+                phase: "unavailable".into(),
+                ..c.rpent.clone()
+            }
+        }
+    }
+
+    pub fn fresh_snapshot(&self) -> Result<RpentSnapshot, String> {
+        let req = request(RequestKind::Snapshot, None)?;
+        let remaining = req
+            .expires_at_ns
+            .checked_sub(clock_ns()?)
+            .ok_or("policy_request_expired")?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.commands
+            .try_send(Pending { request: req, reply })
+            .map_err(|_| "policy_command_queue_unavailable")?;
+        rx.recv_timeout(Duration::from_nanos(remaining))
+            .map_err(|_| "policy_snapshot_timeout")??;
+        Ok(self.cache.lock().unwrap_or_else(|e| e.into_inner()).rpent.clone())
+    }
+
+    pub fn send_rpent_command(&self, generation: u64, command: Value) -> Result<RpentSnapshot, String> {
+        let instance = {
+            let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if c.observed.is_none_or(|t| t.elapsed() > STALE) {
+                return Err("policy_service_unavailable".into());
+            }
+            if c.snapshot.generation != generation {
+                return Err("generation_conflict".into());
+            }
+            c.service
+                .as_ref()
+                .ok_or("policy_service_unavailable")?
+                .instance_id
+                .clone()
+        };
+        let issued = clock_ns()?;
+        let mut req = request(
+            RequestKind::Command {
+                generation,
+                received_at_ns: issued,
+                command,
+            },
+            Some(instance),
+        )?;
+        req.issued_at_ns = issued;
+        req.expires_at_ns = issued
+            .checked_add(MAX_REQUEST_AGE_NS)
+            .ok_or("clock_overflow")?;
+        req.validate(clock_ns()?)?;
+        let remaining = req
+            .expires_at_ns
+            .checked_sub(clock_ns()?)
+            .ok_or("command_expired")?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.commands
+            .try_send(Pending { request: req, reply })
+            .map_err(|_| "policy_command_queue_unavailable")?;
+        rx.recv_timeout(Duration::from_nanos(remaining))
+            .map_err(|_| "policy_command_response_timeout")??;
+        Ok(self.cache.lock().unwrap_or_else(|e| e.into_inner()).rpent.clone())
+    }
+}
+
 struct Cached {
     snapshot: BackendSnapshot,
+    rpent: RpentSnapshot,
     service: Option<ServiceInfo>,
     observed: Option<Instant>,
 }
@@ -31,12 +124,34 @@ pub struct RemotePolicyBackend {
     cache: Arc<Mutex<Cached>>,
     commands: mpsc::SyncSender<Pending>,
 }
+#[derive(Clone, Debug, Deserialize)]
+struct AvailableModel {
+    id: String,
+    #[serde(default)]
+    adapter: String,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    contract: String,
+    #[serde(default)]
+    config_id: String,
+    #[serde(default)]
+    config_digest: String,
+    #[serde(default)]
+    available: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
 #[derive(Deserialize)]
 struct PolicySnapshot {
     #[serde(default)]
     control_state: String,
     #[serde(default)]
     startup_validated: bool,
+    #[serde(default)]
+    active_adapter: Option<String>,
+    #[serde(default)]
+    available_models: Vec<AvailableModel>,
     #[serde(default)]
     model_artifacts: Value,
     #[serde(default)]
@@ -65,6 +180,12 @@ struct PolicySnapshot {
     log_status: Value,
     runtime_session: Option<String>,
     standing: Value,
+    #[serde(default)]
+    rpent_state: Option<Value>,
+    #[serde(default)]
+    rpent_task: Option<Value>,
+    #[serde(default)]
+    lift_guard: Option<Value>,
 }
 fn public_inference(value: Value) -> Value {
     let mut output = serde_json::Map::new();
@@ -130,9 +251,14 @@ fn offline(mut s: BackendSnapshot, service: Option<&ServiceInfo>) -> BackendSnap
     s
 }
 fn project(s: PolicySnapshot, service: &ServiceInfo) -> BackendSnapshot {
+    let active_entry = s.available_models.iter().find(|m| m.id == s.model_id);
     let loaded = service.model_loaded
         && service.warmup_completed
-        && service.model_id.as_deref() == Some(s.model_id.as_str());
+        && if let Some(entry) = active_entry {
+            entry.available
+        } else {
+            service.model_id.as_deref() == Some(s.model_id.as_str())
+        };
     let latest = s.latest_inference.filter(|_| loaded).map(public_inference);
     let inference_ms = latest
         .as_ref()
@@ -164,12 +290,77 @@ fn project(s: PolicySnapshot, service: &ServiceInfo) -> BackendSnapshot {
     let mut service_status = service_info(Some(service), true);
     service_status["sdk_binding_validated"] = s.startup_validated.into();
     service_status["preview_ready"] = preview_ready.into();
+    if let Some(adapter) = &s.active_adapter {
+        service_status["active_adapter"] = adapter.clone().into();
+    }
+    if let Some(entry) = active_entry {
+        service_status["model_id"] = entry.id.clone().into();
+        if !entry.engine.is_empty() {
+            service_status["engine"] = entry.engine.clone().into();
+        }
+        if !entry.contract.is_empty() {
+            service_status["model_contract"] = entry.contract.clone().into();
+        }
+    }
     if !s.runtime_read_only && !preview_ready { blockers.push(format!("preview_not_ready:{}",s.preview["error"].as_str().unwrap_or("waiting_for_first_prediction"))); }
     if !s.runtime_read_only && !s.startup_validated { blockers.push("policy_startup_not_ready".into()); }
+    let (models, verified_configs) = if s.available_models.is_empty() {
+        (
+            vec![Model {
+                id: s.model_id.clone(),
+                available: loaded,
+                reason: (!loaded).then(|| "policy_model_not_ready".into()),
+            }],
+            vec![VerifiedConfig {
+                id: s.config_id.clone(),
+                model_id: s.model_id.clone(),
+                valid: loaded && !s.config_digest.is_empty(),
+                digest: s.config_digest,
+                reason: Some(
+                    "Validated software configuration; execution qualification is owned by runtime"
+                        .into(),
+                ),
+            }],
+        )
+    } else {
+        let models = s
+            .available_models
+            .iter()
+            .map(|m| Model {
+                id: m.id.clone(),
+                available: service.model_loaded && service.warmup_completed && m.available,
+                reason: m.reason.clone().or_else(|| {
+                    (!m.available).then(|| "policy_model_not_ready".into())
+                }),
+            })
+            .collect();
+        let configs = s
+            .available_models
+            .iter()
+            .map(|m| VerifiedConfig {
+                id: if m.config_id.is_empty() {
+                    s.config_id.clone()
+                } else {
+                    m.config_id.clone()
+                },
+                model_id: m.id.clone(),
+                valid: service.model_loaded
+                    && service.warmup_completed
+                    && m.available
+                    && !m.config_digest.is_empty(),
+                digest: m.config_digest.clone(),
+                reason: Some(format!(
+                    "adapter={} engine={} contract={}",
+                    m.adapter, m.engine, m.contract
+                )),
+            })
+            .collect();
+        (models, configs)
+    };
     BackendSnapshot {
         latest_inference: latest,
         log_status: s.log_status,
-        metrics: json!({"control_state":s.control_state,"published":s.published,"inference_ms":inference_ms,"inference_service":service_status,"preview":s.preview,"model_artifacts":s.model_artifacts,"collection":s.collection,"debug_trace":s.debug_trace,"pico_trigger_state":s.pico_trigger_state}),
+        metrics: json!({"control_state":s.control_state,"active_adapter":s.active_adapter,"published":s.published,"inference_ms":inference_ms,"inference_service":service_status,"preview":s.preview,"model_artifacts":s.model_artifacts,"collection":s.collection,"debug_trace":s.debug_trace,"pico_trigger_state":s.pico_trigger_state,"lift_guard":s.lift_guard}),
         standing: s.standing,
         connected: s.connected,
         runtime_read_only: s.runtime_read_only,
@@ -177,11 +368,7 @@ fn project(s: PolicySnapshot, service: &ServiceInfo) -> BackendSnapshot {
         runtime_diagnostics: s.runtime_diagnostics,
         phase: s.phase,
         generation: s.generation,
-        models: vec![Model {
-            id: s.model_id.clone(),
-            available: loaded,
-            reason: (!loaded).then(|| "policy_model_not_ready".into()),
-        }],
+        models,
         motion_clips: s
             .clips
             .into_iter()
@@ -191,16 +378,7 @@ fn project(s: PolicySnapshot, service: &ServiceInfo) -> BackendSnapshot {
                 available: loaded,
             })
             .collect(),
-        verified_configs: vec![VerifiedConfig {
-            id: s.config_id.clone(),
-            model_id: s.model_id.clone(),
-            valid: loaded && !s.config_digest.is_empty(),
-            digest: s.config_digest,
-            reason: Some(
-                "Validated software configuration; execution qualification is owned by runtime"
-                    .into(),
-            ),
-        }],
+        verified_configs,
         selected_model: Some(s.model_id),
         mode: Some(s.mode),
         config_id: Some(s.config_id),
@@ -357,13 +535,20 @@ fn exchange(
 fn apply(cache: &Arc<Mutex<Cached>>, response: Response) -> Result<BackendReceipt, String> {
     if let Some(error)=response.error {return Err(error);}
     let value=response.snapshot.ok_or("policy_snapshot_missing")?;
-    let snapshot = if value["schema"]=="embodied.policy.backend/v1" {
+    let (snapshot, rpent_state, rpent_task, model_artifacts, clips, selected_clip) = if value["schema"]=="embodied.policy.backend/v1" {
         let mut backend: BackendSnapshot=serde_json::from_value(value["backend"].clone()).map_err(|_|"invalid_policy_backend_snapshot")?;
         backend.metrics["inference_service"]=service_info(Some(&response.service),true);
-        backend
+        let clips = backend.motion_clips.iter().map(|c| c.id.clone()).collect();
+        let selected_clip = backend.task.clone();
+        (backend, None, None, Value::Null, clips, selected_clip)
     } else {
-        let s:PolicySnapshot=serde_json::from_value(value).map_err(|_|"invalid_policy_snapshot")?;
-        project(s,&response.service)
+        let mut s:PolicySnapshot=serde_json::from_value(value).map_err(|_|"invalid_policy_snapshot")?;
+        let rs = s.rpent_state.take();
+        let rt = s.rpent_task.take();
+        let ma = s.model_artifacts.clone();
+        let clips = s.clips.clone();
+        let selected_clip = s.selected_clip.clone();
+        (project(s,&response.service), rs, rt, ma, clips, selected_clip)
     };
     let receipt = BackendReceipt {
         generation: snapshot.generation,
@@ -378,12 +563,31 @@ fn apply(cache: &Arc<Mutex<Cached>>, response: Response) -> Result<BackendReceip
         && snapshot.generation < c.snapshot.generation {
         return Ok(BackendReceipt {generation:c.snapshot.generation,phase:c.snapshot.phase.clone(),task:c.snapshot.task.clone()});
     }
+    c.rpent = RpentSnapshot {
+        connected: snapshot.connected,
+        runtime_read_only: snapshot.runtime_read_only,
+        execution_available: snapshot.execution_available,
+        phase: snapshot.phase.clone(),
+        generation: snapshot.generation,
+        clips,
+        selected_clip,
+        model_artifacts,
+        rpent_state,
+        rpent_task,
+    };
     c.snapshot = snapshot;
     c.service = Some(response.service);
     c.observed = Some(Instant::now());
     Ok(receipt)
 }
 impl RemotePolicyBackend {
+    pub fn rpent_client(&self) -> RpentPolicyClient {
+        RpentPolicyClient {
+            cache: self.cache.clone(),
+            commands: self.commands.clone(),
+        }
+    }
+
     /// Start polling even when the independent service is offline, so the UI stays available.
     pub fn connect(socket: PathBuf) -> Result<Self, String> {
         if !socket.is_absolute() {
@@ -396,6 +600,7 @@ impl RemotePolicyBackend {
         let mut unavailable = UnavailableBackend;
         let cache = Arc::new(Mutex::new(Cached {
             snapshot: offline(unavailable.snapshot(), None),
+            rpent: RpentSnapshot::default(),
             service: None,
             observed: None,
         }));
@@ -516,6 +721,10 @@ impl RemotePolicyBackend {
             ControlCommand::StandUp {} => json!({"kind":"stand_up"}),
             ControlCommand::StopAndStand {} => json!({"kind":"stop_and_stand"}),
             ControlCommand::SwitchMode { mode } => json!({"kind":"switch_mode","parameters":mode}),
+            ControlCommand::SelectModel { model_id } => json!({"kind":"select_model","parameters":model_id}),
+            ControlCommand::SetVelocity { vx_mm_s, wz_mrad_s } => {
+                json!({"kind":"set_velocity","parameters":{"vx_mm_s":vx_mm_s,"wz_mrad_s":wz_mrad_s}})
+            }
         };
         let issued = clock_ns()?;
         let age = Instant::now()
@@ -564,7 +773,7 @@ mod cache_order_tests {
     #[test]
     fn delayed_poll_cannot_undo_receipt_but_new_process_can_reset_generation(){
         let mut unavailable=UnavailableBackend;
-        let cache=Arc::new(Mutex::new(Cached {snapshot:unavailable.snapshot(),service:None,observed:None}));
+        let cache=Arc::new(Mutex::new(Cached {snapshot:unavailable.snapshot(),rpent:RpentSnapshot::default(),service:None,observed:None}));
         apply(&cache,reply("first",11)).unwrap();
         assert_eq!(apply(&cache,reply("first",9)).unwrap().generation,11);
         assert_eq!(cache.lock().unwrap().snapshot.generation,11);

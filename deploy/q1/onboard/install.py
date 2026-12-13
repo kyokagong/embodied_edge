@@ -95,7 +95,7 @@ def main(c):
         fd=os.open(key,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
         with os.fdopen(fd,'wb') as stream:stream.write(old_key.read_bytes())
     if key.is_symlink() or not key.is_file() or key.stat().st_mode&0o077:raise ValueError('existing private runtime key required')
-    entry={'source':{'joint_topic':'/aima/hal/joint/state','imu_topic':'/aima/hal/imu/state','max_sample_age_ns':100000000,
+    entry={'source':{'joint_topic':'/aima/hal/joint/state','imu_topic':'/aima/hal/imu/state','max_sample_age_ns':200000000,
         'max_pair_skew_ns':20000000,'max_clock_uncertainty_ns':5000000,'joint_clock':None,'imu_clock':None,'imu_installation':None},'write':None}
     sdk_config=cfg/'onboard-sdk.json';sdk_hash=put(sdk_config,entry)
     release=Path(c['console']);manifest=json.loads((release/'model/release.json').read_text())
@@ -118,6 +118,10 @@ def main(c):
     engine=c.get('engine','onnx')
     if engine=='rknn':
         policy['rknn_core_mask']=int(c.get('rknn_core_mask',0))
+    bfm_dir=home/'models'/'q1_bfm_zero_v18_20261207'
+    if (bfm_dir/'deployment_contract.json').is_file():
+        policy['bfm_package']=str(bfm_dir)
+        policy['bfm_threads']=2
     runner={'schema':'embodied.policy.runner/v1','engine':engine,'model_contract':('mimic-compact-ref-feedback/v1' if manifest['family']=='mimic' else 'blinkmorph-v1'),'policy':policy}
     policy_config=cfg/'onboard-policy.json';policy_hash=put(policy_config,runner)
     helper=release/'tools/sdk-session.py'
@@ -129,7 +133,7 @@ def main(c):
     if hashlib.sha256(installed.read_bytes()).hexdigest()!=c['neutral_helper_sha256']:raise ValueError('installed helper changed')
     put(active,{'schema':'embodied.q1.onboard-active/v2','deployment_mode':'ordinary_process','release':str(release),
         'sdk_release':c['sdk'],'sdk_config':str(sdk_config),'sdk_config_sha256':sdk_hash,'policy_config':str(policy_config),
-        'policy_config_sha256':policy_hash,'publisher_enabled':False,'listen':c['host']+':8772','telemetry_file':str(state/'sdk.json'),
+        'policy_config_sha256':policy_hash,'publisher_enabled':False,'listen':c['host']+':8772','rpent_listen':'0.0.0.0:8080','camera_enabled':False,'camera_url':'http://127.0.0.1:8774/v1/camera/head','telemetry_file':str(state/'sdk.json'),
         'sdk_journal':str(logs/'sdk-flight'),'policy_socket':str(policy_socket_path()),'process_state_dir':str(state/'processes'),
         'process_log_dir':str(logs/'processes'),'model_package':str(model),**odometry})
     manager=release/'tools/processes.py'

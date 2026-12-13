@@ -4,6 +4,7 @@
 
 | 设计 | 范围 | 状态 |
 | --- | --- | --- |
+| [Policy-Runner 多模型与多算法适配架构升级](2026-12-05-policy-runner-model-adapter-architecture.md) | 终端推理后端升级、统一算法适配层（BFM/SuperMimic/MorphMimic）、可复用 I/O 积木与配置驱动装配 | Phase 1-3 及 BFM/SuperMimic/MorphMimic 软件适配与单测已落地；真机模型包 golden、终端板基准与真机动作待验收 |
 | [浏览器命令与机器人自主执行](browser-independent-control.md) | 移除浏览器独占操作权、心跳与生命周期停止 | 已部署，未使能推理与页面检查通过；真实动作待验收 |
 | [BlinkMorph 7000 与连续站立控制](blinkmorph-7000-controller.md) | 新权重、半蹲起身、最终站姿和运行中切换参考 | 已实现并正常部署；未使能推理验证通过，真实动作待验收 |
 | [BlinkMorph 双模型与控制台双模式](2026-11-15-blinkmorph-dual-model.md) | 模型拆分、页面流程、模式切换、服务装配与验收 | 设计稿；最小架构实现已接入，待现场验收 |

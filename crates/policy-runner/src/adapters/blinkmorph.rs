@@ -16,3 +16,7 @@ pub mod collection;
 pub mod compact;
 
 pub mod compact_live;
+
+pub mod lift_guard;
+
+pub mod rpent;

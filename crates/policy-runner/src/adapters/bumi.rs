@@ -1,7 +1,9 @@
 //! Bumi 40000-step writable policy adapter (CUDA ONNX + 3-motion library).
 //! Startup stays disarmed with zero motor commands; operator commands enable, stand,
 //! play selected motions, return to neutral, or stop/disable motors.
-use crate::backend::{onnx::build_session, BackendOptions, EngineKind};
+use crate::backend::{
+    load_graph, BackendOptions, EngineKind, GraphSpec, InferenceGraph, TensorSpec,
+};
 use crate::service_rpc::{Handler, RpcServer};
 use edge_core::{
     bumi::{Snapshot, CONTRACT, NATIVE_JOINT_NAMES, NATIVE_TO_HARDWARE},
@@ -10,11 +12,6 @@ use edge_core::{
         VerifiedConfig,
     },
     policy_rpc::{clock_ns, read_frame, write_frame, ServiceInfo},
-};
-use ort::{
-    session::Session,
-    tensor::TensorElementType,
-    value::{TensorRef, ValueType},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,24 +52,13 @@ pub struct Config {
 
 struct Model {
     engine: EngineKind,
-    session: Session,
+    graph: Box<dyn InferenceGraph>,
     meta: BumiMetadata,
-}
-
-fn check_f32_1xn(t: &ValueType, width: usize) -> bool {
-    matches!(
-        t,
-        ValueType::Tensor { ty: TensorElementType::Float32, shape, .. }
-            if shape.len() == 2 && (shape[0] == 1 || shape[0] < 0) && shape[1] == width as i64
-    )
 }
 
 impl Model {
     fn load(c: &Config) -> Result<Self, String> {
         let engine = EngineKind::parse(&c.engine)?;
-        if !matches!(engine, EngineKind::OnnxCpu | EngineKind::OnnxCuda) {
-            return Err(format!("bumi_unsupported_policy_engine: {}", c.engine));
-        }
         if c.schema != "embodied.policy.runner/v1"
             || c.model_contract != CONTRACT
             || c.model_id.is_empty()
@@ -95,32 +81,20 @@ impl Model {
             cuda_device_id: c.cuda_device_id,
             rknn_core_mask: 0,
         };
-        let session = build_session(&c.model_path, "bumi_motion", &options)?;
-        if session.inputs.len() != 3 || session.outputs.len() != 1 {
-            return Err("bumi_model_arity_mismatch".into());
-        }
-        for (name, width) in [
-            ("obs_history", 930usize),
-            ("goal_motion", 670usize),
-            ("ref_feedback", 160usize),
-        ] {
-            let inp = session
-                .inputs
-                .iter()
-                .find(|i| i.name == name)
-                .ok_or_else(|| format!("bumi_model_input_missing:{name}"))?;
-            if !check_f32_1xn(&inp.input_type, width) {
-                return Err(format!("bumi_model_input_shape_mismatch:{name}"));
-            }
-        }
-        if session.outputs[0].name != "action_motion"
-            || !check_f32_1xn(&session.outputs[0].output_type, 29)
-        {
-            return Err("bumi_model_output_mismatch".into());
-        }
+        let spec = GraphSpec {
+            role: "bumi_motion".into(),
+            artifact_path: c.model_path.clone(),
+            inputs: vec![
+                TensorSpec::f32_1xn("obs_history", 930),
+                TensorSpec::f32_1xn("goal_motion", 670),
+                TensorSpec::f32_1xn("ref_feedback", 160),
+            ],
+            outputs: vec![TensorSpec::f32_1xn("action_motion", 29)],
+        };
+        let graph = load_graph(&spec, &options)?;
         let mut model = Self {
             engine,
-            session,
+            graph,
             meta,
         };
         // Real warmup with valid ref_feedback validity bits so NaN guard passes.
@@ -141,24 +115,12 @@ impl Model {
         if obs_history.len() != 930 {
             return Err("bumi_obs_history_len_invalid".into());
         }
-        let obs_t = TensorRef::from_array_view(([1usize, 930], obs_history))
-            .map_err(|e| e.to_string())?;
-        let goal_t = TensorRef::from_array_view(([1usize, 670], goal_motion.as_slice()))
-            .map_err(|e| e.to_string())?;
-        let fb_t = TensorRef::from_array_view(([1usize, 160], ref_feedback.as_slice()))
-            .map_err(|e| e.to_string())?;
-        let out = self
-            .session
-            .run(ort::inputs![
-                "obs_history" => obs_t,
-                "goal_motion" => goal_t,
-                "ref_feedback" => fb_t
-            ])
-            .map_err(|e| e.to_string())?;
-        let (shape, data) = out["action_motion"]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| e.to_string())?;
-        if shape.as_ref() != [1, 29] || data.len() != 29 || data.iter().any(|v| !v.is_finite()) {
+        let data = self.graph.run(&[
+            ("obs_history", obs_history),
+            ("goal_motion", goal_motion.as_slice()),
+            ("ref_feedback", ref_feedback.as_slice()),
+        ])?;
+        if data.len() != 29 || data.iter().any(|v| !v.is_finite()) {
             return Err("bumi_invalid_model_output".into());
         }
         for (i, &v) in data.iter().enumerate() {
@@ -354,10 +316,13 @@ impl Tasks {
             d["runtime_state"] = json!(if b.connected { rt_state } else { "waiting_feedback" });
         }
         let clip = &self.catalog.clips[self.active_clip];
+        if self.is_policy_active() {
+            b.task = Some(clip.name.clone());
+        }
         b.metrics["reference_progress"] = json!({
             "clip_id": clip.name,
             "frame": self.cursor,
-            "start": if matches!(self.stage, ControlStage::PolicyStandup) { self.getup_start } else { 0 },
+            "start": if matches!(self.stage, ControlStage::PolicyStandup) || self.catalog.clips[self.active_clip].start_frame.is_some() { self.catalog.clips[self.active_clip].start_frame.unwrap_or(0) } else { 0 },
             "end": clip.frames,
             "advancing": self.is_policy_active(),
         });
@@ -397,11 +362,7 @@ impl Tasks {
                 self.selected = index;
                 if self.is_policy_active() {
                     self.active_clip = index;
-                    self.cursor = if index == self.getup_idx {
-                        self.getup_start
-                    } else {
-                        0
-                    };
+                    self.cursor = self.catalog.clips[index].start_frame.unwrap_or(0);
                     self.features.reset_alignment();
                     self.stage = if index == self.neutral_idx {
                         ControlStage::PolicyNeutral
@@ -485,11 +446,7 @@ impl Tasks {
                 }
                 let was_running = self.is_policy_active();
                 self.active_clip = self.selected;
-                self.cursor = if self.selected == self.getup_idx {
-                    self.getup_start
-                } else {
-                    0
-                };
+                self.cursor = self.catalog.clips[self.selected].start_frame.unwrap_or(0);
                 if was_running {
                     self.features.reset_alignment();
                 } else {
@@ -526,6 +483,13 @@ impl Tasks {
             }
             PolicyCommand::OperatorInput { .. } => {
                 return Err("browser_operator_input_removed_use_start_or_stop".into());
+            }
+            PolicyCommand::RpentExecute5pt { .. }
+            | PolicyCommand::RpentMotion { .. }
+            | PolicyCommand::RpentStop { .. }
+            | PolicyCommand::SelectModel(_)
+            | PolicyCommand::SetVelocity { .. } => {
+                return Err("rpent_not_supported_on_bumi".into());
             }
         }
         b.generation = b.generation.checked_add(1).ok_or("generation_exhausted")?;
@@ -593,7 +557,7 @@ pub fn run(c: Config, socket: &Path, shutdown: &AtomicBool) -> Result<(), String
     )
     .map_err(|e| e.to_string())?;
 
-    let config_id = "bumi-40000-cuda-v1".to_string();
+    let config_id = format!("{}-cuda-v1", c.model_id);
     let initial = BackendSnapshot {
         latest_inference: None,
         log_status: json!({"healthy":true,"sample_hz":10}),
@@ -657,7 +621,7 @@ pub fn run(c: Config, socket: &Path, shutdown: &AtomicBool) -> Result<(), String
             model_id: c.model_id.clone(),
             valid: true,
             digest: config_digest,
-            reason: Some("bumi_40000_cuda_writable_configuration".into()),
+            reason: Some(format!("{}_cuda_writable_configuration", c.model_id)),
         }],
         selected_model: Some(c.model_id.clone()),
         mode: Some(Mode::Motion),
@@ -865,7 +829,12 @@ pub fn run(c: Config, socket: &Path, shutdown: &AtomicBool) -> Result<(), String
                         b.metrics["published"] = json!(pub_cnt);
                         published_now = true;
                         sent_target = Some(policy_target);
-                        if tasks.cursor + 1 >= tasks.catalog.clips[tasks.active_clip].frames {
+                        let clip_end = tasks.catalog.clips[tasks.active_clip]
+                            .hold_frame
+                            .unwrap_or(tasks.catalog.clips[tasks.active_clip].frames);
+                        if tasks.cursor + 1 >= clip_end
+                            || tasks.cursor + 1 >= tasks.catalog.clips[tasks.active_clip].frames
+                        {
                             tasks.active_clip = tasks.neutral_idx;
                             tasks.cursor = 0;
                             tasks.features.reset_alignment();

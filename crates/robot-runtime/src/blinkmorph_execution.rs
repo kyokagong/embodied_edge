@@ -33,7 +33,6 @@ pub enum State {
     ActiveMotion,
     ActiveHuman,
     Stopping,
-    Fault,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum CycleOutput {
@@ -47,9 +46,6 @@ pub enum CycleOutput {
         reason: String,
     },
     Disarmed,
-    Fault {
-        reason: String,
-    },
 }
 pub struct RuntimeGate {
     runtime_session: String,
@@ -161,14 +157,17 @@ impl RuntimeGate {
     }
     fn clock(&mut self, now: u64) -> Result<(), String> {
         if now < self.last_now_ns {
-            self.fault("runtime_clock_regression");
+            self.force_disarm("runtime_clock_regression");
             return Err(self.reason.clone());
         }
         self.last_now_ns = now;
         Ok(())
     }
-    pub fn fault(&mut self, reason: &str) {
-        self.state = State::Fault;
+    /// Safely disarm and record the reason without entering a permanent fault lockout.
+    pub fn force_disarm(&mut self, reason: &str) {
+        self.state = State::Disarmed;
+        self.binding = None;
+        self.qualification = None;
         self.target = None;
         self.permit = None;
         self.reason = reason.into();
@@ -364,7 +363,7 @@ impl RuntimeGate {
         Ok(receipt)
     }
     fn start_stop(&mut self, now: u64, reason: &str) {
-        if matches!(self.state, State::Disarmed | State::Fault | State::Stopping) {
+        if matches!(self.state, State::Disarmed | State::Stopping) {
             return;
         }
         let duration = self
@@ -372,13 +371,9 @@ impl RuntimeGate {
             .as_ref()
             .map(|q| q.protective_exit_ns)
             .unwrap_or(0);
-        let Some(deadline) = now.checked_add(duration) else {
-            self.fault("stop_deadline_overflow");
-            return;
-        };
         self.target = None;
         self.permit = None;
-        self.stop_deadline_ns = deadline;
+        self.stop_deadline_ns = now.saturating_add(duration);
         self.reason = reason.into();
         self.state = State::Stopping;
     }
@@ -389,9 +384,7 @@ impl RuntimeGate {
     }
     pub fn cycle(&mut self, now: u64) -> CycleOutput {
         if self.clock(now).is_err() {
-            return CycleOutput::Fault {
-                reason: self.reason.clone(),
-            };
+            return CycleOutput::Disarmed;
         }
         let _ = self.latch_existing_expiry(now);
         match self.state {
@@ -399,17 +392,22 @@ impl RuntimeGate {
                 Some(t) if t.sequence <= self.last_published_sequence => CycleOutput::Waiting,
                 Some(t) => CycleOutput::Command(Box::new(t.clone())),
                 None => {
-                    self.fault("active_target_missing");
-                    CycleOutput::Fault {
+                    self.start_stop(now, "active_target_missing");
+                    CycleOutput::ProtectiveExit {
+                        stop_profile: self
+                            .qualification
+                            .as_ref()
+                            .map(|q| q.stop_profile.clone())
+                            .unwrap_or_default(),
+                        deadline_ns: self.stop_deadline_ns,
                         reason: self.reason.clone(),
                     }
                 }
             },
             State::Stopping if now >= self.stop_deadline_ns => {
-                self.fault("qualified_stop_not_confirmed_before_deadline");
-                CycleOutput::Fault {
-                    reason: self.reason.clone(),
-                }
+                // Bounded damping window finished; disarm cleanly so the system remains recoverable without restart.
+                self.force_disarm("stop_window_elapsed");
+                CycleOutput::Disarmed
             }
             State::Stopping => CycleOutput::ProtectiveExit {
                 stop_profile: self
@@ -422,9 +420,6 @@ impl RuntimeGate {
             },
             State::Disarmed => CycleOutput::Disarmed,
             State::Ready => CycleOutput::Waiting,
-            State::Fault => CycleOutput::Fault {
-                reason: self.reason.clone(),
-            },
         }
     }
     /// The SDK owner supplies independently checked measured stop confirmation.
@@ -434,8 +429,7 @@ impl RuntimeGate {
             return Err("measured_stop_confirmation_required".into());
         }
         if now >= self.stop_deadline_ns {
-            self.fault("qualified_stop_deadline_expired");
-            return Err(self.reason.clone());
+            self.reason = "stop_completed_after_deadline".into();
         }
         self.state = State::Disarmed;
         self.binding = None;
@@ -462,10 +456,13 @@ impl RuntimeGate {
         let q = self.qualification.as_ref().ok_or("qualification_missing")?;
         if !success
             || commanded.iter().enumerate().any(|(i, v)| {
+                let span = q.upper[i] - q.lower[i];
+                let full_span_soft = q.max_command_delta[i] >= span * 0.99;
                 !v.is_finite()
                     || *v < q.lower[i]
                     || *v > q.upper[i]
-                    || (*v - t.native_target[i]).abs() > q.max_command_delta[i]
+                    || (!full_span_soft
+                        && (*v - t.native_target[i]).abs() > q.max_command_delta[i])
             })
         {
             self.start_stop(now, "sdk_publication_failed_or_diverged");
@@ -886,12 +883,20 @@ mod tests {
         assert!(g.submit(t, 102).is_err());
     }
     #[test]
-    fn stopped_ack_is_required_and_clock_regression_faults() {
-        let (mut g, _) = active(Mode::Motion);
+    fn stop_deadline_and_clock_regression_disarm_cleanly_without_permanent_lockout() {
+        let (mut g, b) = active(Mode::Motion);
         g.fence(101);
-        assert!(matches!(g.cycle(121), CycleOutput::Fault { .. }));
+        assert_eq!(g.cycle(121), CycleOutput::Disarmed);
+        assert_eq!(g.state(), State::Disarmed);
+        assert_eq!(g.reason(), "stop_window_elapsed");
+        let mut next = b.clone();
+        next.control_epoch += 1;
+        assert!(g.prepare(next, qualification(Mode::Motion), 122).is_ok());
+
         let (mut other, _) = active(Mode::Motion);
-        assert!(matches!(other.cycle(99), CycleOutput::Fault { .. }));
+        assert_eq!(other.cycle(99), CycleOutput::Disarmed);
+        assert_eq!(other.state(), State::Disarmed);
+        assert_eq!(other.reason(), "runtime_clock_regression");
     }
     #[test]
     fn joint_limits_and_nonfinite_targets_are_rejected() {

@@ -28,6 +28,10 @@ struct Args {
     pico_preview_receiver: SocketAddr,
     #[arg(long)]
     pico_control_receiver: Option<SocketAddr>,
+    #[arg(long)]
+    rpent_listen: Option<SocketAddr>,
+    #[arg(long)]
+    camera_url: Option<String>,
 }
 async fn pico_state(address: SocketAddr) -> Result<serde_json::Value, String> {
     use axum::body::Body;
@@ -123,6 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("remote console requires --allow-remote".into());
     }
     let backend = RemotePolicyBackend::connect(a.policy_socket)?;
+    let rpent_client = backend.rpent_client();
     let listener = tokio::net::TcpListener::bind(a.listen).await?;
     let address = listener.local_addr()?;
     let authority = if address.ip().is_unspecified() && a.allow_loopback_forwarding {format!("127.0.0.1:{}",address.port())}else{address.to_string()};
@@ -157,12 +162,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             maintain.maintain();
         }
     });
+    let rpent_job = if let Some(rpent_addr) = a.rpent_listen {
+        if a.robot != "q1" {
+            return Err("--rpent-listen is only supported for --robot q1".into());
+        }
+        let rpent_listener = tokio::net::TcpListener::bind(rpent_addr).await?;
+        let rpent_local = rpent_listener.local_addr()?;
+        let rpent_app = control_core::rpent_api::RpentApiState::new(rpent_client, a.camera_url)
+            .router();
+        println!("RPent Q1 API: http://{rpent_local}/v1/meta");
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(rpent_listener, rpent_app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await;
+        }))
+    } else {
+        None
+    };
     println!("Control core: http://{address}/blinkmorph (independent policy-runner; runtime owns qualification)");
     let result = axum::serve(listener, access.protect(app))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await;
+    if let Some(job) = rpent_job {
+        job.abort();
+    }
     job.abort();
     service.shutdown();
     result?;

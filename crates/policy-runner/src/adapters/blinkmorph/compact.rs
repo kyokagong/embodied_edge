@@ -68,7 +68,8 @@ impl Package {
             return Err("mimic_compact_metadata_contract_mismatch".into());
         }
         let c = &m["ref_feedback_contract"];
-        if c["version"] != 1
+        let ref_version = c["version"].as_u64();
+        if !matches!(ref_version, Some(1 | 2))
             || c["reference_frame"] != "fixed_episode_world"
             || c["reference_clock"] != "current_physics_frame"
             || c["position_error_frame"] != "current_pelvis"
@@ -184,15 +185,9 @@ impl Models {
                 artifact_path,
                 inputs: signature
                     .iter()
-                    .map(|(name, width)| TensorSpec {
-                        name: (*name).into(),
-                        width: *width,
-                    })
+                    .map(|(name, width)| TensorSpec::f32_1xn(*name, *width))
                     .collect(),
-                output: TensorSpec {
-                    name: output.into(),
-                    width: 29,
-                },
+                outputs: vec![TensorSpec::f32_1xn(output, 29)],
             };
             load_graph(&spec, options)
         };
@@ -245,6 +240,7 @@ impl Models {
         }
         let identity = serde_json::json!({
             "contract": "mimic-compact-ref-feedback/v1",
+            "ref_feedback_version": p.metadata["ref_feedback_contract"]["version"],
             "backend": options.engine.as_str(),
             "iteration": p.metadata["iteration"],
             "human_horizon": human_horizon,

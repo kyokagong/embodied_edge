@@ -371,7 +371,7 @@ pub fn load(p: &Package) -> Result<Vec<Clip>, String> {
         .filter(|c| c["robot"] == p.robot && (c["status"] == "candidate_not_hardware_qualified"
             || ((p.is_compact() || p.source_manifest_sha == MANIFEST_SHA_20000)
                 && c["status"] == "simulation_reference_not_hardware_qualified"
-                && c["name"].as_str().is_some_and(|n| n.starts_with("dance") || n.starts_with("motiondecode_baji_")))))
+                && c["name"].as_str().is_some_and(|n| n.starts_with("dance") || n.starts_with("walk") || n.starts_with("turn") || n.starts_with("motiondecode_")))))
     {
         let path = p.verified_file(c["file"].as_str().ok_or("Missing reference path")?)?;
         if crate::integrity::hash(&path)? != c["sha256"].as_str().ok_or("Missing clip digest")? {
@@ -401,6 +401,26 @@ mod catalog_bounds_tests {
             assert!(validate_candidate_count(count).is_err());
         }
     }
+
+    #[test]
+    fn q1_mimic_20000_20261212_release_loads_with_pendulum_shake_2() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/policies/q1/mimic/q1-mimic-20000-c86467178c4313cb");
+        if !dir.exists() {
+            return;
+        }
+        let trust = super::super::package::PackageTrust {
+            source_manifest_sha256: "b7d4e9085087b5e4f129f5f0cab19adf4fefab4cc2c5450a638e676075f0f3f7".into(),
+            model_sha256: "26ef5c96cac528c31450b2d6718b7fde67c2b32f9673f33dd31cf4971e300370".into(),
+            metadata_sha256: "384e4436ba8b4505df5498d523c666ca0a50b8a0213ab1eb5190d8d80dea73af".into(),
+        };
+        let m = super::super::release::open_pinned(&dir, &trust).unwrap();
+        assert_eq!(m.release_id, "q1-mimic-20000-c86467178c4313cb");
+        let p = super::super::package::Package::load_pinned(&dir.join("bundle"), "q1", &trust).unwrap();
+        p.compact_source().unwrap();
+        let clips = super::load(&p).unwrap();
+        assert!(clips.iter().any(|c| c.name == "motiondecode_dance_Pendulum_Shake_2_81574456"));
+    }
 }
 
 /// The paired human frame at the same natural standing target used by Q1 recovery.
@@ -414,7 +434,10 @@ pub fn load_teleop_neutral(p: &Package) -> Result<Option<super::features::HumanP
         .iter().filter(|row| row["robot"] == "q1" && row["category"] == "half_squat");
     let row = rows.next().ok_or("teleop_neutral_reference_missing")?;
     if rows.next().is_some() { return Err("duplicate_teleop_neutral_reference".into()); }
-    let path = p.verified_file(row["human_file"].as_str().ok_or("human_reference_missing")?)?;
+    let Some(human_file) = row["human_file"].as_str() else {
+        return Ok(None);
+    };
+    let path = p.verified_file(human_file)?;
     if crate::integrity::hash(&path)? != row["human_sha256"].as_str().ok_or("human_reference_digest_missing")? {
         return Err("human_reference_digest_mismatch".into());
     }

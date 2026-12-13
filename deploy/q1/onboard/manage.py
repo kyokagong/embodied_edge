@@ -128,9 +128,15 @@ def command(active_path, service):
         private_json(config)
         if digest(config)!=c.get('odometry_config_sha256'):raise ValueError('odometry configuration digest mismatch')
         return [str(release/'run'),'q1-odometry','--config',str(config)]
+    if service == 'camera':
+        return [str(release/'run'),'q1-camera','--host','127.0.0.1','--port','8774']
     if service == 'console':
         argv = [str(release / 'run'),'control-core','--policy-socket',str(socket),
                 '--listen', c['listen'],'--allow-remote','--q1-feedback-file', c['telemetry_file']]
+        if c.get('rpent_listen'):
+            argv += ['--rpent-listen', c['rpent_listen']]
+        if c.get('camera_url'):
+            argv += ['--camera-url', c['camera_url']]
         if policy.get('pico_state'):
             argv += ['--pico-control-receiver', policy['pico_state']]
         if c.get('trial_profile_file'):
@@ -158,7 +164,7 @@ def command(active_path, service):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--active', type=Path, required=True)
-    parser.add_argument('service', choices=['sdk', 'policy', 'console', 'odometry'])
+    parser.add_argument('service', choices=['sdk', 'policy', 'console', 'odometry', 'camera'])
     parser.add_argument('--verify-only', action='store_true')
     a = parser.parse_args()
     argv = command(a.active, a.service)

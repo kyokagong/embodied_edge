@@ -283,7 +283,9 @@ fn connection(
                 qd: [0.; 22],
                 gyro: [0.; 3],
                 pelvis_quaternion: [1., 0., 0., 0.],
-                world_odometry: None,
+                linear_acceleration: None,
+        motor_effort: None,
+        world_odometry: None,
             };
             let stopped = if s.fenced {
                 s.stopped

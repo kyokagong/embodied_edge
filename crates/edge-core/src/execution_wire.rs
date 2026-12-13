@@ -76,6 +76,12 @@ pub struct Observation {
     pub gyro: [f32; 3],
     /// Pelvis IMU in project world, wxyz; installation transform is runtime-local.
     pub pelvis_quaternion: [f32; 4],
+    /// Pelvis-frame IMU linear acceleration (m/s^2), forwarded from SDK for policy-side guards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_acceleration: Option<[f32; 3]>,
+    /// Measured motor effort (Nm) in native 22-joint order, forwarded from SDK for policy-side guards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_effort: Option<[f32; 22]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_odometry: Option<WorldOdometry>,
 }
@@ -92,6 +98,12 @@ impl Observation {
                 .chain(self.gyro.iter())
                 .chain(self.pelvis_quaternion.iter())
                 .all(|v| v.is_finite())
+            || self
+                .linear_acceleration
+                .is_some_and(|a| !a.iter().all(|v| v.is_finite()))
+            || self
+                .motor_effort
+                .is_some_and(|e| !e.iter().all(|v| v.is_finite()))
             || (norm - 1.).abs() > 0.01
         {
             return Err("invalid_runtime_observation".into());
@@ -130,6 +142,14 @@ pub enum Request {
         human: Option<HumanInput>,
     },
     Target {
+        target: Target,
+    },
+    /// Combined single-round-trip cycle request: atomically updates the permit
+    /// for the observation used to compute `target`, submits and publishes `target`,
+    /// and returns the receipt alongside the freshest observation for the next cycle.
+    PermitAndTarget {
+        operator_expires_ns: u64,
+        human: Option<HumanInput>,
         target: Target,
     },
     Fence {

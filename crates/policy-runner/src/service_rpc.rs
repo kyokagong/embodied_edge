@@ -85,11 +85,21 @@ pub fn read_config(path: &Path) -> Result<RunnerConfig, String> {
 pub fn run_file(path: &Path, socket: &Path, shutdown: &AtomicBool) -> Result<(), String> {
     let bytes = read_config_bytes(path)?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if value["model_contract"] == edge_core::bumi::CONTRACT {
+    if value["schema"] == crate::config::SCHEMA_V2 {
+        let cfg = crate::config::RunnerConfigV2::from_bytes(&bytes)?;
+        crate::runtime::run_v2(cfg, socket, shutdown)
+    } else if value["model_contract"] == edge_core::bumi::CONTRACT {
         crate::adapters::bumi::run(
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?, socket, shutdown)
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            socket,
+            shutdown,
+        )
     } else {
-        run(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?, socket, shutdown)
+        run(
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            socket,
+            shutdown,
+        )
     }
 }
 /// Transport handlers receive the original local monotonic age, including IPC waiting.

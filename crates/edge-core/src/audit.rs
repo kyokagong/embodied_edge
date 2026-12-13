@@ -33,6 +33,7 @@ pub struct Journal {
     debug: Option<crate::debug_log::Recorder>,
     operational: bool,
     preserve_all: bool,
+    info_only: bool,
     failed: Arc<AtomicBool>,
     metrics: Arc<Mutex<Metrics>>,
     join: Option<thread::JoinHandle<()>>,
@@ -502,6 +503,7 @@ impl Journal {
             debug: None,
             operational: false,
             preserve_all: false,
+            info_only: false,
             failed,
             metrics,
             join: Some(join),
@@ -524,7 +526,17 @@ impl Journal {
     pub fn debug(&self) -> Option<&crate::debug_log::Recorder> {
         self.debug.as_ref().filter(|recorder| recorder.enabled())
     }
+    pub fn with_info_only(mut self, info_only: bool) -> Self {
+        self.info_only = info_only;
+        self
+    }
+    pub fn is_info_only(&self) -> bool {
+        self.info_only
+    }
     pub fn record(&self, value: Value) -> Result<(), String> {
+        if self.info_only {
+            return self.check();
+        }
         self.enqueue(value, false)
     }
     /// Reserved for operations, task transitions, stops and real faults. A bounded

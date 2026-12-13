@@ -31,6 +31,13 @@ pub enum ControlCommand {
     SwitchMode {
         mode: Mode,
     },
+    SelectModel {
+        model_id: String,
+    },
+    SetVelocity {
+        vx_mm_s: i32,
+        wz_mrad_s: i32,
+    },
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Model {
@@ -118,6 +125,27 @@ pub enum PolicyCommand {
     StandUp,
     StopAndStand,
     SwitchMode(Mode),
+    SelectModel(String),
+    SetVelocity {
+        vx_mm_s: i32,
+        wz_mrad_s: i32,
+    },
+    RpentExecute5pt {
+        task_id: String,
+        trajectory_id: String,
+        fps: u32,
+        robot_pos_w: Vec<[[f32; 3]; 5]>,
+        robot_quat_w: Vec<[[f32; 4]; 5]>,
+        return_to_neutral: bool,
+    },
+    RpentMotion {
+        task_id: String,
+        name: String,
+        duration_ms: u32,
+    },
+    RpentStop {
+        mode: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]

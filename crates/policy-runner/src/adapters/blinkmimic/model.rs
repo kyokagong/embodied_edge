@@ -1,65 +1,39 @@
 //! Native dual-input inference. The graph and package independently describe the same ABI.
 use super::{observation::command_goal, package::Package, reference};
-use edge_core::model::{ModelInterface, TensorSpec};
+use crate::backend::{load_graph, BackendOptions, GraphSpec, InferenceGraph, TensorSpec};
 use ndarray::{Array2, Array3};
 use ndarray_npy::NpzReader;
-use ort::{
-    session::Session,
-    tensor::TensorElementType,
-    value::{Tensor, ValueType},
-};
 use serde_json::{json, Value};
 
 pub struct Model {
-    session: Session,
+    graph: Box<dyn InferenceGraph>,
 }
-fn tensor_spec(name: &str, tensor: &ValueType) -> TensorSpec {
-    match tensor {
-        ValueType::Tensor { ty, shape, .. } => TensorSpec {
-            name: name.into(),
-            dtype: if *ty == TensorElementType::Float32 {
-                "float32"
-            } else {
-                "unsupported"
-            }
-            .into(),
-            shape: shape.to_vec(),
-        },
-        _ => TensorSpec {
-            name: name.into(),
-            dtype: "unsupported".into(),
-            shape: vec![],
-        },
-    }
-}
+
 impl Model {
     pub fn load(package: &Package, threads: usize) -> Result<Self, String> {
         if !(1..=4).contains(&threads) {
             return Err("ORT intra-op threads must be 1..4".into());
         }
+        Self::load_with_backend(package, &BackendOptions::onnx_cpu(threads))
+    }
+
+    pub fn load_with_backend(package: &Package, options: &BackendOptions) -> Result<Self, String> {
         if crate::integrity::hash(&package.model_path)? != package.model_sha256 {
             return Err("Native model changed after package validation".into());
         }
-        let session = Session::builder()
-            .map_err(|e| e.to_string())?
-            .with_intra_threads(threads)
-            .map_err(|e| e.to_string())?
-            .commit_from_file(&package.model_path)
-            .map_err(|e| e.to_string())?;
-        super::platform::native_interface().validate(&ModelInterface {
-            inputs: session
-                .inputs
-                .iter()
-                .map(|i| tensor_spec(&i.name, &i.input_type))
-                .collect(),
-            outputs: session
-                .outputs
-                .iter()
-                .map(|o| tensor_spec(&o.name, &o.output_type))
-                .collect(),
-        })?;
-        Ok(Self { session })
+        let spec = GraphSpec {
+            role: "blinkmimic".into(),
+            artifact_path: package.model_path.clone(),
+            inputs: vec![
+                TensorSpec::f32("obs_history", vec![1, 10, 78]),
+                TensorSpec::f32_1xn("goal", 594),
+            ],
+            outputs: vec![TensorSpec::f32_1xn("actions", 22)],
+        };
+        let graph = load_graph(&spec, options)?;
+        Ok(Self { graph })
     }
+
     pub fn infer(&mut self, history: &[f32], goal: &[f32]) -> Result<[f32; 22], String> {
         if history.len() != 780
             || goal.len() != 594
@@ -67,17 +41,10 @@ impl Model {
         {
             return Err("Invalid native ONNX inputs".into());
         }
-        let h =
-            Tensor::from_array(([1usize, 10, 78], history.to_vec())).map_err(|e| e.to_string())?;
-        let g = Tensor::from_array(([1usize, 594], goal.to_vec())).map_err(|e| e.to_string())?;
-        let result = self
-            .session
-            .run(ort::inputs!["obs_history"=>h,"goal"=>g])
-            .map_err(|e| e.to_string())?;
-        let (shape, data) = result["actions"]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| e.to_string())?;
-        if shape.as_ref() != [1, 22] || data.len() != 22 || !data.iter().all(|v| v.is_finite()) {
+        let data = self
+            .graph
+            .run(&[("obs_history", history), ("goal", goal)])?;
+        if data.len() != 22 || !data.iter().all(|v| v.is_finite()) {
             return Err("Invalid native ONNX output".into());
         }
         Ok(std::array::from_fn(|i| data[i]))

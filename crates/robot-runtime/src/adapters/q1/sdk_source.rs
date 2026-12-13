@@ -582,7 +582,7 @@ impl Q1SourceCache {
         }
         (delay>0).then_some(delay)
     }
-    pub fn diagnostics(&self, now: u64) -> SourceDiagnostics {
+    fn evaluate(&self, now: u64) -> (Vec<String>, Vec<String>, Option<NativeJoints>, Option<ImuCovarianceDiagnostics>, Option<[u64; 2]>, Option<[u64; 2]>, Option<u64>, bool) {
         let mut blockers = Vec::new();
         let compatibility = self.config.sdk_compatibility.is_some();
         let mut warnings = if compatibility {
@@ -680,6 +680,11 @@ impl Q1SourceCache {
             }
         }
         let observed = joint_at.zip(imu_at).map(|(j, i)| j[0].min(i[0]));
+        (blockers, warnings, native, imu_covariance, joint_at, imu_at, observed, compatibility)
+    }
+    pub fn diagnostics(&self, now: u64) -> SourceDiagnostics {
+        let (blockers, warnings, native, imu_covariance, joint_at, imu_at, observed, compatibility) =
+            self.evaluate(now);
         SourceDiagnostics {
             generated_at_ns: now,
             mode: "READ_ONLY",
@@ -718,34 +723,19 @@ impl Q1SourceCache {
         }
     }
     #[cfg(feature = "execution-v3")]
-    pub fn motor_state_without_wait(
+    fn motor_state_from_evaluated(
         &self,
         now: u64,
-        previous: Option<crate::execution_v3_q1::Q1MotorState>,
+        blockers: &[String],
+        native: Option<NativeJoints>,
+        observed: Option<u64>,
+        compatibility: bool,
     ) -> Result<crate::execution_v3_q1::Q1MotorState, String> {
-        let current = self.motor_state(now);
-        if current.is_ok() { return current; }
-        let d = self.diagnostics(now);
-        let only_settling = !d.blockers.is_empty() && d.blockers.iter().all(|b| {
-            matches!(b.as_str(), "joint_publication_time_future_or_uncertain" | "imu_publication_time_future_or_uncertain")
-        });
-        if only_settling && self.publication_settle_delay_ns(now).is_some() {
-            if let Some(old) = previous.filter(|s| now.checked_sub(s.observed_at_ns).is_some_and(|age| age < self.config.max_sample_age_ns)) {
-                // Use an already-valid prior pair with its original sequence and
-                // timestamp. Never sleep a new publication into validity.
-                return Ok(old);
-            }
+        if !blockers.is_empty() || observed.is_none() {
+            return Err(format!("q1_source_unverified:{}", blockers.join(",")));
         }
-        current
-    }
-    #[cfg(feature = "execution-v3")]
-    pub fn motor_state(&self, now: u64) -> Result<crate::execution_v3_q1::Q1MotorState, String> {
-        let d = self.diagnostics(now);
-        if !d.control_input_usable {
-            return Err(format!("q1_source_unverified:{}", d.blockers.join(",")));
-        }
-        let native = d.native.ok_or("native_joint_state_missing")?;
-        let imu = d.imu.ok_or("imu_missing")?;
+        let native = native.ok_or("native_joint_state_missing")?;
+        let imu = self.imu.as_ref().map(|(i, _)| i).ok_or("imu_missing")?;
         let installation = self
             .config
             .imu_installation
@@ -765,18 +755,68 @@ impl Q1SourceCache {
         {
             return Err("imu_transformed_angular_velocity_overflow".into());
         }
+        let accel = rotate(installation.pelvis_from_imu, imu.linear_acceleration);
+        let linear_acceleration_pelvis = if accel
+            .iter()
+            .all(|v| v.is_finite() && (*v as f32).is_finite())
+        {
+            accel.map(|v| v as f32)
+        } else {
+            [0.; 3]
+        };
         Ok(crate::execution_v3_q1::Q1MotorState {
-            sequence: d.sequence,
-            observed_at_ns: d.conservative_observed_at_ns.ok_or("source_time_missing")?,
-            sample_time_verified: d.sample_time_verified,
+            sequence: self.sequence,
+            observed_at_ns: observed.ok_or("source_time_missing")?,
+            sample_time_verified: !compatibility && blockers.is_empty() && observed.is_some(),
             motor_position: native.position,
             motor_velocity: native.velocity,
             motor_effort: native.effort,
             temperature: native.temperature,
             gyro_pelvis: omega.map(|v| v as f32),
+            linear_acceleration_pelvis,
             pelvis_quaternion: q.map(|v| v as f32),
             world_odometry: self.world_odometry(now),
         })
+    }
+    #[cfg(feature = "execution-v3")]
+    pub fn motor_state_without_wait(
+        &self,
+        now: u64,
+        previous: Option<crate::execution_v3_q1::Q1MotorState>,
+    ) -> Result<crate::execution_v3_q1::Q1MotorState, String> {
+        let (blockers, _, native, _, _, _, observed, compatibility) = self.evaluate(now);
+        let current = self.motor_state_from_evaluated(now, &blockers, native, observed, compatibility);
+        if current.is_ok() {
+            return current;
+        }
+        let only_settling = !blockers.is_empty() && blockers.iter().all(|b| {
+            matches!(b.as_str(), "joint_publication_time_future_or_uncertain" | "imu_publication_time_future_or_uncertain")
+        });
+        let only_skew = blockers.len() == 1
+            && blockers[0] == "joint_imu_measurement_skew_exceeded";
+        if (only_settling && self.publication_settle_delay_ns(now).is_some()) || only_skew {
+            // Reserve margin on skew fallback so downstream validate_state() does not
+            // reject the reused pair a few ms later as expired.
+            let margin = if only_skew && self.config.max_sample_age_ns > 30_000_000 {
+                15_000_000
+            } else {
+                0
+            };
+            if let Some(old) = previous.filter(|s| {
+                now.checked_sub(s.observed_at_ns)
+                    .is_some_and(|age| age.saturating_add(margin) < self.config.max_sample_age_ns)
+            }) {
+                // Use an already-valid prior pair with its original sequence and
+                // timestamp. Never sleep a new publication into validity.
+                return Ok(old);
+            }
+        }
+        current
+    }
+    #[cfg(feature = "execution-v3")]
+    pub fn motor_state(&self, now: u64) -> Result<crate::execution_v3_q1::Q1MotorState, String> {
+        let (blockers, _, native, _, _, _, observed, compatibility) = self.evaluate(now);
+        self.motor_state_from_evaluated(now, &blockers, native, observed, compatibility)
     }
 }
 fn decode_native(message: &RawJoints) -> Result<NativeJoints, String> {
@@ -934,111 +974,113 @@ pub mod ros {
                 cache,
             })
         }
-        /// Bounded CPU work: at most 64 queued messages per topic, no wait.
+        /// Bounded CPU work: spin and drain queued ROS2/DDS messages until
+        /// empty (up to 256 spin passes) so 1kHz joints and 500Hz IMU stay synced.
         pub fn poll(&mut self, node: &mut r2r::Node, now: u64) {
-            node.spin_once(std::time::Duration::ZERO);
             match RuntimeEpoch::capture() {
                 Ok(epoch) => self.cache.check_runtime_epoch(epoch),
                 Err(e) => {
                     self.cache.clock_error = Some(format!("runtime_epoch_capture_failed:{e}"))
                 }
             }
-            for _ in 0..64 {
-                let Some(Some(m)) = self.joints.next().now_or_never() else {
+            for _ in 0..256 {
+                // r2r's spin_once(ZERO) executes rcl_take() at most once per topic;
+                // iterate until all ready subscriptions yield no further messages.
+                node.spin_once(std::time::Duration::ZERO);
+                let rx_now = runtime_now_ns().max(now);
+                let mut drained = false;
+                while let Some(Some(m)) = self.joints.next().now_or_never() {
+                    drained = true;
+                    let raw = RawJoints {
+                        stamp: time(&m.header.stamp),
+                        meas_stamp: time(&m.header.meas_stamp),
+                        sequence: m.header.sequence,
+                        frame_id: m.header.frame_id,
+                        joints: m
+                            .joints
+                            .into_iter()
+                            .map(|j| RawJoint {
+                                name: j.name,
+                                position: j.position,
+                                velocity: j.velocity,
+                                effort: j.effort,
+                                coil_temp: j.coil_temp,
+                                motor_temp: j.motor_temp,
+                                motor_vol: j.motor_vol,
+                            })
+                            .collect(),
+                    };
+                    let _ = self.cache.ingest_joints(raw, rx_now);
+                }
+                while let Some(Some(m)) = self.imu.next().now_or_never() {
+                    drained = true;
+                    let (
+                        Ok(orientation_covariance),
+                        Ok(angular_velocity_covariance),
+                        Ok(linear_acceleration_covariance),
+                    ) = (
+                        m.orientation_covariance.try_into(),
+                        m.angular_velocity_covariance.try_into(),
+                        m.linear_acceleration_covariance.try_into(),
+                    )
+                    else {
+                        self.cache.imu = None;
+                        self.cache.imu_error = Some("imu_covariance_length_invalid".into());
+                        self.cache.rejected_imu += 1;
+                        continue;
+                    };
+                    let raw = RawImu {
+                        stamp: time(&m.header.stamp),
+                        frame_id: m.header.frame_id,
+                        quaternion_wxyz: [
+                            m.orientation.w,
+                            m.orientation.x,
+                            m.orientation.y,
+                            m.orientation.z,
+                        ],
+                        angular_velocity: [
+                            m.angular_velocity.x,
+                            m.angular_velocity.y,
+                            m.angular_velocity.z,
+                        ],
+                        linear_acceleration: [
+                            m.linear_acceleration.x,
+                            m.linear_acceleration.y,
+                            m.linear_acceleration.z,
+                        ],
+                        orientation_covariance,
+                        angular_velocity_covariance,
+                        linear_acceleration_covariance,
+                    };
+                    let _ = self.cache.ingest_imu(raw, rx_now);
+                }
+                while let Some(Some(m)) = self.odometry.next().now_or_never() {
+                    drained = true;
+                    let raw = RawOdometry {
+                        stamp: time(&m.header.stamp),
+                        frame_id: m.header.frame_id,
+                        child_frame_id: m.child_frame_id,
+                        position: [
+                            m.pose.pose.position.x,
+                            m.pose.pose.position.y,
+                            m.pose.pose.position.z,
+                        ],
+                        quaternion_wxyz: [
+                            m.pose.pose.orientation.w,
+                            m.pose.pose.orientation.x,
+                            m.pose.pose.orientation.y,
+                            m.pose.pose.orientation.z,
+                        ],
+                    };
+                    let _ = self.cache.ingest_odometry(raw, rx_now);
+                }
+                while let Some(Some(m)) = self.odometry_status.next().now_or_never() {
+                    drained = true;
+                    self.cache.ingest_odometry_status(m.data);
+                }
+                if !drained {
                     break;
-                };
-                let raw = RawJoints {
-                    stamp: time(&m.header.stamp),
-                    meas_stamp: time(&m.header.meas_stamp),
-                    sequence: m.header.sequence,
-                    frame_id: m.header.frame_id,
-                    joints: m
-                        .joints
-                        .into_iter()
-                        .map(|j| RawJoint {
-                            name: j.name,
-                            position: j.position,
-                            velocity: j.velocity,
-                            effort: j.effort,
-                            coil_temp: j.coil_temp,
-                            motor_temp: j.motor_temp,
-                            motor_vol: j.motor_vol,
-                        })
-                        .collect(),
-                };
-                let _ = self.cache.ingest_joints(raw, now);
-            }
-            for _ in 0..64 {
-                let Some(Some(m)) = self.imu.next().now_or_never() else {
-                    break;
-                };
-                let (
-                    Ok(orientation_covariance),
-                    Ok(angular_velocity_covariance),
-                    Ok(linear_acceleration_covariance),
-                ) = (
-                    m.orientation_covariance.try_into(),
-                    m.angular_velocity_covariance.try_into(),
-                    m.linear_acceleration_covariance.try_into(),
-                )
-                else {
-                    self.cache.imu = None;
-                    self.cache.imu_error = Some("imu_covariance_length_invalid".into());
-                    self.cache.rejected_imu += 1;
-                    continue;
-                };
-                let raw = RawImu {
-                    stamp: time(&m.header.stamp),
-                    frame_id: m.header.frame_id,
-                    quaternion_wxyz: [
-                        m.orientation.w,
-                        m.orientation.x,
-                        m.orientation.y,
-                        m.orientation.z,
-                    ],
-                    angular_velocity: [
-                        m.angular_velocity.x,
-                        m.angular_velocity.y,
-                        m.angular_velocity.z,
-                    ],
-                    linear_acceleration: [
-                        m.linear_acceleration.x,
-                        m.linear_acceleration.y,
-                        m.linear_acceleration.z,
-                    ],
-                    orientation_covariance,
-                    angular_velocity_covariance,
-                    linear_acceleration_covariance,
-                };
-                let _ = self.cache.ingest_imu(raw, now);
-            }
-            for _ in 0..64 {
-                let Some(Some(m)) = self.odometry.next().now_or_never() else {
-                    break;
-                };
-                let raw = RawOdometry {
-                    stamp: time(&m.header.stamp),
-                    frame_id: m.header.frame_id,
-                    child_frame_id: m.child_frame_id,
-                    position: [
-                        m.pose.pose.position.x,
-                        m.pose.pose.position.y,
-                        m.pose.pose.position.z,
-                    ],
-                    quaternion_wxyz: [
-                        m.pose.pose.orientation.w,
-                        m.pose.pose.orientation.x,
-                        m.pose.pose.orientation.y,
-                        m.pose.pose.orientation.z,
-                    ],
-                };
-                let _ = self.cache.ingest_odometry(raw, now);
-            }
-            for _ in 0..64 {
-                let Some(Some(m)) = self.odometry_status.next().now_or_never() else {
-                    break;
-                };
-                self.cache.ingest_odometry_status(m.data);
+                }
             }
             if self.odometry_publishers_checked_at == 0
                 || now.saturating_sub(self.odometry_publishers_checked_at)
@@ -1194,6 +1236,24 @@ mod tests {
         let mut invalid=publication_joints(10_020_000_000);invalid.joints[0].position=f64::NAN;
         assert!(c.ingest_joints(invalid,1_020_000_000).is_err());
         assert!(c.motor_state_without_wait(1_020_000_000,Some(old)).is_err());
+    }
+    #[test]
+    #[cfg(feature = "execution-v3")]
+    fn nonblocking_sample_bridges_transient_pair_skew_until_prior_expires() {
+        let mut cfg = sdk_compatibility_config();
+        cfg.max_sample_age_ns = 200_000_000;
+        cfg.max_pair_skew_ns = 40_000_000;
+        let mut c = cache(cfg);
+        c.ingest_joints(publication_joints(10_000_000_000), 1_010_000_000).unwrap();
+        c.ingest_imu(imu(10_000_000_000), 1_010_000_000).unwrap();
+        let old = c.motor_state(1_020_000_000).unwrap();
+        // New IMU frame advances by 60ms ahead of last joint frame (> 40ms max_pair_skew_ns).
+        c.ingest_imu(imu(10_060_000_000), 1_065_000_000).unwrap();
+        let bridged = c.motor_state_without_wait(1_065_000_000, Some(old.clone())).unwrap();
+        assert_eq!(bridged.sequence, old.sequence);
+        assert_eq!(bridged.observed_at_ns, old.observed_at_ns);
+        // Once the prior pair approaches expiry (within 15ms safety margin), fail closed.
+        assert!(c.motor_state_without_wait(1_186_000_000, Some(old)).is_err());
     }
     #[test]
     fn sdk_compatibility_preserves_unknown_covariance_and_unverified_measurement_time() {

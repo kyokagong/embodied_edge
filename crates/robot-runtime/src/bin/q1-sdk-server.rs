@@ -57,8 +57,9 @@ struct RealIo {
     node: r2r::Node,
     source: Q1RosSource,
     telemetry: Option<robot_runtime::telemetry::Sink>,
+    telemetry_tx: Option<std::sync::mpsc::SyncSender<(robot_runtime::q1_sdk_source::SourceDiagnostics, u64)>>,
     telemetry_at: u64,
-    telemetry_error: Option<String>,
+    telemetry_error: Arc<std::sync::Mutex<Option<String>>>,
 }
 struct ReadOnlyIo(Rc<RefCell<RealIo>>);
 impl robot_runtime::execution_v3::Publisher for ReadOnlyIo {
@@ -73,8 +74,8 @@ impl robot_runtime::execution_v3::Publisher for ReadOnlyIo {
         if let Some(sink) = &io.telemetry {
             value["telemetry_logging"] = sink.status();
         }
-        if let Some(error) = &io.telemetry_error {
-            value["telemetry_error"] = serde_json::Value::String(error.clone());
+        if let Some(error) = io.telemetry_error.lock().ok().and_then(|g| g.clone()) {
+            value["telemetry_error"] = serde_json::Value::String(error);
         }
         Ok(value)
     }
@@ -102,17 +103,32 @@ impl RealIo {
         self.source.poll(&mut self.node, now);
         let now = monotonic_ns();
         if now.saturating_sub(self.telemetry_at) >= 100_000_000 {
-            if let Some(sink) = &self.telemetry {
-                let update = (|| -> Result<(), String> {
-                    let value = serde_json::to_value(self.source.cache.diagnostics(now))
-                        .map_err(|e| e.to_string())?;
-                    sink.update_diagnostics(value, unix_now_ns()? / 1_000_000)
-                })();
-                if let Err(e) = update {
-                    self.telemetry_error = Some(e);
+            if let Some(tx) = &self.telemetry_tx {
+                if let Ok(unix_ns) = unix_now_ns() {
+                    let _ = tx.try_send((self.source.cache.diagnostics(now), unix_ns / 1_000_000));
                 }
             }
             self.telemetry_at = now;
+        }
+    }
+}
+fn configure_realtime_thread(target_cpu: usize, fifo_priority: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let ncpus = libc::sysconf(libc::_SC_NPROCESSORS_ONLN);
+        if ncpus > target_cpu as libc::c_long {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(target_cpu, &mut set);
+            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
+                eprintln!("q1-sdk-server pinned control thread to CPU {target_cpu}");
+            }
+        }
+        let param = libc::sched_param {
+            sched_priority: fifo_priority,
+        };
+        if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 {
+            eprintln!("q1-sdk-server enabled SCHED_FIFO priority {fifo_priority}");
         }
     }
 }
@@ -157,19 +173,29 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let config = validated.config;
-    let debug = edge_core::debug_log::Recorder::from_env("robot-runtime", serde_json::json!({
-        "config_sha256":args.config_sha256,"source":config.source,
-        "hardware":validated.physical.as_ref().map(|v| &v.hardware),
-        "native_joint_names":edge_core::compat::q1::hardware::NAMES,
-        "hal_order":robot_runtime::adapters::q1::execution_v3::HAL_ORDER,
-    }));
+    let audit_info_only = !std::env::var("EMBODIED_SDK_AUDIT_LEVEL")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("debug"));
+    let debug = if audit_info_only {
+        None
+    } else {
+        edge_core::debug_log::Recorder::from_env("robot-runtime", serde_json::json!({
+            "config_sha256":args.config_sha256,"source":config.source,
+            "hardware":validated.physical.as_ref().map(|v| &v.hardware),
+            "native_joint_names":edge_core::compat::q1::hardware::NAMES,
+            "hal_order":robot_runtime::adapters::q1::execution_v3::HAL_ORDER,
+        }))
+    };
     // Audit creation belongs to the actual server, never read-only preflight.
     let prepared = if let Some(physical) = validated.physical {
         let w = config.write.as_ref().ok_or("write_configuration_missing")?;
-        let audit = Arc::new(edge_core::audit::Journal::open_operational_retained(
-            &w.audit_file,
-            w.audit_max_bytes.min(64 * 1024 * 1024),
-        )?.with_debug(debug.clone()));
+        let audit = Arc::new(
+            edge_core::audit::Journal::open_operational_retained(
+                &w.audit_file,
+                w.audit_max_bytes.min(64 * 1024 * 1024),
+            )?
+            .with_info_only(audit_info_only)
+            .with_debug(debug.clone()),
+        );
         audit.record_critical(serde_json::json!({"version":3,"component":"q1_sdk_entry","event":"local_sdk_configuration","source":config.source,"config_sha256":args.config_sha256,"hardware_profile":w.hardware_profile,"operational_evidence":w.operational_evidence,"damping_exit":w.damping_exit}))?;
         Some((
             physical.runtime_session,
@@ -199,8 +225,9 @@ fn run() -> Result<(), String> {
         args.telemetry_journal
             .as_ref()
             .map(|p| {
-                edge_core::audit::Journal::open_operational_retained(p, 16 * 1024 * 1024)
-                    .map(|audit| Arc::new(audit.with_debug(debug.clone())))
+                edge_core::audit::Journal::open_operational_retained(p, 16 * 1024 * 1024).map(
+                    |audit| Arc::new(audit.with_info_only(audit_info_only).with_debug(debug.clone())),
+                )
             })
             .transpose()?
     };
@@ -214,12 +241,34 @@ fn run() -> Result<(), String> {
         })
         .transpose()?;
     let publication_telemetry = telemetry.clone();
+    let telemetry_error = Arc::new(std::sync::Mutex::new(None));
+    let telemetry_tx = telemetry.clone().map(|sink| {
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<(robot_runtime::q1_sdk_source::SourceDiagnostics, u64)>(1);
+        let err_slot = telemetry_error.clone();
+        let _ = std::thread::Builder::new()
+            .name("q1-sdk-telemetry".into())
+            .spawn(move || {
+                while let Ok((diag, unix_ms)) = rx.recv() {
+                    let update = serde_json::to_value(diag)
+                        .map_err(|e| e.to_string())
+                        .and_then(|value| sink.update_diagnostics(value, unix_ms));
+                    if let Err(e) = update {
+                        if let Ok(mut g) = err_slot.lock() {
+                            *g = Some(e);
+                        }
+                    }
+                }
+            });
+        tx
+    });
     let shared = Rc::new(RefCell::new(RealIo {
         node,
         source,
         telemetry,
+        telemetry_tx,
         telemetry_at: 0,
-        telemetry_error: None,
+        telemetry_error,
     }));
     let Some((session, approval, hardware, q, key, audit)) = prepared else {
         if let Some((bind, key)) = readonly_transport {
@@ -318,12 +367,24 @@ fn run() -> Result<(), String> {
     let command_topic = w.command_topic.clone();
     let publisher_created = Rc::new(Cell::new(false));
     let graph_stage = publisher_created.clone();
+    let exclusive_cache: Rc<Cell<(u64, bool)>> = Rc::new(Cell::new((0, false)));
+    const EXCLUSIVE_RECHECK_NS: u64 = 500_000_000;
     let exclusive = move || {
+        let now_mono = monotonic_ns();
+        let (cached_at, cached_ok) = exclusive_cache.get();
+        if graph_stage.get()
+            && cached_ok
+            && cached_at != 0
+            && now_mono.saturating_sub(cached_at) < EXCLUSIVE_RECHECK_NS
+        {
+            return true;
+        }
         if read_local_evidence(&evidence_path, &evidence_digest).is_err()
             || unix_now_ns()
                 .and_then(|now| evidence.validate_for_profile(&ownership_hardware, now))
                 .is_err()
         {
+            exclusive_cache.set((now_mono, false));
             return false;
         }
         // ros::connect owns a mutable node borrow while invoking this callback
@@ -333,14 +394,16 @@ fn run() -> Result<(), String> {
             return true;
         }
         let io = exclusive_io.borrow();
-        match io.node.get_publishers_info_by_topic(&command_topic, false) {
+        let ok = match io.node.get_publishers_info_by_topic(&command_topic, false) {
             Ok(peers) => {
                 peers.len() == 1
                     && peers[0].node_name == NODE_NAME
                     && peers[0].node_namespace == "/"
             }
             Err(_) => false,
-        }
+        };
+        exclusive_cache.set((now_mono, ok));
+        ok
     };
     let sample_audit = audit.clone();
     let mut logged_sequence = 0;
@@ -364,8 +427,9 @@ fn run() -> Result<(), String> {
         }
         let sequence = result.as_ref().ok().map(|s| s.sequence);
         if result.is_err()
-            || sequence.is_some_and(|seq| seq != logged_sequence)
-                && polled.saturating_sub(logged_sample_at) >= 20_000_000
+            || (!sample_audit.is_info_only()
+                && sequence.is_some_and(|seq| seq != logged_sequence)
+                && polled.saturating_sub(logged_sample_at) >= 20_000_000)
         {
             // Raw SDK diagnostics at 50Hz; full policy observations stay at model cadence.
             let d = io.source.cache.diagnostics(monotonic_ns());
@@ -466,6 +530,9 @@ fn run() -> Result<(), String> {
             quit.store(true, Ordering::Release);
         });
     }
+    // Pin writable SDK owner to dedicated big core CPU 5 with SCHED_FIFO priority 50
+    // (avoiding CPU 4 used by Agent and CPU 6 used by device_manager).
+    configure_realtime_thread(5, 50);
     eprintln!(
         "Q1 SDK execution v3 listening on {}; session {}; local SDK evidence {}, stop profile {}",
         w.bind, session, w.operational_evidence.evidence_id, w.damping_exit.stop_profile

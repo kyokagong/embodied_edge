@@ -2,7 +2,7 @@
 # One control-core and one policy-runner, independent of compatible model version.
 set -euo pipefail
 q1_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-q1_model="$q1_root/resources/policies/q1/blinkmorph/q1-blinkmorph-20000-9482b60e0ed60743"
+q1_model="$q1_root/resources/policies/q1/mimic/q1-mimic-25000-ad3c8d7d8917139d"
 q1_split=""
 while (($#)); do
     case "$1" in
@@ -40,6 +40,7 @@ cp "$q1_root/scripts/q1/supervised-trial.py" "$q1_stage/tools/"
 cp "$q1_root/scripts/q1/sdk-session.py" "$q1_stage/tools/"
 cp "$q1_root/crates/robot-runtime/src/adapters/q1/joint_stop.py" "$q1_stage/tools/q1-joint-stop.py"
 cp "$q1_root/crates/robot-runtime/src/adapters/q1/odometry_process.py" "$q1_stage/tools/q1-odometry.py"
+cp "$q1_root/crates/robot-runtime/src/adapters/q1/camera_process.py" "$q1_stage/tools/q1-camera.py"
 cp "$q1_root/artifacts/q1/training-alignment/2026-11-07/deployed_hardware.json" "$q1_stage/notices/q1-historical-hardware.json"
 cat > "$q1_stage/run" <<'RUN'
 #!/usr/bin/env bash
@@ -52,7 +53,7 @@ case "$q1_program" in
         export ORT_DYLIB_PATH="$q1_release/lib/libonnxruntime.so.1.23.2"
         export LD_LIBRARY_PATH="$q1_release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         ;;
-    q1-odometry)
+    q1-odometry|q1-camera)
         # ROS setup scripts read optional, unset variables during environment setup.
         set +u
         source /opt/ros/humble/setup.bash
@@ -61,7 +62,7 @@ case "$q1_program" in
         export FASTRTPS_DEFAULT_PROFILES_FILE=/robot/software/entry/cfg/develop/ros_dds_configuration.xml
         export ROS_LOCALHOST_ONLY=0
         export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-        exec /usr/bin/python3 "$q1_release/tools/q1-odometry.py" "$@"
+        exec /usr/bin/python3 "$q1_release/tools/${q1_program}.py" "$@"
         ;;
     control-core) ;;
     *) exit 2 ;;

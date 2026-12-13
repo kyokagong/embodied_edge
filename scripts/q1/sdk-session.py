@@ -178,6 +178,9 @@ def load_context(active_path, hoisted=False):
     if hoisted: allowed.add(('q1-mimic-12000-edfa919f89c32d27','577fb22765a03548a6fed51485a40124939c9cedbb6dae885e66b6611a651f86','d55d89c6db2da416436a41c1b58ad0c2a16878db1f40520e8c4fc3e158455ad1'))
     if hoisted: allowed.add(('q1-mimic-40000-c7b6151862091d69','bc9cdfcf3598c78072c9e1d6c5b6d903eec9411a8ce034d0f15127e003270b54','134a200af414cfb532b9c75fc00b3691093374fc8a3ae29fe62a58104296ad52'))
     if hoisted: allowed.add(('q1-mimic-40000-088fbb6fc1140a16','32bb86f9b7ce6bc04443c1b95eb16ad40e904876b6122a252ae9e52e9896c15d','134a200af414cfb532b9c75fc00b3691093374fc8a3ae29fe62a58104296ad52'))
+    if hoisted: allowed.add(('q1-mimic-20000-90aa92f81bb8b863','d27ecbd602765743d8aa6d0bcaf9e500096d95ec15110d7f2b1243e9252f527d','26ef5c96cac528c31450b2d6718b7fde67c2b32f9673f33dd31cf4971e300370'))
+    if hoisted: allowed.add(('q1-mimic-20000-c86467178c4313cb','b7d4e9085087b5e4f129f5f0cab19adf4fefab4cc2c5450a638e676075f0f3f7','26ef5c96cac528c31450b2d6718b7fde67c2b32f9673f33dd31cf4971e300370'))
+    if hoisted: allowed.add(('q1-mimic-25000-ad3c8d7d8917139d','858d2055278f6ab2f21547c67c32e276e0029b0aa51a4572094e1297d5ed7b60','72b8e140ecaefc0bd07a573b18a2c82bc6ab486ac3e5273a24768ff2d2249177'))
     if identity not in allowed: raise ValueError('model identity mismatch for SDK scope')
     if (release.get('family')=='mimic') != (runner['model_contract']=='mimic-compact-ref-feedback/v1'): raise ValueError('model input contract mismatch')
     if sha(model/'bundle/SHA256SUMS_ALL')!=identity[1] or sha(model/'bundle/model/q1/policy.onnx')!=identity[2]: raise ValueError('model payload changed')
@@ -306,13 +309,14 @@ def render(history, directory, runner, now, live=False, fixture=False, hoisted=F
         source['sdk_compatibility']['profile_id']=profile
         write.update(hardware_profile=profile,approval_sha256=json_digest(approval))
         write['operational_evidence']['valid_until_unix_ns']=until
-        write['damping_exit'].update(stop_profile=stop,permitted_guard_violations=['position_limits','velocity_limits','effort_limits','tilt_limit'])
+        write['damping_exit'].update(stop_profile=stop,permitted_guard_violations=['position_limits','velocity_limits','effort_limits','temperature_limit','tilt_limit'])
         policy['policy']['hardware_profile']=profile
     if service:
         profile='q1-operational-sdk-historical-v1'
-        hardware.update(hardware_profile=profile, max_temperature=validate_operational_temperature(temperature_limit_raw))
+        hardware.update(hardware_profile=profile, max_tracking_error_rad=1.0, max_temperature=validate_operational_temperature(temperature_limit_raw), max_observation_age_ns=200_000_000)
         hardware['supervised_standing_trial'].update(operational_service=True,onsite_support_and_estop_confirmed=False)
         approval['scope']='physical-q1-operational-sdk-v1'
+        source.update(max_sample_age_ns=200_000_000)
         write.update(hardware_profile=profile,approval_sha256=json_digest(approval))
         source['sdk_compatibility']['profile_id']=profile
         policy['policy']['hardware_profile']=profile
@@ -455,7 +459,7 @@ def ready_backend(backend,profile):
     return True
 
 
-def wait_ready(active,profile,timeout=45):
+def wait_ready(active,profile,timeout=90):
     deadline=time.monotonic()+timeout
     while time.monotonic()<deadline:
         try:
@@ -515,7 +519,7 @@ def arm(active_path, directory, onsite, hoisted=False, service=False, h1_pc_rece
                     temperature_limit_raw=temperature_limit)
     if hoisted:
         catalog=read_json(Path(active.get('model_package',str(Path(active['release'])/'model')))/'bundle/references/catalog.json')
-        tasks=['standing_neutral','standing_half_squat']+[c['name'] for c in catalog['clips'] if c['robot']=='q1' and (c.get('status')=='candidate_not_hardware_qualified' or (c.get('status')=='simulation_reference_not_hardware_qualified' and c['name'].startswith(('dance','motiondecode_baji_'))))]
+        tasks=['standing_neutral','standing_half_squat','rpent_5pt']+[c['name'] for c in catalog['clips'] if c['robot']=='q1' and (c.get('status')=='candidate_not_hardware_qualified' or (c.get('status')=='simulation_reference_not_hardware_qualified' and c['name'].startswith(('dance','motiondecode_','walk','turn'))))]
         rendered['approval.json']['allowed_task_ids']=sorted(set(tasks))
         rendered['sdk.json']['write']['approval_sha256']=json_digest(rendered['approval.json'])
     if h1_pc_receive_time:

@@ -28,6 +28,8 @@ pub mod policy_remote;
 
 pub mod q1_trial;
 
+pub mod rpent_api;
+
 pub mod trial_http;
 
 pub mod bumi;

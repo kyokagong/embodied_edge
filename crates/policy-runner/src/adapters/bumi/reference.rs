@@ -37,9 +37,25 @@ impl CatalogClip {
     pub fn display_label(&self) -> String {
         let base = match self.name.as_str() {
             "motiondecode_baji_WP_Baji_Quan_17851016" => "八极拳",
+            "motiondecode_dance_Pendulum_Shake_2_81574456" => "Pendulum Shake 2 舞蹈",
+            "motiondecode_dance_30sexy_7b395bf5" => "30sexy 舞蹈",
+            "motiondecode_dance_Bloom_And_Fall_Flower_Shake_88c97064" => "Bloom And Fall Flower Shake 舞蹈",
+            "motiondecode_dance_Unintentional_d0a5e41f" => "Unintentional 舞蹈",
             "dance1_subject1" => "LAFAN1 舞蹈第一段",
             "dance1_subject2" => "LAFAN1 舞蹈第二段",
-            "fallAndGetUp1_subject4__neutral_half_squat_032" => "半蹲站起",
+            "dance1_subject3" => "LAFAN1 舞蹈第三段",
+            "walk_forward" => "前进",
+            "walk_backward" => "后退",
+            "walk_left" => "左移",
+            "walk_right" => "右移",
+            "turn_left" => "左转",
+            "turn_right" => "右转",
+            "fallAndGetUp1_subject4__neutral_half_squat_032" => "半蹲站起 032",
+            "fallAndGetUp1_subject5__neutral_half_squat_038" => "半蹲站起 038",
+            "fallAndGetUp1_subject4__neutral_seated_029" => "坐姿站起 029",
+            "fallAndGetUp1_subject5__neutral_seated_037" => "坐姿站起 037",
+            "fallAndGetUp2_subject2__neutral_lying_041" => "躺姿站起 041",
+            "fallAndGetUp1_subject1__neutral_lying_026" => "躺姿站起 026",
             "neutral" => "站立中立位",
             other => other,
         };
@@ -676,6 +692,95 @@ mod tests {
                     "neutral body {body} axis {axis} err={err}m (Z anchor contaminated?)"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bumi_fk_matches_v7_20000_all_16_clips() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/bumi/models/bumi-v7-20000-deploy-20261211");
+        if !dir.exists() {
+            return;
+        }
+        let meta = BumiMetadata::load(&dir.join("model/metadata.json"), "").unwrap();
+        let (cat, motions) = load_catalog(&dir.join("motions/catalog.json"), "", &meta).unwrap();
+        assert_eq!(cat.clips.len(), 16);
+
+        for (clip, m) in cat.clips.iter().zip(motions.iter()) {
+            let (anchor_q, eff) = bumi_fk(
+                m.frames[0].pelvis_position,
+                m.frames[0].pelvis_quaternion,
+                &m.native_q0,
+            )
+            .unwrap();
+            for i in 0..4 {
+                for a in 0..3 {
+                    let err = (eff[i].position[a] - m.effectors[0][i].position[a]).abs();
+                    assert!(
+                        err < 5e-3,
+                        "{} effector {i} axis {a}: fk={} npz={} err={err}",
+                        clip.name,
+                        eff[i].position[a],
+                        m.effectors[0][i].position[a]
+                    );
+                }
+            }
+            let dot: f32 = anchor_q
+                .iter()
+                .zip(m.frames[0].anchor_quaternion)
+                .map(|(a, b)| a * b)
+                .sum::<f32>()
+                .abs();
+            assert!(dot > 0.999, "{} anchor quat dot={dot}", clip.name);
+
+            let mut features = Features::default();
+            let fb = make_feedback(&m.native_q0, m.frames[0].pelvis_quaternion);
+            let (hist, goal, ref_fb) = features
+                .build(&fb, m, 0, clip.name == "neutral", &meta)
+                .unwrap();
+            assert_eq!(hist.len(), 930);
+            assert!(hist.iter().chain(goal.iter()).chain(ref_fb.iter()).all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn bumi_fk_matches_v7_20000_20261212_all_17_clips() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/bumi/models/bumi-v7-20000-deploy-20261212");
+        if !dir.exists() {
+            return;
+        }
+        let meta = BumiMetadata::load(&dir.join("model/metadata.json"), "").unwrap();
+        let (cat, motions) = load_catalog(&dir.join("motions/catalog.json"), "", &meta).unwrap();
+        assert_eq!(cat.clips.len(), 17);
+        assert!(cat.clips.iter().any(|c| c.name == "motiondecode_dance_Pendulum_Shake_2_81574456"));
+
+        for (clip, m) in cat.clips.iter().zip(motions.iter()) {
+            let (anchor_q, eff) = bumi_fk(
+                m.frames[0].pelvis_position,
+                m.frames[0].pelvis_quaternion,
+                &m.native_q0,
+            )
+            .unwrap();
+            for i in 0..4 {
+                for a in 0..3 {
+                    let err = (eff[i].position[a] - m.effectors[0][i].position[a]).abs();
+                    assert!(
+                        err < 5e-3,
+                        "{} effector {i} axis {a}: fk={} npz={} err={err}",
+                        clip.name,
+                        eff[i].position[a],
+                        m.effectors[0][i].position[a]
+                    );
+                }
+            }
+            let dot: f32 = anchor_q
+                .iter()
+                .zip(m.frames[0].anchor_quaternion)
+                .map(|(a, b)| a * b)
+                .sum::<f32>()
+                .abs();
+            assert!(dot > 0.999, "{} anchor quat dot={dot}", clip.name);
         }
     }
 }

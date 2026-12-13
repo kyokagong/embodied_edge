@@ -282,6 +282,7 @@ fn q1_hardware_packing_enforces_profile_and_fixed_hal_order() {
         motor_effort: [0.; 22],
         temperature: [20.; 22],
         gyro_pelvis: [0.; 3],
+        linear_acceleration_pelvis: [0., 0., 9.80665],
         pelvis_quaternion: [1., 0., 0., 0.],
         world_odometry: None,
     };
@@ -421,6 +422,8 @@ fn blocking_publication_and_stop_use_fresh_injected_clock_for_receipts() {
                 qd: [0.; 22],
                 gyro: [0.; 3],
                 pelvis_quaternion: [1., 0., 0., 0.],
+                linear_acceleration: None,
+                motor_effort: None,
                 world_odometry: None,
             })
         }
@@ -503,7 +506,7 @@ fn blocking_publication_and_stop_use_fresh_injected_clock_for_receipts() {
     assert_eq!(r.state,"active_motion");
     rt.disconnect(600);
     rt.poll(601);
-    assert_eq!(rt.state(), "fault");
+    assert_eq!(rt.state(), "disarmed");
 }
 #[test]
 fn runtime_audit_keeps_raw_action_and_sdk_result_after_fence() {
@@ -601,6 +604,8 @@ fn observation_callback_delay_cannot_backdate_a_new_operator_permit() {
                 qd: [0.; 22],
                 gyro: [0.; 3],
                 pelvis_quaternion: [1., 0., 0., 0.],
+                linear_acceleration: None,
+                motor_effort: None,
                 world_odometry: None,
             })
         }

@@ -523,6 +523,9 @@ fn validate_exit_measurement(
     if (norm - 1.).abs() > 0.01 {
         return Err("q1_finite_exit_invalid_measured_orientation".into());
     }
+    if hardware.hoisted_sdk() {
+        return Ok(());
+    }
     let [_, x, y, _] = state.pelvis_quaternion;
     let tilt = (1. - 2. * (x * x + y * y)).clamp(-1., 1.).acos();
     let violations = [
@@ -783,6 +786,7 @@ mod tests {
             motor_effort: [0.; 22],
             temperature: [25.; 22],
             gyro_pelvis: [0.; 3],
+            linear_acceleration_pelvis: [0., 0., 9.80665],
             pelvis_quaternion: [1., 0., 0., 0.],
             world_odometry: None,
         }

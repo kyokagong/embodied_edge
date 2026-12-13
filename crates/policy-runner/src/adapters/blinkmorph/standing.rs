@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 const PERIOD: f32 = 0.02;
 const MAX_SETTLING_TICKS: usize = 150;
 const NEUTRAL_DWELL: usize = 50;
+/// Maximum consecutive ticks where `sequence` advances while the conservative
+/// `min(joint, imu)` timestamp stays pinned to an unchanged IMU frame.
+const MAX_CONSECUTIVE_TIED_TIMESTAMPS: u32 = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub enum EntryKind {
@@ -93,6 +96,7 @@ pub struct StandingTask {
     entry_observed_ns: u64,
     last_sequence: u64,
     last_observed_ns: u64,
+    consecutive_tied_timestamps: u32,
     dwell: usize,
     supervised: bool,
     hoisted: bool,
@@ -261,6 +265,9 @@ impl StandingPlan {
     ) -> Result<StandingTask, String> {
         self.enter_checked(profile, obs, kind, false)
     }
+    pub(super) fn neutral_height(&self) -> f32 {
+        self.window.clip.frames[self.window.hold_end_frame].pelvis_position[2]
+    }
     pub(super) fn held_pose_goal(
         &self,
         profile: &RobotProfile,
@@ -348,6 +355,7 @@ impl StandingPlan {
             entry_observed_ns: obs.observed_at_ns,
             last_sequence: 0,
             last_observed_ns: 0,
+            consecutive_tied_timestamps: 0,
             dwell: 0,
             supervised,
             hoisted,
@@ -441,6 +449,14 @@ impl StandingTask {
         self.status.reason = Some(reason.clone());
         Err(reason)
     }
+    /// Returns true when a newer joint sequence arrived while the aggregate
+    /// `min(joint, imu)` timestamp remained pinned to the previous frame.
+    pub(super) fn observation_timestamp_tied(&self, obs: &Observation) -> bool {
+        self.last_sequence != 0
+            && obs.sequence > self.last_sequence
+            && obs.observed_at_ns == self.last_observed_ns
+    }
+
     fn validate(&self, obs: &Observation) -> Result<(), String> {
         validate_observation(obs)?;
         if obs.runtime_session != self.runtime_session {
@@ -449,7 +465,13 @@ impl StandingTask {
         if obs.sequence < self.entry_sequence || obs.observed_at_ns < self.entry_observed_ns {
             return Err("standing_observation_precedes_entry".into());
         }
-        if obs.sequence <= self.last_sequence || obs.observed_at_ns <= self.last_observed_ns {
+        if obs.sequence <= self.last_sequence || obs.observed_at_ns < self.last_observed_ns {
+            return Err("standing_observation_not_fresh".into());
+        }
+        if obs.observed_at_ns == self.last_observed_ns
+            && ((self.supervised && !self.hoisted)
+                || self.consecutive_tied_timestamps >= MAX_CONSECUTIVE_TIED_TIMESTAMPS)
+        {
             return Err("standing_observation_not_fresh".into());
         }
         // Normal policy execution uses the runtime's per-observation freshness
@@ -480,7 +502,10 @@ impl StandingTask {
             if same_observation(prepared, obs) {
                 return Ok(*goal);
             }
-            return self.fail("standing_publication_pending");
+            // A newer observation arrived before `published()` consumed the
+            // prior prepared goal (e.g. during a hold/override cycle). Clear
+            // the stale prepared entry and rebuild instead of faulting.
+            self.prepared = None;
         }
         let built = (|| {
             let actual_anchor = profile.anchor_quaternion(model_root, &obs.q)?;
@@ -618,6 +643,11 @@ impl StandingTask {
             return self.fail("standing_publication_observation_mismatch");
         }
         self.prepared = None;
+        if obs.observed_at_ns == self.last_observed_ns {
+            self.consecutive_tied_timestamps = self.consecutive_tied_timestamps.saturating_add(1);
+        } else {
+            self.consecutive_tied_timestamps = 0;
+        }
         self.last_sequence = obs.sequence;
         self.last_observed_ns = obs.observed_at_ns;
         let result: Result<(), String> = (|| {
@@ -867,4 +897,141 @@ mod compact_feedback_window_tests{
   let(first,remaining)=recovery_feedback_window(&frames,Some(&previous),20,0);assert_eq!(first.map(|f|f.q[0]),[19.,20.,21.,22.]);assert_eq!(remaining,5);
   let(second,_)=recovery_feedback_window(&frames,Some(&previous),20,1);assert_eq!(second.map(|f|f.q[0]),[20.,21.,22.,23.]);
  }
+}
+#[cfg(test)]
+mod timestamp_tie_tests {
+    use super::*;
+    use edge_core::execution::SourceKind;
+
+    fn obs(sequence: u64, observed_at_ns: u64) -> Observation {
+        Observation {
+            runtime_session: "sess-1".into(),
+            sequence,
+            observed_at_ns,
+            source: SourceKind::Native,
+            valid: true,
+            q: [0.; 22],
+            qd: [0.; 22],
+            gyro: [0.; 3],
+            pelvis_quaternion: [1., 0., 0., 0.],
+            linear_acceleration: None,
+            motor_effort: None,
+            world_odometry: None,
+        }
+    }
+
+    fn task(supervised: bool, hoisted: bool) -> StandingTask {
+        let frame = MotionFrame {
+            q: [0.; 29],
+            qd: [0.; 29],
+            pelvis_position: [0., 0., 0.42],
+            pelvis_quaternion: [1., 0., 0., 0.],
+            anchor_position: [0.; 3],
+            anchor_quaternion: [1., 0., 0., 0.],
+        };
+        StandingTask {
+            source_clip: "c".into(),
+            source_case: "case".into(),
+            frames: vec![],
+            feedback_previous: None,
+            source_first: 0,
+            reference_height: 0.42,
+            hold_reference: frame,
+            runtime_session: "sess-1".into(),
+            phase: Phase::Holding {
+                heading: [1., 0., 0., 0.],
+            },
+            status: StandingStatus::default(),
+            prepared: None,
+            entry_sequence: 100,
+            entry_observed_ns: 1_000_000_000,
+            last_sequence: 105,
+            last_observed_ns: 1_100_000_000,
+            consecutive_tied_timestamps: 0,
+            dwell: 0,
+            supervised,
+            hoisted,
+            natural_standing: true,
+            supervised_origin: None,
+        }
+    }
+
+    #[test]
+    fn tied_timestamp_with_advancing_sequence_is_detected_and_bounded() {
+        let mut t = task(true, true);
+        let tied = obs(106, 1_100_000_000);
+        assert!(t.observation_timestamp_tied(&tied));
+        assert!(t.validate(&tied).is_ok());
+
+        // Strict clock regression or stale sequence still fails.
+        assert_eq!(
+            t.validate(&obs(106, 1_099_999_999)),
+            Err("standing_observation_not_fresh".into())
+        );
+        assert_eq!(
+            t.validate(&obs(105, 1_100_000_001)),
+            Err("standing_observation_not_fresh".into())
+        );
+
+        // Exhausting consecutive tied timestamp budget fails closed.
+        t.consecutive_tied_timestamps = MAX_CONSECUTIVE_TIED_TIMESTAMPS;
+        assert_eq!(
+            t.validate(&obs(106, 1_100_000_000)),
+            Err("standing_observation_not_fresh".into())
+        );
+
+        // Non-hoisted supervised trials preserve strict timestamp monotonicity.
+        let strict = task(true, false);
+        assert_eq!(
+            strict.validate(&tied),
+            Err("standing_observation_not_fresh".into())
+        );
+    }
+
+    #[test]
+    fn stale_prepared_goal_is_replaced_by_newer_observation_without_fault() {
+        let mut perm = [-1i32; 29];
+        for i in 0..22 {
+            perm[i] = i as i32;
+        }
+        let meta = serde_json::json!({
+            "robot": {
+                "native_joint_names": (0..22).map(|i| format!("j{i}")).collect::<Vec<_>>(),
+                "default_joint_pos": vec![0.0f32; 22],
+                "action_scale": vec![1.0f32; 22],
+                "translator": {
+                    "perm": perm,
+                    "sign": vec![1.0f32; 29],
+                    "offset": vec![0.0f32; 29],
+                },
+                "imu_body": "pelvis",
+                "anchor_body": "pelvis",
+                "fk": {
+                    "bodies": [{
+                        "name": "pelvis",
+                        "parent": -1,
+                        "pos": [0.0, 0.0, 0.0],
+                        "quat": [1.0, 0.0, 0.0, 0.0],
+                        "joints": []
+                    }],
+                    "slot0": 0,
+                    "anchor": 0,
+                    "imu": 0,
+                    "effectors": [0, 0, 0, 0]
+                }
+            }
+        });
+        let profile = RobotProfile::from_json(&meta).unwrap();
+        let mut t = task(true, true);
+        let stale = obs(106, 1_120_000_000);
+        t.prepared = Some((stale, [0.; 670]));
+        // Advance with a newer observation without calling `published()` for seq 106.
+        let newer = obs(107, 1_140_000_000);
+        // `validate` passes and `prepared` is cleared instead of faulting with
+        // `standing_publication_pending`.
+        let result = t.goal_with_root(&profile, &newer, newer.pelvis_quaternion);
+        assert!(result.is_ok(), "unexpected error: {:?}", result.err());
+        assert!(!matches!(t.phase, Phase::Fault));
+        assert_eq!(t.prepared.as_ref().map(|(o, _)| o.sequence), Some(107));
+    }
 }

@@ -57,6 +57,8 @@ fn normal_seated_pose_can_match_and_continue_inference_into_standing_hold() {
         qd: [0.; 22],
         gyro: [0.; 3],
         pelvis_quaternion: [1., 0., 0., 0.],
+        linear_acceleration: None,
+        motor_effort: None,
         world_odometry: None,
     };
     for hip in [80_f32, 90., 100.] {

@@ -186,12 +186,14 @@ class NeutralSessionTests(unittest.TestCase):
     def test_service_accepts_neutral_reference_without_status_and_keeps_task_allowlist(self):
         clips=[{'robot':'q1','name':'neutral','file':'references/q1/neutral.npz'},
                {'robot':'q1','name':'dance1_subject1','status':'simulation_reference_not_hardware_qualified'},
+               {'robot':'q1','name':'walk_forward','status':'simulation_reference_not_hardware_qualified'},
+               {'robot':'q1','name':'turn_left','status':'simulation_reference_not_hardware_qualified'},
                {'robot':'q1','name':'fallAndGetUp1_subject5__neutral_half_squat_006','status':'simulation_reference_not_hardware_qualified'},
                {'robot':'bumi','name':'dance_other','status':'candidate_not_hardware_qualified'}]
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);self.transition(root,service=True,catalog_clips=clips)
             approval=mod.read_json(root/'session/approval.json')
-            self.assertEqual(approval['allowed_task_ids'],['dance1_subject1','standing_half_squat','standing_neutral'])
+            self.assertEqual(approval['allowed_task_ids'],['dance1_subject1','rpent_5pt','standing_half_squat','standing_neutral','turn_left','walk_forward'])
 
     def test_normal_service_starts_without_hoist_or_pose_and_never_sends_commands(self):
         with tempfile.TemporaryDirectory() as directory: events=self.transition(Path(directory),service=True)

@@ -20,6 +20,7 @@ Q1统一服务已切换为普通进程，启动不自动动作。部署目录按
 - [实际服务职责与接口](architecture/services.md)
 - [SDK执行代际分配与共享设备](architecture/execution-epochs.md)
 - [构建、部署与迭代检查](deployment/build-and-deploy.md)
+- [高动态舞蹈参考动作零重训优化与部署说明](deployment/motion-optimization.md)（Q1/Bumi 同步降速、骨盆倾角软限幅、零相移低通与 FK 重建）
 - [Q1 运行日志与单版本发布](deployment/q1-nonblocking-logging.md)（日志拥塞不撤销控制，发布验证后自动清理旧包）
 - [Q1重启后恢复与重新部署](deployment/q1-restart-and-redeploy.md)
 - [PICO PC 端已验证接线](teleoperation/pico-pc.md)

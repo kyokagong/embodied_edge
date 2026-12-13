@@ -1,7 +1,7 @@
-use ort::{session::Session, value::Tensor};
+use crate::backend::{load_graph, BackendOptions, GraphSpec, InferenceGraph, TensorSpec};
 use std::path::Path;
 pub struct Model {
-    session: Session,
+    graph: Box<dyn InferenceGraph>,
 }
 impl Model {
     pub fn load(p: &Path) -> Result<Self, String> {
@@ -11,27 +11,24 @@ impl Model {
         if !(1..=4).contains(&threads) {
             return Err("ORT intra-op threads must be 1..4".into());
         }
-        let session = Session::builder()
-            .map_err(|e| e.to_string())?
-            .with_intra_threads(threads)
-            .map_err(|e| e.to_string())?
-            .commit_from_file(p)
-            .map_err(|e| e.to_string())?;
-        Ok(Self { session })
+        Self::load_with_backend(p, &BackendOptions::onnx_cpu(threads))
+    }
+    pub fn load_with_backend(p: &Path, options: &BackendOptions) -> Result<Self, String> {
+        let spec = GraphSpec {
+            role: "legacy_supermimic".into(),
+            artifact_path: p.to_path_buf(),
+            inputs: vec![TensorSpec::f32_1xn("obs", 1376)],
+            outputs: vec![TensorSpec::f32_1xn("actions", 22)],
+        };
+        let graph = load_graph(&spec, options)?;
+        Ok(Self { graph })
     }
     pub fn infer(&mut self, x: &[f32]) -> Result<[f32; 22], String> {
         if x.len() != 1376 || !x.iter().all(|v| v.is_finite()) {
             return Err("Invalid ONNX observation".into());
         }
-        let input = Tensor::from_array(([1usize, 1376], x.to_vec())).map_err(|e| e.to_string())?;
-        let output = self
-            .session
-            .run(ort::inputs!["obs"=>input])
-            .map_err(|e| e.to_string())?;
-        let (shape, data) = output["actions"]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| e.to_string())?;
-        if shape.as_ref() != [1, 22] || data.len() != 22 || !data.iter().all(|v| v.is_finite()) {
+        let data = self.graph.run(&[("obs", x)])?;
+        if data.len() != 22 || !data.iter().all(|v| v.is_finite()) {
             return Err("Invalid ONNX output".into());
         }
         Ok(std::array::from_fn(|i| data[i]))

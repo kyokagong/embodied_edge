@@ -42,7 +42,9 @@ impl Publisher for Robot {
             qd: [0.; 22],
             gyro: [0.; 3],
             pelvis_quaternion: [1., 0., 0., 0.],
-            world_odometry: None,
+            linear_acceleration: None,
+        motor_effort: None,
+        world_odometry: None,
         })
     }
     fn execution_diagnostics(&self, _: u64) -> Option<serde_json::Value> {
@@ -99,6 +101,8 @@ fn natural_standing_and_motion_switches_keep_inference_history_and_owner() {
         qd: [0.; 22],
         gyro: [0.; 3],
         pelvis_quaternion: [1., 0., 0., 0.],
+        linear_acceleration: None,
+        motor_effort: None,
         world_odometry: None,
     };
     let mut hold = plan

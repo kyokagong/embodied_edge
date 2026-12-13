@@ -360,7 +360,7 @@ pub fn human_goal_from_raw(raw: &[f32]) -> Result<HumanGoal, String> {
     human_goal_with_heading(raw, [1., 0., 0., 0.])
 }
 
-fn smpl_rest_inverse() -> [f32; 4] {
+pub(super) fn smpl_rest_inverse() -> [f32; 4] {
     let half = std::f32::consts::FRAC_PI_4;
     mul([half.cos(), -half.sin(), 0., 0.], [half.cos(), 0., 0., -half.sin()])
 }

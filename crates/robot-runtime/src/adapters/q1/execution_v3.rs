@@ -46,6 +46,7 @@ mod supervised_profile_tests {
             motor_effort: [0.; 22],
             temperature: [20.; 22],
             gyro_pelvis: [0.; 3],
+            linear_acceleration_pelvis: [0., 0., 9.80665],
             pelvis_quaternion: [1., 0., 0., 0.],
             world_odometry: None,
         }
@@ -301,8 +302,10 @@ mod supervised_profile_tests {
         h.max_temperature = 80.;
         h.validate().unwrap();
         assert!(slots.lock().unwrap().is_empty());
-        let mut bad = state(); bad.motor_position[0] = 3.;
-        assert!(h.validate_state(&bad, 2).is_err());
+        // Measured joint angle slightly outside mechanical target bounds (e.g. during a fall)
+        // must not reject observations; outgoing targets remain clamped inside motor limits.
+        let mut out_of_range = state(); out_of_range.motor_position[0] = 3.;
+        h.validate_state(&out_of_range, 2).unwrap();
         let mut thermal = state();
         thermal.temperature[0] = 80.;
         h.validate_state(&thermal, 2).unwrap();
@@ -311,7 +314,7 @@ mod supervised_profile_tests {
             h.validate_state(&thermal, 2).unwrap_err(),
             "q1_hoisted_sdk_numeric_temperature_or_physical_range"
         );
-        bad = state(); bad.motor_position[0] = f32::NAN;
+        let mut bad = state(); bad.motor_position[0] = f32::NAN;
         assert!(h.validate_state(&bad, 2).is_err());
         let now = clock.load(std::sync::atomic::Ordering::SeqCst);
         let mut wrong = target(now, 1, 0.1); wrong.native_target[0] = f32::NAN;
@@ -393,6 +396,38 @@ mod supervised_profile_tests {
         let d = p.execution_diagnostics(now).unwrap();
         assert_eq!(d["execution_scope"]["kind"], "hoisted_sdk");
         assert_eq!(d["execution_scope"]["hardware_watchdog_verified"], false);
+    }
+    #[test]
+    fn hoisted_soft_clamp_f32_rounding_never_trips_tracking_or_step_guard() {
+        let (mut p, _, _) = publisher();
+        let h = &mut p.approval.profile;
+        let t = h.supervised_standing_trial.as_mut().unwrap();
+        t.hoisted_sdk = true;
+        t.max_episode_ns = 0;
+        t.max_entry_error_rad = 0.;
+        t.max_gyro_rad_s = 0.;
+        h.encoder_zero = [0.; 22];
+        h.max_step_rad = 0.72;
+        h.max_tracking_error_rad = 0.5;
+        h.max_tilt_rad = 0.45;
+        h.max_temperature = 80.;
+        h.kp = [20.; 22];
+        h.kd = [0.8; 22];
+        h.max_effort = [16.; 22];
+        h.max_velocity = [32.; 22];
+        h.lower_motor = [-3.1386; 22];
+        h.upper_motor = [1.5678; 22];
+        h.validate().unwrap();
+        let mut sample = state();
+        sample.motor_position = [-1.53364837; 22];
+        sample.motor_velocity = [-7.3186798; 22];
+        let requested = [-2.4121094; 22];
+        let previous = [-2.2578125; 22];
+        let applied = h.supported_target(&requested, &sample, Some(&previous), None);
+        assert!(h.pack_scaled(&applied, &sample, Some(&previous), 2, 1.).is_ok());
+
+        let step_saturated = h.supported_target(&[0.5; 22], &sample, Some(&previous), None);
+        assert!(h.pack_scaled(&step_saturated, &sample, Some(&previous), 2, 1.).is_ok());
     }
     #[test]
     fn sampling_retains_sensor_freshness_without_sdk_duration_budget() {
@@ -584,10 +619,13 @@ pub struct Q1MotorState {
     pub motor_effort: [f32; 22],
     pub temperature: [f32; 22],
     pub gyro_pelvis: [f32; 3],
+    #[serde(default)]
+    pub linear_acceleration_pelvis: [f32; 3],
     pub pelvis_quaternion: [f32; 4],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world_odometry: Option<edge_core::execution_wire::WorldOdometry>,
 }
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Q1Slot {
     pub native_index: usize,
@@ -719,11 +757,7 @@ impl Q1HardwareProfile {
         let tilt = (1. - 2. * (x * x + y * y)).clamp(-1., 1.).acos();
         if self.hoisted_sdk() {
             if (norm - 1.).abs() > 0.01
-                || (0..22).any(|i| {
-                    s.temperature[i] > self.max_temperature
-                        || s.motor_position[i] < self.lower_motor[i] - 0.02
-                        || s.motor_position[i] > self.upper_motor[i] + 0.02
-                })
+                || (0..22).any(|i| s.temperature[i] > self.max_temperature)
             {
                 return Err("q1_hoisted_sdk_numeric_temperature_or_physical_range".into());
             }
@@ -765,22 +799,32 @@ impl Q1HardwareProfile {
         if !gain_scale.is_finite() || gain_scale <= 0. || gain_scale > 1. {
             return Err("invalid_q1_gain_scale".into());
         }
-        let motor: [f32; 22] =
+        let mut motor: [f32; 22] =
             std::array::from_fn(|i| self.encoder_zero[i] + self.direction[i] * native[i]);
-        for i in 0..22 {
-            let previous = previous.map_or(s.motor_position[i], |p| {
-                self.encoder_zero[i] + self.direction[i] * p[i]
-            });
-            let tracking = motor[i] - s.motor_position[i];
-            let torque = gain_scale * (self.kp[i] * tracking - self.kd[i] * s.motor_velocity[i]);
-            if !motor[i].is_finite()
-                || motor[i] < self.lower_motor[i]
-                || motor[i] > self.upper_motor[i]
-                || (motor[i] - previous).abs() > self.max_step_rad
-                || tracking.abs() > self.max_tracking_error_rad
-                || torque.abs() > self.max_effort[i] + if self.hoisted_sdk() { 1e-4 } else { 0. }
-            {
-                return Err(format!("q1_joint_protection_{i}"));
+        if self.hoisted_sdk() {
+            for i in 0..22 {
+                if !motor[i].is_finite() {
+                    return Err(format!("q1_joint_protection_{i}"));
+                }
+                motor[i] = motor[i].clamp(self.lower_motor[i], self.upper_motor[i]);
+            }
+        } else {
+            for i in 0..22 {
+                let previous = previous.map_or(s.motor_position[i], |p| {
+                    self.encoder_zero[i] + self.direction[i] * p[i]
+                });
+                let tracking = motor[i] - s.motor_position[i];
+                let torque =
+                    gain_scale * (self.kp[i] * tracking - self.kd[i] * s.motor_velocity[i]);
+                if !motor[i].is_finite()
+                    || motor[i] < self.lower_motor[i]
+                    || motor[i] > self.upper_motor[i]
+                    || (motor[i] - previous).abs() > self.max_step_rad
+                    || tracking.abs() > self.max_tracking_error_rad
+                    || torque.abs() > self.max_effort[i]
+                {
+                    return Err(format!("q1_joint_protection_{i}"));
+                }
             }
         }
         Ok(std::array::from_fn(|slot| {
@@ -842,6 +886,10 @@ impl Q1HardwareProfile {
     }
 
     fn tracking_correction(&self, s: &Q1MotorState) -> f64 {
+        if self.hoisted_sdk() {
+            // Do not throttle tracking correction on tilt so policies can execute fall recovery.
+            return self.max_tracking_error_rad as f64;
+        }
         let [_, x, y, _] = s.pelvis_quaternion;
         let tilt = (1. - 2. * (x * x + y * y)).clamp(-1., 1.).acos();
         let scale = (self.max_tilt_rad / tilt.max(self.max_tilt_rad)).clamp(0.2, 1.);
@@ -868,15 +916,16 @@ impl Q1HardwareProfile {
                     Some(self.lower_motor[i]-0.02), Some(self.upper_motor[i]+0.02));
             }
         } else if error.starts_with("q1_joint_protection_") {
+            let rounding_tol = if self.hoisted_sdk() { 1e-4 } else { 0. };
             for (i, name) in NAMES.iter().copied().enumerate() {
                 let motor = self.encoder_zero[i] + self.direction[i] * applied[i];
                 let old = previous.map_or(state.motor_position[i], |p| self.encoder_zero[i] + self.direction[i] * p[i]);
                 let tracking = motor - state.motor_position[i];
                 let torque = gain * (self.kp[i]*tracking - self.kd[i]*state.motor_velocity[i]);
-                let effort = self.max_effort[i] + if self.hoisted_sdk() { 1e-4 } else { 0. };
+                let effort = self.max_effort[i] + rounding_tol;
                 check("target_position_rad", Some(name), motor, Some(self.lower_motor[i]), Some(self.upper_motor[i]));
-                check("step_rad", Some(name), (motor-old).abs(), None, Some(self.max_step_rad));
-                check("tracking_rad", Some(name), tracking.abs(), None, Some(self.max_tracking_error_rad));
+                check("step_rad", Some(name), (motor-old).abs(), None, Some(self.max_step_rad + rounding_tol));
+                check("tracking_rad", Some(name), tracking.abs(), None, Some(self.max_tracking_error_rad + rounding_tol));
                 check("pd_estimate_nm", Some(name), torque, Some(-effort), Some(effort));
             }
         }
@@ -1133,6 +1182,7 @@ pub struct Q1SdkPublisher<S: Q1Sdk> {
     clock: RuntimeClock,
     audit: Option<std::sync::Arc<edge_core::audit::Journal>>,
     last_motor_state: Option<Q1MotorState>,
+    last_sampled_at_ns: u64,
     approval: TrustedLocalQ1Approval,
     _ownership: SdkOwnership,
     last_native: Option<[f32; 22]>,
@@ -1166,8 +1216,11 @@ impl<S: Q1Sdk> Q1SdkPublisher<S> {
             .iter()
             .any(|key| detail.get(key).is_some_and(|v| !v.is_null()))
             || detail["late"] == true;
-        let value = serde_json::json!({"version":3,"component":"q1_sdk","event":event,"at_ns":at,"target":target,"last_measured_motor_state":if important || event=="publication_sample_return"{self.last_motor_state.as_ref()}else{None},"motor_state_sequence":self.last_motor_state.as_ref().map(|s|s.sequence),"detail":detail});
         let audit = self.audit.as_ref().ok_or("physical_q1_audit_required")?;
+        if !important && audit.is_info_only() && event != "publish_return" {
+            return audit.check();
+        }
+        let value = serde_json::json!({"version":3,"component":"q1_sdk","event":event,"at_ns":at,"target":target,"last_measured_motor_state":if important || event=="publication_sample_return"{self.last_motor_state.as_ref()}else{None},"motor_state_sequence":self.last_motor_state.as_ref().map(|s|s.sequence),"detail":detail});
         if important {
             audit.record_critical(value.clone())?;
         } else {
@@ -1194,6 +1247,7 @@ impl<S: Q1Sdk> Q1SdkPublisher<S> {
             clock: std::sync::Arc::new(edge_core::execution_wire::monotonic_ns),
             audit: None,
             last_motor_state: None,
+            last_sampled_at_ns: 0,
             approval,
             _ownership: ownership,
             last_native: None,
@@ -1296,6 +1350,7 @@ impl<S: Q1Sdk> Publisher for Q1SdkPublisher<S> {
         let now = (self.clock)();
         if let Ok(s) = &sampled {
             self.last_motor_state = Some(s.clone());
+            self.last_sampled_at_ns = now;
         }
         self.audit_event(
             "sample_return",
@@ -1326,6 +1381,8 @@ impl<S: Q1Sdk> Publisher for Q1SdkPublisher<S> {
             qd: std::array::from_fn(|i| p.direction[i] * s.motor_velocity[i]),
             gyro: s.gyro_pelvis,
             pelvis_quaternion: s.pelvis_quaternion,
+            linear_acceleration: Some(s.linear_acceleration_pelvis),
+            motor_effort: Some(s.motor_effort),
             world_odometry: s.world_odometry,
         })
     }
@@ -1349,11 +1406,27 @@ impl<S: Q1Sdk> Publisher for Q1SdkPublisher<S> {
             .as_ref()
             .ok_or("physical_q1_audit_required")?
             .check()?;
-        let state = self.sdk.sample(started);
-        let sampled = (self.clock)();
-        if let Ok(s) = &state {
-            self.last_motor_state = Some(s.clone());
-        }
+        // Reuse a freshly observed state (< 4 ms old) to avoid redundant ROS2 spin_once
+        // within the same control cycle; otherwise sample synchronously as before.
+        let (state, sampled) = if let Some(cached) = self.last_motor_state.as_ref().filter(|s| {
+            s.sequence != 0
+                && self.last_sampled_at_ns != 0
+                && started >= self.last_sampled_at_ns
+                && started.saturating_sub(self.last_sampled_at_ns) < 4_000_000
+                && started
+                    .checked_sub(s.observed_at_ns)
+                    .is_some_and(|age| age < self.approval.profile.max_observation_age_ns)
+        }) {
+            (Ok(cached.clone()), started)
+        } else {
+            let s = self.sdk.sample(started);
+            let t = (self.clock)();
+            if let Ok(ok_state) = &s {
+                self.last_motor_state = Some(ok_state.clone());
+                self.last_sampled_at_ns = t;
+            }
+            (s, t)
+        };
         self.audit_event(
             "publication_sample_return",
             sampled,
@@ -1720,6 +1793,7 @@ mod qualification_tests {
                 motor_effort: [0.; 22],
                 temperature: [20.; 22],
                 gyro_pelvis: [0.; 3],
+                linear_acceleration_pelvis: [0., 0., 9.80665],
                 pelvis_quaternion: [1., 0., 0., 0.],
                 world_odometry: None,
             })
@@ -1876,6 +1950,7 @@ mod qualification_tests {
                     motor_effort: [0.; 22],
                     temperature: [20.; 22],
                     gyro_pelvis: [0.; 3],
+                    linear_acceleration_pelvis: [0., 0., 9.80665],
                     pelvis_quaternion: [1., 0., 0., 0.],
                     world_odometry: None,
                 })

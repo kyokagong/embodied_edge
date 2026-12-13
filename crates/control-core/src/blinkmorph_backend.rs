@@ -160,6 +160,10 @@ impl ControlBackend for PolicyBackend {
             ControlCommand::StandUp { .. } => service::Command::StandUp,
             ControlCommand::StopAndStand { .. } => service::Command::StopAndStand,
             ControlCommand::SwitchMode { mode: m } => service::Command::SwitchMode(mode(m)),
+            ControlCommand::SelectModel { model_id } => service::Command::SelectModel(model_id),
+            ControlCommand::SetVelocity { vx_mm_s, wz_mrad_s } => {
+                service::Command::SetVelocity { vx_mm_s, wz_mrad_s }
+            }
         };
         let s = self.controller.command_received(generation, c, received)?;
         Ok(BackendReceipt {

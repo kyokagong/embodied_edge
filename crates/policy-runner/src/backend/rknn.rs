@@ -4,7 +4,9 @@
 //! `policy-runner` binary compiles cleanly on both x86_64 and ARM64 without a
 //! compile-time NPU SDK link dependency.
 
-use super::{BackendOptions, EngineKind, GraphSpec, InferenceGraph};
+use super::{
+    BackendOptions, EngineKind, GraphSpec, InferenceGraph, TensorBuf, TensorDtype, TensorView,
+};
 use std::{
     ffi::{c_char, c_int, c_void, CStr},
     fs,
@@ -19,6 +21,7 @@ const RKNN_QUERY_INPUT_ATTR: c_int = 1;
 const RKNN_QUERY_OUTPUT_ATTR: c_int = 2;
 
 const RKNN_TENSOR_FLOAT32: c_int = 0;
+const RKNN_TENSOR_INT64: c_int = 6;
 const RKNN_TENSOR_UNDEFINED: c_int = 3;
 
 const RKNN_MAX_DIMS: usize = 16;
@@ -141,13 +144,19 @@ fn rknn_api() -> Result<&'static RknnApi, String> {
     .map_err(Clone::clone)
 }
 
+struct BoundRknnTensor {
+    name: String,
+    index: u32,
+    dtype: TensorDtype,
+    num_elements: usize,
+}
+
 pub struct RknnGraph {
     api: &'static RknnApi,
     ctx: RknnContext,
-    /// `(name, rknn_input_index, expected_width)`
-    inputs: Vec<(String, u32, usize)>,
-    output_index: u32,
-    output_width: usize,
+    spec: GraphSpec,
+    inputs: Vec<BoundRknnTensor>,
+    outputs: Vec<BoundRknnTensor>,
 }
 
 // Each RknnGraph owns a private rknn_context and is only accessed via `&mut self`.
@@ -155,6 +164,16 @@ unsafe impl Send for RknnGraph {}
 
 impl RknnGraph {
     pub fn load(spec: &GraphSpec, options: &BackendOptions) -> Result<Self, String> {
+        spec.validate()?;
+        for s in spec.inputs.iter().chain(&spec.outputs) {
+            if !matches!(s.dtype, TensorDtype::F32 | TensorDtype::I64) {
+                return Err(format!(
+                    "rknn_unsupported_tensor_dtype:{}:{}",
+                    s.name,
+                    s.dtype.as_str()
+                ));
+            }
+        }
         let api = rknn_api()?;
         let mut bytes = fs::read(&spec.artifact_path)
             .map_err(|e| format!("rknn_read_failed:{}:{e}", spec.role))?;
@@ -196,8 +215,17 @@ impl RknnGraph {
             if ret < 0 {
                 return Err(format!("rknn_query_io_num_failed:{ret}"));
             }
-            if io_num.n_input as usize != spec.inputs.len() || io_num.n_output != 1 {
-                return Err("compact_graph_arity_mismatch".into());
+            if io_num.n_input as usize != spec.inputs.len()
+                || io_num.n_output as usize != spec.outputs.len()
+            {
+                return Err(format!(
+                    "graph_arity_mismatch:{}:expected_in={}:actual_in={}:expected_out={}:actual_out={}",
+                    spec.role,
+                    spec.inputs.len(),
+                    io_num.n_input,
+                    spec.outputs.len(),
+                    io_num.n_output
+                ));
             }
 
             let mut found_inputs: Vec<(String, u32, u32)> = Vec::with_capacity(spec.inputs.len());
@@ -223,39 +251,82 @@ impl RknnGraph {
 
             let mut inputs = Vec::with_capacity(spec.inputs.len());
             for expected in &spec.inputs {
+                let num_elements = expected.num_elements()?;
                 let (_, idx, n_elems) = found_inputs
                     .iter()
                     .find(|(name, _, _)| name == &expected.name)
-                    .ok_or("compact_input_missing")?;
-                if *n_elems as usize != expected.width {
-                    return Err(format!("compact_input_shape_mismatch:{}", expected.name));
+                    .ok_or_else(|| format!("graph_input_missing:{}:{}", spec.role, expected.name))?;
+                if *n_elems as usize != num_elements {
+                    return Err(format!(
+                        "graph_input_shape_mismatch:{}:{}",
+                        spec.role, expected.name
+                    ));
                 }
-                inputs.push((expected.name.clone(), *idx, expected.width));
+                inputs.push(BoundRknnTensor {
+                    name: expected.name.clone(),
+                    index: *idx,
+                    dtype: expected.dtype,
+                    num_elements,
+                });
             }
 
-            let mut out_attr: RknnTensorAttr = unsafe { std::mem::zeroed() };
-            out_attr.index = 0;
-            let ret = unsafe {
-                (api.query)(
-                    ctx,
-                    RKNN_QUERY_OUTPUT_ATTR,
-                    (&mut out_attr as *mut RknnTensorAttr).cast(),
-                    std::mem::size_of::<RknnTensorAttr>() as u32,
-                )
-            };
-            if ret < 0 {
-                return Err(format!("rknn_query_output_attr_failed:{ret}"));
+            let mut found_outputs: Vec<(String, u32, u32)> = Vec::with_capacity(spec.outputs.len());
+            for idx in 0..io_num.n_output {
+                let mut attr: RknnTensorAttr = unsafe { std::mem::zeroed() };
+                attr.index = idx;
+                let ret = unsafe {
+                    (api.query)(
+                        ctx,
+                        RKNN_QUERY_OUTPUT_ATTR,
+                        (&mut attr as *mut RknnTensorAttr).cast(),
+                        std::mem::size_of::<RknnTensorAttr>() as u32,
+                    )
+                };
+                if ret < 0 {
+                    return Err(format!("rknn_query_output_attr_failed:{idx}:{ret}"));
+                }
+                let name = unsafe { CStr::from_ptr(attr.name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                found_outputs.push((name, idx, attr.n_elems));
             }
-            if out_attr.n_elems as usize != spec.output.width {
-                return Err("compact_output_mismatch".into());
+
+            let mut outputs = Vec::with_capacity(spec.outputs.len());
+            for (pos, expected) in spec.outputs.iter().enumerate() {
+                let num_elements = expected.num_elements()?;
+                let matched = found_outputs
+                    .iter()
+                    .find(|(name, _, _)| name == &expected.name)
+                    .or_else(|| {
+                        if spec.outputs.len() == 1 {
+                            found_outputs.get(pos)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        format!("graph_output_missing:{}:{}", spec.role, expected.name)
+                    })?;
+                if matched.2 as usize != num_elements {
+                    return Err(format!(
+                        "graph_output_shape_mismatch:{}:{}",
+                        spec.role, expected.name
+                    ));
+                }
+                outputs.push(BoundRknnTensor {
+                    name: expected.name.clone(),
+                    index: matched.1,
+                    dtype: expected.dtype,
+                    num_elements,
+                });
             }
 
             Ok(Self {
                 api,
                 ctx,
+                spec: spec.clone(),
                 inputs,
-                output_index: 0,
-                output_width: spec.output.width,
+                outputs,
             })
         })();
 
@@ -281,25 +352,55 @@ impl InferenceGraph for RknnGraph {
         EngineKind::Rknn
     }
 
-    fn run(&mut self, inputs: &[(&str, &[f32])]) -> Result<Vec<f32>, String> {
+    fn spec(&self) -> &GraphSpec {
+        &self.spec
+    }
+
+    fn run_tensors(
+        &mut self,
+        inputs: &[(&str, TensorView<'_>)],
+    ) -> Result<Vec<(String, TensorBuf)>, String> {
         if inputs.len() != self.inputs.len() {
             return Err("backend_input_count_mismatch".into());
         }
         let mut rknn_inputs: Vec<RknnInput> = Vec::with_capacity(self.inputs.len());
-        for (expected_name, idx, expected_width) in &self.inputs {
-            let (_, data) = inputs
+        for expected in &self.inputs {
+            let (_, view) = inputs
                 .iter()
-                .find(|(name, _)| *name == expected_name.as_str())
-                .ok_or_else(|| format!("backend_input_missing:{expected_name}"))?;
-            if data.len() != *expected_width {
-                return Err(format!("backend_input_width_mismatch:{expected_name}"));
+                .find(|(name, _)| *name == expected.name.as_str())
+                .ok_or_else(|| format!("backend_input_missing:{}", expected.name))?;
+            if view.dtype() != expected.dtype {
+                return Err(format!("backend_input_dtype_mismatch:{}", expected.name));
             }
+            if view.len() != expected.num_elements {
+                return Err(format!("backend_input_width_mismatch:{}", expected.name));
+            }
+            let (buf, size, ty) = match *view {
+                TensorView::F32(data) => {
+                    if data.iter().any(|v| !v.is_finite()) {
+                        return Err(format!("backend_input_non_finite:{}", expected.name));
+                    }
+                    (
+                        data.as_ptr() as *mut c_void,
+                        (data.len() * std::mem::size_of::<f32>()) as u32,
+                        RKNN_TENSOR_FLOAT32,
+                    )
+                }
+                TensorView::I64(data) => (
+                    data.as_ptr() as *mut c_void,
+                    (data.len() * std::mem::size_of::<i64>()) as u32,
+                    RKNN_TENSOR_INT64,
+                ),
+                TensorView::Bool(_) => {
+                    return Err(format!("rknn_unsupported_input_dtype:{}", expected.name));
+                }
+            };
             rknn_inputs.push(RknnInput {
-                index: *idx,
-                buf: data.as_ptr() as *mut c_void,
-                size: (data.len() * std::mem::size_of::<f32>()) as u32,
+                index: expected.index,
+                buf,
+                size,
                 pass_through: 0,
-                ty: RKNN_TENSOR_FLOAT32,
+                ty,
                 fmt: RKNN_TENSOR_UNDEFINED,
             });
         }
@@ -320,34 +421,79 @@ impl InferenceGraph for RknnGraph {
             return Err(format!("rknn_run_failed:{ret}"));
         }
 
-        let mut output = RknnOutput {
-            want_float: 1,
-            is_prealloc: 0,
-            index: self.output_index,
-            buf: ptr::null_mut(),
-            size: 0,
+        let mut rknn_outputs: Vec<RknnOutput> = self
+            .outputs
+            .iter()
+            .map(|o| RknnOutput {
+                want_float: u8::from(o.dtype == TensorDtype::F32),
+                is_prealloc: 0,
+                index: o.index,
+                buf: ptr::null_mut(),
+                size: 0,
+            })
+            .collect();
+        let ret = unsafe {
+            (self.api.outputs_get)(
+                self.ctx,
+                rknn_outputs.len() as u32,
+                rknn_outputs.as_mut_ptr(),
+                ptr::null_mut(),
+            )
         };
-        let ret = unsafe { (self.api.outputs_get)(self.ctx, 1, &mut output, ptr::null_mut()) };
         if ret < 0 {
             return Err(format!("rknn_outputs_get_failed:{ret}"));
         }
 
-        let copied = if output.buf.is_null()
-            || (output.size as usize) < self.output_width * std::mem::size_of::<f32>()
-        {
-            Err("Invalid policy output".into())
-        } else {
-            let slice =
-                unsafe { std::slice::from_raw_parts(output.buf as *const f32, self.output_width) };
-            if slice.iter().any(|v| !v.is_finite()) {
-                Err("Invalid policy output".into())
-            } else {
-                Ok(slice.to_vec())
+        let copied = (|| -> Result<Vec<(String, TensorBuf)>, String> {
+            let mut results = Vec::with_capacity(self.outputs.len());
+            for (expected, raw_out) in self.outputs.iter().zip(&rknn_outputs) {
+                let buf = match expected.dtype {
+                    TensorDtype::F32 => {
+                        if raw_out.buf.is_null()
+                            || (raw_out.size as usize)
+                                < expected.num_elements * std::mem::size_of::<f32>()
+                        {
+                            return Err(format!("invalid_policy_output:{}", expected.name));
+                        }
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                raw_out.buf as *const f32,
+                                expected.num_elements,
+                            )
+                        };
+                        if slice.iter().any(|v| !v.is_finite()) {
+                            return Err(format!("invalid_policy_output:{}", expected.name));
+                        }
+                        TensorBuf::F32(slice.to_vec())
+                    }
+                    TensorDtype::I64 => {
+                        if raw_out.buf.is_null()
+                            || (raw_out.size as usize)
+                                < expected.num_elements * std::mem::size_of::<i64>()
+                        {
+                            return Err(format!("invalid_policy_output:{}", expected.name));
+                        }
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                raw_out.buf as *const i64,
+                                expected.num_elements,
+                            )
+                        };
+                        TensorBuf::I64(slice.to_vec())
+                    }
+                    _ => return Err(format!("rknn_unsupported_output_dtype:{}", expected.name)),
+                };
+                results.push((expected.name.clone(), buf));
             }
-        };
+            Ok(results)
+        })();
 
         unsafe {
-            (self.api.outputs_release)(self.ctx, 1, &mut output);
+            (self.api.outputs_release)(
+                self.ctx,
+                rknn_outputs.len() as u32,
+                rknn_outputs.as_mut_ptr(),
+            );
         }
         copied
     }

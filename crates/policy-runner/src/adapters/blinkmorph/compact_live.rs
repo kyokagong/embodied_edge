@@ -10,6 +10,10 @@ use edge_core::execution_wire::WorldOdometry;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Fixed vertical height of Q1's `ankle_roll_link` origin above the ground plane (`z = 0`)
+/// when standing flat on the floor (matches `neutral.npz`: left = 0.04458 m, right = 0.04293 m).
+pub const Q1_ANKLE_SOLE_Z: f32 = 0.0438;
+
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Topics {
@@ -42,12 +46,12 @@ struct Body {
     joints: Vec<Joint>,
 }
 #[derive(Deserialize)]
-struct Geometry {
+pub(super) struct Geometry {
     bodies: Vec<Body>,
     effectors: [usize; 4],
 }
 impl Geometry {
-    fn effectors(&self, root: &Pose, q: &[f32; 22]) -> Result<[WorldPose; 4], String> {
+    pub(super) fn effectors(&self, root: &Pose, q: &[f32; 22]) -> Result<[WorldPose; 4], String> {
         let mut positions: Vec<[f32; 3]> = Vec::new();
         let mut rotations: Vec<[f32; 4]> = Vec::new();
         for (i, b) in self.bodies.iter().enumerate() {
@@ -103,9 +107,7 @@ impl Geometry {
 }
 struct Alignment {
     key: String,
-    frame: String,
     rotation: [f32; 4],
-    translation: [f32; 3],
 }
 struct HumanRetargetAnchor {
     key: String,
@@ -130,7 +132,7 @@ struct ReferenceFeedback {
 /// Align odometry's horizontal world heading into the SDK IMU world using a
 /// yaw-only rotation. A full 3D pitch/roll delta would leak horizontal XY
 /// motion or drift into fake vertical Z height changes.
-fn apply_imu_world_basis(
+pub(super) fn apply_imu_world_basis(
     basis: &mut Option<[f32; 4]>,
     actual: &mut Pose,
     pelvis: [f32; 4],
@@ -208,25 +210,27 @@ impl Feedback {
         frames: &[MotionFrame; 4],
         remaining: usize,
     ) -> Result<([f32; 160], Value, [f32; 4]), String> {
-        let (mut actual, estimator_status, age_ns) = self.validate_odometry(odom)?;
-        let raw_orientation = actual.quaternion;
-        if self.geometry.alignment.as_ref().is_none_or(|a| a.key != key) {
-            self.world_basis = None;
-        }
-        // Odometry is expressed in its startup frame; retain the existing SDK
-        // pelvis IMU basis for gravity and align horizontal position by yaw only.
-        let rotation = apply_imu_world_basis(&mut self.world_basis, &mut actual, pelvis)?;
+        let pelvis = unit(pelvis)?;
+        let actual = Pose {
+            position: [0.0, 0.0, 0.0],
+            quaternion: pelvis,
+            frame_id: "xy_relocate_foot_ground".into(),
+            child_frame_id: self.expected_child.clone(),
+            source_stamp_ns: odom
+                .map(|o| o.source_stamp_ns.clone())
+                .unwrap_or_else(|| "0".into()),
+        };
         let (feedback, mut provenance, model_root) = self
             .geometry
             .build(key, profile, q, frames, remaining, &actual)?;
-        provenance["odometry_transport"] = "rust_r2r_sdk_observation".into();
-        provenance["odometry_age_ms"] = (age_ns as f64 / 1e6).into();
-        provenance["estimator_status"] = serde_json::json!(estimator_status);
-        provenance["world_basis_yaw_only"] = true.into();
+        provenance["odometry_used_for_feedback"] = false.into();
+        if let Some(o) = odom {
+            provenance["odometry_valid"] = o.valid.into();
+            provenance["odometry_age_ms"] = (o.age_ns as f64 / 1e6).into();
+            provenance["estimator_status"] = serde_json::json!(o.estimator_status);
+        }
         provenance["pelvis_orientation_source"] =
             "runtime_imu_legacy_installation_assumption".into();
-        provenance["raw_odometry_orientation"] = serde_json::json!(raw_orientation);
-        provenance["odometry_to_imu_world_rotation"] = serde_json::json!(rotation);
         Ok((feedback, provenance, model_root))
     }
 
@@ -339,6 +343,81 @@ impl Feedback {
         });
         Ok((feedback, provenance, actual.quaternion))
     }
+
+    pub fn live_five_point(
+        &mut self,
+        q: &[f32; 22],
+        pelvis: [f32; 4],
+        odom: Option<&WorldOdometry>,
+        fallback_z: f32,
+    ) -> Result<([[f32; 3]; 5], [[f32; 4]; 5], bool), String> {
+        let pelvis = unit(pelvis)?;
+        let (actual, odom_valid) = match self.validate_odometry(odom) {
+            Ok((mut pose, _, _)) => {
+                apply_imu_world_basis(&mut self.world_basis, &mut pose, pelvis)?;
+                (pose, true)
+            }
+            Err(_) => (
+                Pose {
+                    position: [0.0, 0.0, fallback_z],
+                    quaternion: pelvis,
+                    frame_id: "fallback".into(),
+                    child_frame_id: self.expected_child.clone(),
+                    source_stamp_ns: "0".into(),
+                },
+                false,
+            ),
+        };
+        let eff = self.geometry.geometry.effectors(&actual, q)?;
+        let pos = [
+            actual.position,
+            eff[0].position,
+            eff[1].position,
+            eff[2].position,
+            eff[3].position,
+        ];
+        let quat = [
+            actual.quaternion,
+            eff[0].quaternion,
+            eff[1].quaternion,
+            eff[2].quaternion,
+            eff[3].quaternion,
+        ];
+        Ok((pos, quat, odom_valid))
+    }
+
+    pub fn five_point_from_root(
+        &self,
+        pelvis_pos: [f32; 3],
+        pelvis_quat: [f32; 4],
+        q: &[f32; 22],
+    ) -> Result<([[f32; 3]; 5], [[f32; 4]; 5]), String> {
+        let pelvis_quat = unit(pelvis_quat)?;
+        let root = Pose {
+            position: pelvis_pos,
+            quaternion: pelvis_quat,
+            frame_id: "local".into(),
+            child_frame_id: self.expected_child.clone(),
+            source_stamp_ns: "0".into(),
+        };
+        let eff = self.geometry.geometry.effectors(&root, q)?;
+        Ok((
+            [
+                root.position,
+                eff[0].position,
+                eff[1].position,
+                eff[2].position,
+                eff[3].position,
+            ],
+            [
+                root.quaternion,
+                eff[0].quaternion,
+                eff[1].quaternion,
+                eff[2].quaternion,
+                eff[3].quaternion,
+            ],
+        ))
+    }
 }
 impl ReferenceFeedback {
     fn build(
@@ -350,24 +429,47 @@ impl ReferenceFeedback {
         remaining: usize,
         actual: &Pose,
     ) -> Result<([f32; 160], Value, [f32; 4]), String> {
+        let actual_quat = unit(actual.quaternion)?;
         if self.alignment.as_ref().is_none_or(|a| a.key != key) {
-            let rotation = mul(
-                yaw(actual.quaternion)?,
+            let rotation = unit(mul(
+                yaw(actual_quat)?,
                 inv(yaw(frames[0].pelvis_quaternion)?),
-            );
-            let rotated = rotate(rotation, frames[0].pelvis_position);
+            ))?;
             self.alignment = Some(Alignment {
                 key: key.into(),
-                frame: actual.frame_id.clone(),
                 rotation,
-                translation: std::array::from_fn(|i| actual.position[i] - rotated[i]),
             });
         }
         let a = self.alignment.as_ref().unwrap();
-        if a.frame != actual.frame_id {
-            return Err("mimic_odometry_world_frame_changed".into());
+
+        // Local FK with pelvis at origin, then reconstruct world pelvis position
+        // matching Bumi's drift-free XY Re-locate + stance-foot ground-contact Z:
+        // - XY Re-locate: anchor current pelvis XY to rotated reference root XY at
+        //   `frames[0]`, eliminating horizontal `/odom` drift while preserving exact
+        //   future reference XY deltas across `[0, 20, 40, 60] ms`.
+        // - Z height (no re-locate): stance-foot ground contact assumption with Q1's
+        //   fixed ankle sole height: `z_hat = Q1_ANKLE_SOLE_Z - min(z_la_rel, z_ra_rel)`.
+        let zero_root = Pose {
+            position: [0.0, 0.0, 0.0],
+            quaternion: actual_quat,
+            frame_id: actual.frame_id.clone(),
+            child_frame_id: actual.child_frame_id.clone(),
+            source_stamp_ns: actual.source_stamp_ns.clone(),
+        };
+        let mut current = self.geometry.effectors(&zero_root, q)?;
+        let min_foot_rel_z = current[0].position[2].min(current[1].position[2]);
+        let ref0_pos = rotate(a.rotation, frames[0].pelvis_position);
+        let pelvis_pos = [
+            ref0_pos[0],
+            ref0_pos[1],
+            (Q1_ANKLE_SOLE_Z - min_foot_rel_z).clamp(0.15, 0.65),
+        ];
+        for eff in &mut current {
+            eff.position[0] += pelvis_pos[0];
+            eff.position[1] += pelvis_pos[1];
+            eff.position[2] += pelvis_pos[2];
         }
-        let current = self.geometry.effectors(&actual, q)?;
+
         let mut targets = [[WorldPose {
             position: [0.; 3],
             quaternion: [1., 0., 0., 0.],
@@ -375,10 +477,9 @@ impl ReferenceFeedback {
         }; 4]; 4];
         for f in 0..4 {
             let reference = &frames[f];
-            let pos = rotate(a.rotation, reference.pelvis_position);
             let pose = Pose {
-                position: std::array::from_fn(|i| pos[i] + a.translation[i]),
-                quaternion: mul(a.rotation, reference.pelvis_quaternion),
+                position: rotate(a.rotation, reference.pelvis_position),
+                quaternion: unit(mul(a.rotation, reference.pelvis_quaternion))?,
                 frame_id: actual.frame_id.clone(),
                 child_frame_id: actual.child_frame_id.clone(),
                 source_stamp_ns: actual.source_stamp_ns.clone(),
@@ -392,11 +493,24 @@ impl ReferenceFeedback {
             }
             targets[f] = self.geometry.effectors(&pose, &native)?;
         }
-        let value = global_ref_feedback(current, actual.quaternion, targets, remaining);
-        let model_root = unit(mul(inv(a.rotation), actual.quaternion))?;
+        let value = global_ref_feedback(current, actual_quat, targets, remaining);
+        let model_root = unit(mul(inv(a.rotation), actual_quat))?;
         Ok((
             value,
-            serde_json::json!({"source":"native_legged_odometry_estimate","frame_id":actual.frame_id,"child_frame_id":actual.child_frame_id,"source_stamp_ns":actual.source_stamp_ns,"measurement_time_verified":false,"world_alignment_fixed_for_task":true,"world_alignment_rotation":a.rotation,"world_alignment_translation":a.translation,"actual_pelvis_position":actual.position,"actual_pelvis_quaternion":actual.quaternion,"model_pelvis_quaternion":model_root}),
+            serde_json::json!({
+                "source": "xy_relocate_stance_foot_ground_fk",
+                "xy_relocate": true,
+                "stance_foot_ground_z": true,
+                "ankle_sole_z_m": Q1_ANKLE_SOLE_Z,
+                "frame_id": actual.frame_id,
+                "child_frame_id": actual.child_frame_id,
+                "source_stamp_ns": actual.source_stamp_ns,
+                "world_alignment_fixed_for_task": true,
+                "world_alignment_rotation": a.rotation,
+                "actual_pelvis_position": pelvis_pos,
+                "actual_pelvis_quaternion": actual_quat,
+                "model_pelvis_quaternion": model_root,
+            }),
             model_root,
         ))
     }
@@ -527,7 +641,7 @@ mod tests {
         assert_eq!(next.quaternion, moved);
     }
     fn fixture() -> (RobotProfile, ReferenceFeedback, MotionFrame, Pose) {
-        let metadata = serde_json::json!({"robot":{"native_joint_names":(0..22).map(|i|format!("joint{i}")).collect::<Vec<_>>(),"default_joint_pos":vec![0.;22],"action_scale":vec![1.;22],"canonical_joint_names":(0..29).map(|i|format!("canonical{i}")).collect::<Vec<_>>(),"translator":{"perm":(0..29).map(|i|if i<22{i}else{-1}).collect::<Vec<_>>(),"sign":vec![1.;29],"offset":vec![0.;29]},"imu_body":"pelvis","anchor_body":"pelvis","fk":{"bodies":[{"name":"pelvis","parent":-1,"pos":[0,0,0],"quat":[1,0,0,0],"joints":[]}],"anchor":0,"effectors":[0,0,0,0]}}});
+        let metadata = serde_json::json!({"robot":{"native_joint_names":(0..22).map(|i|format!("joint{i}")).collect::<Vec<_>>(),"default_joint_pos":vec![0.;22],"action_scale":vec![1.;22],"canonical_joint_names":(0..29).map(|i|format!("canonical{i}")).collect::<Vec<_>>(),"translator":{"perm":(0..29).map(|i|if i<22{i}else{-1}).collect::<Vec<_>>(),"sign":vec![1.;29],"offset":vec![0.;29]},"imu_body":"pelvis","anchor_body":"pelvis","fk":{"bodies":[{"name":"pelvis","parent":-1,"pos":[0,0,0],"quat":[1,0,0,0],"joints":[]},{"name":"foot","parent":0,"pos":[0,0,-0.3762],"quat":[1,0,0,0],"joints":[]}],"anchor":0,"effectors":[1,1,0,0]}}});
         let profile = RobotProfile::from_json(&metadata).unwrap();
         let feedback = ReferenceFeedback {
             geometry: serde_json::from_value(metadata["robot"]["fk"].clone()).unwrap(),
@@ -536,47 +650,54 @@ mod tests {
         let frame = MotionFrame {
             q: [0.; 29],
             qd: [0.; 29],
-            pelvis_position: [0., 0., 1.],
+            pelvis_position: [0., 0., 0.42],
             pelvis_quaternion: [1., 0., 0., 0.],
-            anchor_position: [0., 0., 1.],
+            anchor_position: [0., 0., 0.42],
             anchor_quaternion: [1., 0., 0., 0.],
         };
         let actual = Pose {
             position: [2., 3., 1.],
             quaternion: [1., 0., 0., 0.],
-            frame_id: "odom".into(),
+            frame_id: "xy_relocate_foot_ground".into(),
             child_frame_id: "base_link".into(),
             source_stamp_ns: "1".into(),
         };
         (profile, feedback, frame, actual)
     }
     #[test]
-    fn world_alignment_is_fixed_and_does_not_erase_actual_translation_or_turns() {
+    fn xy_relocate_eliminates_odometry_drift_while_preserving_future_deltas_and_turns() {
         let (p, mut fb, frame, mut actual) = fixture();
-        let frames = std::array::from_fn(|_| frame.clone());
-        let (first, _, _) = fb
+        let mut frames = std::array::from_fn(|_| frame.clone());
+        // Add a +0.15 m forward step on frame[1] to verify future XY deltas are preserved.
+        frames[1].pelvis_position[0] += 0.15;
+        let (first, prov, _) = fb
             .build("task-1", &p, &[0.; 22], &frames, 3, &actual)
             .unwrap();
         assert_eq!(&first[144..], &[1.; 16]);
-        assert_eq!(first[0], 0.);
-        actual.position[0] += 0.2;
-        let (moved, _, _) = fb
+        // Frame 0 XY error is identically zero; Z error is ~0 (0.0438 - (-0.3762) = 0.42).
+        assert!(first[0].abs() < 1e-5 && first[1].abs() < 1e-5 && first[2].abs() < 1e-5);
+        // Frame 1 (offset 36 = 4 effectors * 9) preserves the +0.15 m forward reference delta.
+        assert!((first[36] - 0.15).abs() < 1e-5);
+        assert_eq!(prov["xy_relocate"], true);
+
+        // Arbitrary odometry position drift must NOT inject any horizontal/vertical error.
+        actual.position = [5.6, -2.3, 1.9];
+        let (drifted, _, _) = fb
             .build("task-1", &p, &[0.; 22], &frames, 3, &actual)
             .unwrap();
-        assert!((moved[0] + 0.2).abs() < 1e-6);
+        assert!(drifted[0].abs() < 1e-5 && drifted[1].abs() < 1e-5 && drifted[2].abs() < 1e-5);
+        assert!((drifted[36] - 0.15).abs() < 1e-5);
+
+        // Yaw rotation of the robot is still preserved in model_root and rotates future deltas.
         let h = 0.5f32.sqrt();
         actual.quaternion = [h, 0., 0., h];
         let (turned, _, model_root) = fb
-            .build("task-1", &p, &[0.; 22], &frames, 0, &actual)
+            .build("task-1", &p, &[0.; 22], &frames, 1, &actual)
             .unwrap();
-        assert!((turned[1] - 0.2).abs() < 1e-6);
+        // +0.15 m world X seen from a +90deg yawed pelvis is -0.15 m body Y.
+        assert!(turned[36].abs() < 1e-5 && (turned[37] + 0.15).abs() < 1e-5);
         assert!((model_root[3] - h).abs() < 1e-6);
-        assert_eq!(&turned[148..], &[0.; 12]);
-        actual.frame_id = "different_world".into();
-        assert_eq!(
-            fb.build("task-1", &p, &[0.; 22], &frames, 3, &actual)
-                .unwrap_err(),
-            "mimic_odometry_world_frame_changed"
-        );
+        assert_eq!(&turned[144..152], &[1.; 8]);
+        assert_eq!(&turned[152..], &[0.; 8]);
     }
 }

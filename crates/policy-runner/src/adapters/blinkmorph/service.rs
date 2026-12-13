@@ -59,6 +59,10 @@ pub struct Config {
     pub runtime_feedback_file: Option<PathBuf>,
     #[serde(default)]
     pub journal: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bfm_package: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bfm_threads: Option<usize>,
 }
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
@@ -95,7 +99,27 @@ impl Config {
     }
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub adapter: String,
+    pub engine: String,
+    pub contract: String,
+    pub config_id: String,
+    pub config_digest: String,
+    pub available: bool,
+    pub reason: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveAdapter {
+    MorphMimic,
+    BfmZeroV18,
+}
+#[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub active_adapter: String,
+    #[serde(default)]
+    pub available_models: Vec<ModelOption>,
     #[serde(default)]
     pub model_artifacts: serde_json::Value,
     #[serde(default)]
@@ -124,6 +148,12 @@ pub struct Snapshot {
     pub debug_trace: Option<String>,
     pub runtime_session: Option<String>,
     pub standing: StandingStatus,
+    #[serde(default)]
+    pub rpent_state: Option<super::rpent::FivePointState>,
+    #[serde(default)]
+    pub rpent_task: Option<super::rpent::RpentTaskSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lift_guard: Option<serde_json::Value>,
 }
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -192,64 +222,103 @@ impl Snapshot {
         constants: &std::collections::BTreeMap<String, Vec<f32>>,
         started_ns: u64,
     ) -> Result<(), String> {
+        self.begin_inference_with_options(
+            binding,
+            target_sequence,
+            observation_sequence,
+            input,
+            constants,
+            started_ns,
+            true,
+        )
+    }
+    fn begin_inference_with_options(
+        &mut self,
+        binding: &Binding,
+        target_sequence: u64,
+        observation_sequence: u64,
+        input: &Input,
+        constants: &std::collections::BTreeMap<String, Vec<f32>>,
+        started_ns: u64,
+        include_full_tensors: bool,
+    ) -> Result<(), String> {
         input.validate()?;
         binding.validate()?;
-        let tensor = |values: serde_json::Value, shape: serde_json::Value, dtype: &str| serde_json::json!({"shape":shape,"dtype":dtype,"values":values});
-        let mut inputs = serde_json::Map::new();
-        for (name, values) in [
-            ("obs_history", &input.history),
-            ("goal_motion", &input.motion),
-            ("goal_human", &input.human),
-            ("human_heading", &input.heading),
+        let mut input_shapes = serde_json::Map::new();
+        for (name, len) in [
+            ("obs_history", input.history.len()),
+            ("goal_motion", input.motion.len()),
+            ("goal_human", input.human.len()),
+            ("human_heading", input.heading.len()),
         ] {
-            inputs.insert(
-                name.into(),
-                tensor(
-                    serde_json::json!(values),
-                    serde_json::json!([1, values.len()]),
-                    "float32",
-                ),
-            );
+            input_shapes.insert(name.into(), serde_json::json!([1, len]));
         }
         for (name, values) in constants {
-            inputs.insert(
-                name.clone(),
+            input_shapes.insert(name.clone(), serde_json::json!([values.len()]));
+        }
+        input_shapes.insert("human_point_mask".into(), serde_json::json!([1, 24]));
+        input_shapes.insert("human_frame_mask".into(), serde_json::json!([1, 10]));
+        input_shapes.insert("human_heading_mask".into(), serde_json::json!([1]));
+
+        let inputs = if include_full_tensors {
+            let tensor = |values: serde_json::Value, shape: serde_json::Value, dtype: &str| {
+                serde_json::json!({"shape":shape,"dtype":dtype,"values":values})
+            };
+            let mut map = serde_json::Map::new();
+            for (name, values) in [
+                ("obs_history", &input.history),
+                ("goal_motion", &input.motion),
+                ("goal_human", &input.human),
+                ("human_heading", &input.heading),
+            ] {
+                map.insert(
+                    name.into(),
+                    tensor(
+                        serde_json::json!(values),
+                        serde_json::json!([1, values.len()]),
+                        "float32",
+                    ),
+                );
+            }
+            for (name, values) in constants {
+                map.insert(
+                    name.clone(),
+                    tensor(
+                        serde_json::json!(values),
+                        serde_json::json!([values.len()]),
+                        "float32",
+                    ),
+                );
+            }
+            map.insert(
+                "human_point_mask".into(),
                 tensor(
-                    serde_json::json!(values),
-                    serde_json::json!([values.len()]),
-                    "float32",
+                    serde_json::json!(input.points),
+                    serde_json::json!([1, 24]),
+                    "bool",
                 ),
             );
-        }
-        inputs.insert(
-            "human_point_mask".into(),
-            tensor(
-                serde_json::json!(input.points),
-                serde_json::json!([1, 24]),
-                "bool",
-            ),
-        );
-        inputs.insert(
-            "human_frame_mask".into(),
-            tensor(
-                serde_json::json!(input.frames),
-                serde_json::json!([1, 10]),
-                "bool",
-            ),
-        );
-        inputs.insert(
-            "human_heading_mask".into(),
-            tensor(
-                serde_json::json!([input.heading_valid]),
-                serde_json::json!([1]),
-                "bool",
-            ),
-        );
-        let input_shapes: serde_json::Map<String, serde_json::Value> = inputs
-            .iter()
-            .map(|(name, tensor)| (name.clone(), tensor["shape"].clone()))
-            .collect();
-        let record = serde_json::json!({
+            map.insert(
+                "human_frame_mask".into(),
+                tensor(
+                    serde_json::json!(input.frames),
+                    serde_json::json!([1, 10]),
+                    "bool",
+                ),
+            );
+            map.insert(
+                "human_heading_mask".into(),
+                tensor(
+                    serde_json::json!([input.heading_valid]),
+                    serde_json::json!([1]),
+                    "bool",
+                ),
+            );
+            Some(map)
+        } else {
+            None
+        };
+        let mut record = serde_json::json!({
             "schema":"embodied.policy.inference/v1","kind":"policy_inference","clock":"policy_monotonic_ns",
             "trace":{"runtime_session":binding.runtime_session,"control_epoch":binding.control_epoch,
                 "task_id":binding.task_id,"task_generation":binding.task_generation,"model_generation":binding.model_generation,
@@ -260,10 +329,13 @@ impl Snapshot {
             "output_name":if binding.mode==Mode::Motion {"action_motion"} else {"action_human"},
             "input_shapes":input_shapes,"started_at_ns":started_ns,"completed_at_ns":null,
             "binding":binding,"model_id":self.model_id,"config_id":self.config_id,"config_digest":self.config_digest,
-            "inference_started_at_ns":started_ns,"inference_finished_at_ns":null,"inputs":inputs,
+            "inference_started_at_ns":started_ns,"inference_finished_at_ns":null,
             "raw_action_29":null,"native_goal_22_rad":null,"native_goal22":null,"publication_receipt":null,
             "device_reported":false,"error":null
         });
+        if let Some(inputs) = inputs {
+            record["inputs"] = serde_json::Value::Object(inputs);
+        }
         // The ordinary journal enforces its own record size in its writer.
         // The debug writer records the full payload independently.
         self.latest_inference = Some(record);
@@ -368,27 +440,19 @@ impl Snapshot {
         record["publication_receipt_received_at_ns"] = received_ns.into();
         Ok(())
     }
-    fn readonly_disconnect_recoverable(&self, has_binding: bool, has_episode: bool) -> bool {
-        self.runtime_read_only && self.phase == "disarmed" && !has_binding && !has_episode
-    }
-    fn record_runtime_response(&mut self, response: &Response, recover_idle_readonly_fault: bool) {
-        if recover_idle_readonly_fault && response.read_only && self.phase == "fault" {
+    fn record_runtime_response(&mut self, response: &Response) {
+        if self.phase == "fault" {
             self.phase = "disarmed".into();
         }
         self.connected = true;
         self.runtime_session = Some(response.runtime_session.clone());
         self.runtime_read_only = response.read_only;
         self.runtime_diagnostics = response.diagnostics.clone();
-        // Later stop/reconnect errors belong in live SDK diagnostics; preserve
-        // the episode's first failure and control generation for the operator.
-        if self.phase == "fault" && !self.reason.is_empty() && self.reason != "runtime_read_only" {
-            return;
-        }
         if response.read_only {
             self.reason = "runtime_read_only".into();
         } else if let Some(error) = &response.error {
             self.reason = error.clone();
-        } else if self.phase != "fault" || self.reason == "runtime_read_only" {
+        } else if self.reason == "runtime_read_only" {
             self.reason.clear();
         }
     }
@@ -417,16 +481,17 @@ impl Snapshot {
         if self.runtime_read_only
             && matches!(
                 command,
-                Command::StartCollection { .. }
-                    | Command::Prepare { .. }
-                    | Command::Start
-                    | Command::PrepareStand
-                    | Command::StandUp
-                    | Command::StopAndStand
-                    | Command::SwitchMode(Mode::HumanH1)
-                    | Command::OperatorInput { held: true }
-            )
-        {
+            Command::StartCollection { .. }
+                | Command::Prepare { .. }
+                | Command::Start
+                | Command::PrepareStand
+                | Command::StandUp
+                | Command::StopAndStand
+                | Command::SwitchMode(Mode::HumanH1)
+                | Command::OperatorInput { held: true }
+                | Command::RpentExecute5pt { .. }
+                | Command::RpentMotion { .. }
+        ) {
             return Err("runtime_read_only".into());
         }
         if self.supervised_scope() {
@@ -451,6 +516,7 @@ impl Snapshot {
         Ok(())
     }
 }
+
 fn execution_scope_kind(diagnostics: Option<&serde_json::Value>) -> Option<&str> {
     diagnostics
         .and_then(|d| d.pointer("/execution_scope/kind"))
@@ -461,6 +527,18 @@ fn supervised_scope(diagnostics: Option<&serde_json::Value>) -> bool {
 }
 fn hoisted_scope(diagnostics: Option<&serde_json::Value>) -> bool {
     matches!(execution_scope_kind(diagnostics), Some("hoisted_sdk" | "operational_sdk"))
+}
+fn supported_hoisted_entry(
+    diagnostics: Option<&serde_json::Value>,
+    config_hardware_profile: &str,
+) -> bool {
+    let expected = match execution_scope_kind(diagnostics) {
+        Some("hoisted_sdk") => "q1-hoisted-sdk-historical-v1",
+        Some("operational_sdk") => "q1-operational-sdk-historical-v1",
+        _ => return false,
+    };
+    config_hardware_profile == expected
+        && diagnostics.and_then(|d| d["hardware_profile"].as_str()) == Some(expected)
 }
 
 fn supervised_neutral_allowed(diagnostics: Option<&serde_json::Value>) -> bool {
@@ -523,6 +601,24 @@ fn audited_operator_dispatch<W: OperatorDispatch>(
 ) -> Result<Snapshot, String> {
     let request_id = origin_request_id.unwrap_or_else(|| format!("operator-{:016x}", rand::random::<u64>()));
     let age = received_at.elapsed();
+    let audit_command = match &command {
+        Command::RpentExecute5pt {
+            task_id,
+            trajectory_id,
+            fps,
+            robot_pos_w,
+            return_to_neutral,
+            ..
+        } => serde_json::json!({
+            "kind": "rpent_execute_5pt",
+            "task_id": task_id,
+            "trajectory_id": trajectory_id,
+            "fps": fps,
+            "frames": robot_pos_w.len(),
+            "return_to_neutral": return_to_neutral,
+        }),
+        _ => serde_json::json!(&command),
+    };
     let event = |w: &W, kind: &str| {
         let s = w.dispatch_snapshot();
         let binding = w.dispatch_binding();
@@ -530,7 +626,7 @@ fn audited_operator_dispatch<W: OperatorDispatch>(
             "generation":s.generation,"requested_generation":generation,"queue_age_ms":age.as_secs_f64()*1000.,"phase":s.phase,"mode":s.mode,
             "runtime_session":s.runtime_session,"task_id":binding.map(|b|b.task_id.as_str()).or(s.selected_clip.as_deref()),
             "task_generation":binding.map(|b|b.task_generation),"model_id":s.model_id,"config_digest":s.config_digest,
-            "command":command})
+            "command":audit_command})
     };
     let requested = event(w, "operator_command_requested");
     if let Err(e) = w.dispatch_audit().record_critical(requested) {
@@ -655,7 +751,57 @@ impl Controller {
                 Sha256::digest(serde_json::to_vec(&config).map_err(|e| e.to_string())?)
             )
         };
+        let primary_engine = backend_options.engine.as_str().to_string();
+        let primary_contract = if p.is_compact() {
+            "mimic-compact-ref-feedback/v1"
+        } else {
+            "blinkmorph-v1"
+        }
+        .to_string();
+        let primary_config_id = format!("{}-{}", config.environment, &digest[..12]);
+        let primary_config_digest = digest.clone();
+        let primary_model_id = model_id.clone();
+        let primary_clips: Vec<String> = clips.iter().map(|c| c.name.clone()).collect();
+        let primary_artifacts = model.identity();
+
+        let bfm = match &config.bfm_package {
+            Some(path) => {
+                let mut bfm_opts = backend_options.clone();
+                if let Some(t) = config.bfm_threads {
+                    bfm_opts.threads = t.clamp(1, 8);
+                }
+                Some(crate::policies::bfm_zero_v18::BfmZeroV18::load_with_backend(
+                    path, &bfm_opts,
+                )?)
+            }
+            None => None,
+        };
+        let mut available_models = vec![ModelOption {
+            id: primary_model_id.clone(),
+            adapter: "morphmimic".into(),
+            engine: primary_engine,
+            contract: primary_contract,
+            config_id: primary_config_id.clone(),
+            config_digest: primary_config_digest.clone(),
+            available: true,
+            reason: None,
+        }];
+        if let Some(bfm_model) = &bfm {
+            available_models.push(ModelOption {
+                id: bfm_model.model_id.clone(),
+                adapter: crate::policies::bfm_zero_v18::ADAPTER_NAME.into(),
+                engine: bfm_model.engine_name().into(),
+                contract: crate::policies::bfm_zero_v18::CONTRACT_SCHEMA.into(),
+                config_id: format!("bfm-v18-{}", &bfm_model.config_digest[..12]),
+                config_digest: bfm_model.config_digest.clone(),
+                available: true,
+                reason: None,
+            });
+        }
+
         let mut snap = Snapshot {
+            active_adapter: "morphmimic".into(),
+            available_models,
             model_artifacts: serde_json::Value::Null,
             collection: serde_json::Value::Null,
             pico_trigger_state: None,
@@ -667,11 +813,11 @@ impl Controller {
             phase: "disarmed".into(),
             generation: 1,
             model_id,
-            config_id: format!("{}-{}", config.environment, &digest[..12]),
+            config_id: primary_config_id.clone(),
             config_digest: digest,
             mode: Mode::Motion,
             selected_clip: None,
-            clips: clips.iter().map(|c| c.name.clone()).collect(),
+            clips: primary_clips.clone(),
             source_kind: config.environment.clone(),
             reason: "runtime_not_connected".into(),
             published: 0,
@@ -685,6 +831,9 @@ impl Controller {
                 stage: "idle".into(),
                 ..StandingStatus::default()
             },
+            rpent_state: None,
+            rpent_task: None,
+            lift_guard: None,
         };
         audit.record_critical(startup_audit_record(
             &snap,
@@ -699,7 +848,32 @@ impl Controller {
                 "config_digest":snap.config_digest,"source_manifest_sha256":p.source_manifest_sha,
                 "native_joint_names":profile.native_joint_names,"translator":p.metadata.pointer("/robot/translator")}),
         ).map_err(|error| eprintln!("policy-runner debug recorder: {error}")).ok()));
-        let pico_neutral = if config.pico_state.is_some() { reference::load_teleop_neutral(&p)? } else { None };
+        let teleop_neutral = reference::load_teleop_neutral(&p)?;
+        let pico_neutral = if config.pico_state.is_some() {
+            teleop_neutral.clone()
+        } else {
+            None
+        };
+        let rpent_fallback_z = standing_plan
+            .as_ref()
+            .map(StandingPlan::neutral_height)
+            .unwrap_or(0.4205);
+        let (rpent_neutral_local, rpent_mapper) = match (&compact_feedback, &profile.default_joint_pos) {
+            (Some(fb), q_def) if q_def.len() == 22 => {
+                let q_arr: [f32; 22] = q_def.clone().try_into().unwrap();
+                match fb.five_point_from_root([0.0, 0.0, rpent_fallback_z], [1.0, 0.0, 0.0, 0.0], &q_arr) {
+                    Ok((np, nq)) => {
+                        let local = super::rpent::to_local_five_point(&np, &nq).ok();
+                        let mapper = teleop_neutral
+                            .clone()
+                            .and_then(|hn| super::rpent::RobotToHumanMapper::new(np, nq, hn).ok());
+                        (local, mapper)
+                    }
+                    Err(_) => (None, None),
+                }
+            }
+            _ => (None, None),
+        };
         let pico_receiver = config.pico_state.map(PicoReceiver::start).transpose()?;
         let snapshot = Arc::new(Mutex::new(snap));
         let (tx, rx) = mpsc::sync_channel(16);
@@ -708,6 +882,24 @@ impl Controller {
         let join = thread::Builder::new()
             .name("blinkmorph-policy".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    // Pin policy control/inference thread to dedicated big core CPU 7
+                    // with SCHED_FIFO priority 50 (avoiding CPU 4 Agent, CPU 5 sdk-server, CPU 6 device_manager).
+                    let target_cpu: usize = 7;
+                    if libc::sysconf(libc::_SC_NPROCESSORS_ONLN) > target_cpu as libc::c_long {
+                        let mut set: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_ZERO(&mut set);
+                        libc::CPU_SET(target_cpu, &mut set);
+                        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 {
+                            eprintln!("blinkmorph-policy pinned control thread to CPU {target_cpu}");
+                        }
+                    }
+                    let param = libc::sched_param { sched_priority: 50 };
+                    if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) == 0 {
+                        eprintln!("blinkmorph-policy enabled SCHED_FIFO priority 50");
+                    }
+                }
                 let mut w = Worker {
                     config,
                     key,
@@ -738,19 +930,42 @@ impl Controller {
                     h1_hold_reference: None,
                     audit,
                     feedback,
-                    readonly_disconnect_recovery: false,
                     standing_plan,
                     standing_task: None,
                     standing_kind: None,
                     standing_entry: None,
+                    standing_wait_started: None,
                     pending_standing: None,
+                    hoisted_limits_cache: None,
+                    rpent_mapper,
+                    rpent_neutral_local,
+                    rpent_fallback_z,
+                    rpent_world_z_offset: 0.0,
+                    rpent_trajectory: None,
+                    rpent_motion: None,
+                    rpent_estop_locked: false,
+                    rpent_fallen: false,
+                    rpent_fall_reason: None,
+                    primary_model_id,
+                    primary_config_id,
+                    primary_config_digest,
+                    primary_clips,
+                    primary_artifacts,
+                    bfm,
+                    active_adapter: ActiveAdapter::MorphMimic,
+                    bfm_command: crate::policies::bfm_zero_v18::BfmZeroCommand::Stand { ema_alpha: 0.25 },
+                    lift_guard: super::lift_guard::LiftGuard::default(),
+                    pipelined_observation: None,
                 };
                 let mut reconnect_at = 0;
-                let startup_deadline = monotonic_ns().saturating_add(10_000_000_000);
                 let mut preview_at = 0;
                 let mut pico_binding_at = 0;
+                let mut stop_observe_at = 0;
+                let mut snap_publish_at = 0;
                 loop {
+                    let mut dirty = false;
                     while let Ok(call) = rx.try_recv() {
+                        dirty = true;
                         match call {
                             None => {
                                 let _ = w.stop();
@@ -786,25 +1001,21 @@ impl Controller {
                                         w.preview_previous = [0.;29];
                                         w.preview_observation = 0;
                                         w.client = Some(c);
-                                        if !w.snap.runtime_read_only && w.snap.phase != "fault" {
+                                        if !w.snap.runtime_read_only {
                                             if let Err(error) = w.validate_startup_binding() {
-                                                if now < startup_deadline && w.snap.phase == "disarmed" && w.binding.is_none() && w.episode.is_none() {
-                                                    // Fresh feedback can arrive after the socket opens.
-                                                    // Remain unready and retry startup checks; never send a target.
-                                                    w.snap.startup_validated = false;
-                                                    w.snap.connected = false;
-                                                    w.snap.reason = format!("startup_validation_pending:{error}");
-                                                    w.client = None;
-                                                } else {
-                                                    w.fail(&format!("startup_validation_failed:{error}"));
-                                                }
+                                                // Keep retrying cleanly instead of latching a permanent fault.
+                                                w.snap.startup_validated = false;
+                                                w.snap.connected = false;
+                                                w.snap.phase = "disarmed".into();
+                                                w.snap.reason = format!("startup_validation_pending:{error}");
+                                                w.client = None;
                                             }
                                         }
                                     }
                                 }
-                                Err(e) => { if w.snap.phase != "fault" { w.snap.reason = e; } },
+                                Err(e) => { w.snap.reason = e; },
                             },
-                            Err(e) => { if w.snap.phase != "fault" { w.snap.reason = e; } },
+                            Err(e) => { w.snap.reason = e; },
                         }
                         reconnect_at = now.saturating_add(1_000_000_000);
                     }
@@ -812,18 +1023,22 @@ impl Controller {
                     // Observe RPC must not consume the next running policy deadline.
                     let due = w.episode.as_ref().is_some_and(|e| e.due(now));
                     if w.snap.phase == "running" && due {
+                        dirty = true;
                         if let Err(e) = w.tick() {
                             w.fail(&e);
                         }
                     } else if w.snap.phase == "stopping"
                         && w.client.is_some()
-                        && now % 20_000_000 < 2_000_000
+                        && now >= stop_observe_at
                     {
+                        dirty = true;
+                        stop_observe_at = now.saturating_add(20_000_000);
                         if let Err(e) = w.observe() {
                             w.fail(&e);
                         }
                     }
                     if w.snap.phase != "running" && w.client.is_some() && now >= preview_at {
+                        dirty = true;
                         preview_at = next_preview_deadline(preview_at, now);
                         if let Err(error) = w.preview_tick() {
                             w.snap.preview = serde_json::json!({"status":"blocked","error":error,"published":false});
@@ -832,6 +1047,7 @@ impl Controller {
                     if now >= pico_binding_at && w.client.is_some()
                         && !w.snap.runtime_read_only && w.snap.mode != Mode::HumanH1
                     {
+                        dirty = true;
                         pico_binding_at = now.saturating_add(250_000_000);
                         // A collector refresh never starts or retires a task. A
                         // mismatched device/calibration remains visibly unbound.
@@ -839,6 +1055,9 @@ impl Controller {
                     }
                     if let Some(capture) = &w.capture {
                         w.snap.collection = capture.snapshot();
+                        if capture.is_active() {
+                            dirty = true;
+                        }
                         if capture.is_active()
                             && w.snap.collection["status"] == "failed"
                             && w.snap.phase == "running"
@@ -847,11 +1066,14 @@ impl Controller {
                             w.fail("teleop_recording_failed");
                         }
                     }
-                    w.snap.log_status = w.audit.status();
-                    // tick() and fail() already queued their complete inference record.
-                    // Strip before cloning, so the 1 ms loop never copies full tensors.
-                    w.snap.compact_inference_for_publish();
-                    *shared.lock().unwrap() = w.snap.clone();
+                    if dirty || now >= snap_publish_at {
+                        w.snap.log_status = w.audit.status();
+                        // tick() and fail() already queued their complete inference record.
+                        // Strip before cloning, so idle loops never copy full tensors.
+                        w.snap.compact_inference_for_publish();
+                        *shared.lock().unwrap() = w.snap.clone();
+                        snap_publish_at = now.saturating_add(50_000_000);
+                    }
                     thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -1113,12 +1335,32 @@ struct Worker {
     h1_hold_reference: Option<FrozenHumanReference>,
     audit: Journal,
     feedback: Option<FeedbackCache>,
-    readonly_disconnect_recovery: bool,
     standing_plan: Option<StandingPlan>,
     standing_task: Option<StandingTask>,
     standing_kind: Option<EntryKind>,
     standing_entry: Option<StandingEntry>,
+    standing_wait_started: Option<u64>,
     pending_standing: Option<PendingStanding>,
+    hoisted_limits_cache: Option<([f32; 22], [f32; 22])>,
+    rpent_mapper: Option<super::rpent::RobotToHumanMapper>,
+    rpent_neutral_local: Option<([[f32; 3]; 5], [[f32; 4]; 5])>,
+    rpent_fallback_z: f32,
+    rpent_world_z_offset: f32,
+    rpent_trajectory: Option<super::rpent::ActiveFivePointTrajectory>,
+    rpent_motion: Option<super::rpent::ActiveMotionHold>,
+    rpent_estop_locked: bool,
+    rpent_fallen: bool,
+    rpent_fall_reason: Option<String>,
+    primary_model_id: String,
+    primary_config_id: String,
+    primary_config_digest: String,
+    primary_clips: Vec<String>,
+    primary_artifacts: serde_json::Value,
+    bfm: Option<crate::policies::bfm_zero_v18::BfmZeroV18>,
+    active_adapter: ActiveAdapter,
+    bfm_command: crate::policies::bfm_zero_v18::BfmZeroCommand,
+    lift_guard: super::lift_guard::LiftGuard,
+    pipelined_observation: Option<(edge_core::execution_wire::Observation, u64)>,
 }
 impl OperatorDispatch for Worker {
     fn dispatch_snapshot(&self) -> &Snapshot {
@@ -1211,18 +1453,22 @@ impl Worker {
             .observation
             .ok_or("preview_robot_observation_missing")?;
         o.validate()?;
+        let _ = self.update_rpent_state(&o);
         let (_, now) = self
             .client
             .as_ref()
             .ok_or("runtime_not_connected")?
             .runtime_now_bounds()?;
-        if now.saturating_sub(o.observed_at_ns) >= 100_000_000 {
+        if now.saturating_sub(o.observed_at_ns) >= 200_000_000 {
             return Err("preview_observation_expired".into());
         }
         if o.sequence == self.preview_observation {
             return Ok(());
         }
         self.preview_observation = o.sequence;
+        if self.active_adapter == ActiveAdapter::BfmZeroV18 {
+            return self.bfm_preview_tick(&o, cycle_started);
+        }
         let clip = self.clips.iter().find(|c|Some(&c.name)==self.snap.selected_clip.as_ref())
             .or_else(||self.clips.first()).ok_or("preview_motion_reference_missing")?;
         self.preview_frame %= clip.frames.len();
@@ -1261,13 +1507,14 @@ impl Worker {
         };
         self.preview_frame = (self.preview_frame + 1) % clip.frames.len();
         let started = monotonic_ns();
-        self.snap.begin_inference(
+        self.snap.begin_inference_with_options(
             &binding,
             self.preview_sequence,
             o.sequence,
             &input,
             &self.inference_constants,
             started,
+            self.audit.debug().is_some(),
         )?;
         let model_started = monotonic_ns();
         if let Some(record) = &mut self.snap.latest_inference {
@@ -1316,6 +1563,74 @@ impl Worker {
         let mut times: Vec<f64> = self.preview_window.iter().map(|v| v.1).collect();
         times.sort_by(f64::total_cmp);
         self.snap.preview = serde_json::json!({"status":"running","sequence":self.preview_sequence.to_string(),"inference_ms":self.snap.inference_ms,"step_ms":(finished-cycle_started) as f64/1e6,"observed_hz":hz,"window_samples":samples,"p50_ms":times[(samples-1)/2],"p99_ms":times[(samples-1)*99/100],"max_ms":times[samples-1],"over_20ms":times.iter().filter(|v|**v>20.).count(),"published":false});
+        Ok(())
+    }
+    fn bfm_preview_tick(
+        &mut self,
+        o: &edge_core::execution_wire::Observation,
+        cycle_started: u64,
+    ) -> Result<(), String> {
+        let bfm = self.bfm.as_mut().ok_or("bfm_adapter_not_loaded")?;
+        self.preview_sequence = self
+            .preview_sequence
+            .checked_add(1)
+            .ok_or("preview_sequence_exhausted")?;
+        let model_started = monotonic_ns();
+        let out = bfm.step_preview(&o.q, &o.qd, o.pelvis_quaternion, o.gyro, self.bfm_command)?;
+        let model_finished = monotonic_ns();
+        let finished = monotonic_ns();
+        self.snap.inference_ms = (model_finished - model_started) as f64 / 1e6;
+        let mut raw29 = [0.0f32; 29];
+        raw29[..22].copy_from_slice(&out.clipped_action);
+        self.snap.latest_inference = Some(serde_json::json!({
+            "schema": "embodied.policy.inference/v1",
+            "kind": "policy_inference",
+            "clock": "policy_monotonic_ns",
+            "preview_mode": true,
+            "published": false,
+            "mode": out.mode,
+            "status": "ok",
+            "started_at_ns": model_started.to_string(),
+            "completed_at_ns": model_finished.to_string(),
+            "inference_ms": self.snap.inference_ms,
+            "model_artifact": bfm.identity,
+            "model_role": crate::policies::bfm_zero_v18::ADAPTER_NAME,
+            "raw_action_29": raw29.to_vec(),
+            "native_goal_22_rad": out.target_q.to_vec(),
+            "trace": {
+                "runtime_session": o.runtime_session,
+                "inference_sequence": self.preview_sequence.to_string(),
+                "observation_sequence": o.sequence.to_string(),
+            }
+        }));
+        self.preview_window
+            .push_back((cycle_started, self.snap.inference_ms));
+        while self.preview_window.len() > 250 {
+            self.preview_window.pop_front();
+        }
+        let samples = self.preview_window.len();
+        let hz = if samples > 1 {
+            (samples - 1) as f64 * 1e9
+                / (cycle_started - self.preview_window.front().unwrap().0) as f64
+        } else {
+            0.
+        };
+        let mut times: Vec<f64> = self.preview_window.iter().map(|v| v.1).collect();
+        times.sort_by(f64::total_cmp);
+        self.snap.preview = serde_json::json!({
+            "status": "running",
+            "adapter": crate::policies::bfm_zero_v18::ADAPTER_NAME,
+            "sequence": self.preview_sequence.to_string(),
+            "inference_ms": self.snap.inference_ms,
+            "step_ms": (finished - cycle_started) as f64 / 1e6,
+            "observed_hz": hz,
+            "window_samples": samples,
+            "p50_ms": times[(samples - 1) / 2],
+            "p99_ms": times[(samples - 1) * 99 / 100],
+            "max_ms": times[samples - 1],
+            "over_20ms": times.iter().filter(|v| **v > 20.).count(),
+            "published": false
+        });
         Ok(())
     }
     fn validation_preview_tick(&mut self) -> Result<(), String> {
@@ -1444,10 +1759,40 @@ impl Worker {
                 .record(event)
                 .map_err(|e| format!("runtime_connection_audit_failed:{e}"))?;
         }
-        let recover_idle_readonly_fault = self.readonly_disconnect_recovery;
-        self.readonly_disconnect_recovery = false;
-        self.snap
-            .record_runtime_response(response, recover_idle_readonly_fault);
+        let previous_session = self
+            .snap
+            .runtime_diagnostics
+            .as_ref()
+            .and_then(|d| d["execution_identity"]["runtime_session"].as_str())
+            .map(str::to_owned);
+        self.snap.record_runtime_response(response);
+        let current_session = self
+            .snap
+            .runtime_diagnostics
+            .as_ref()
+            .and_then(|d| d["execution_identity"]["runtime_session"].as_str());
+        if current_session != previous_session.as_deref() {
+            self.hoisted_limits_cache = None;
+        }
+        if self.hoisted_limits_cache.is_none() {
+            if let Some(scope) = self
+                .snap
+                .runtime_diagnostics
+                .as_ref()
+                .and_then(|d| d.get("execution_scope"))
+            {
+                if let (Ok(lower), Ok(upper)) = (
+                    serde_json::from_value::<[f32; 22]>(scope["lower"].clone()),
+                    serde_json::from_value::<[f32; 22]>(scope["upper"].clone()),
+                ) {
+                    if (0..22).all(|i| {
+                        lower[i].is_finite() && upper[i].is_finite() && lower[i] < upper[i]
+                    }) {
+                        self.hoisted_limits_cache = Some((lower, upper));
+                    }
+                }
+            }
+        }
         if let Some(cache) = &self.feedback {
             let diagnostics = response.diagnostics.as_ref().filter(|_| response.read_only);
             if let Err(error) = cache.write(diagnostics, diagnostics.is_some(), None) {
@@ -1487,6 +1832,11 @@ impl Worker {
     }
     fn observe(&mut self) -> Result<(), String> {
         let r = self.request(Request::Observe)?;
+        if let Some(o) = r.observation.as_ref() {
+            if o.validate().is_ok() {
+                let _ = self.update_rpent_state(o);
+            }
+        }
         if r.observation
             .as_ref()
             .is_some_and(|o| self.config.environment == "mock" && o.source != SourceKind::Synthetic)
@@ -1520,6 +1870,11 @@ impl Worker {
         self.standing_task = None;
         self.standing_kind = None;
         self.standing_entry = None;
+        self.standing_wait_started = None;
+        self.hoisted_limits_cache = None;
+        self.lift_guard.reset();
+        self.snap.lift_guard = Some(self.lift_guard.diagnostics());
+        self.pipelined_observation = None;
         self.snap.standing = StandingStatus {
             available: self.standing_plan.is_some(),
             stage: "idle".into(),
@@ -1543,7 +1898,8 @@ impl Worker {
             let r = match result {
                 Ok(response) => response,
                 Err(error) => {
-                    self.snap.phase = "fault".into();
+                    self.snap.phase = "disarmed".into();
+                    self.binding = None;
                     self.end_collection(serde_json::json!({"stop_error":error}));
                     return Err(error);
                 }
@@ -1603,14 +1959,10 @@ impl Worker {
             .standing_plan
             .as_ref()
             .ok_or("model_has_no_supported_standing_plan")?;
-        let historical = "q1-hoisted-sdk-historical-v1";
-        let diagnostics = self.snap.runtime_diagnostics.as_ref();
-        if execution_scope_kind(diagnostics) == Some("hoisted_sdk")
-            && self.config.hardware_profile == historical
-            && diagnostics
-                .and_then(|d| d["hardware_profile"].as_str())
-                == Some(historical)
-        {
+        if supported_hoisted_entry(
+            self.snap.runtime_diagnostics.as_ref(),
+            &self.config.hardware_profile,
+        ) {
             plan.enter_hoisted(&self.profile, observation, kind)
         } else {
             plan.enter(&self.profile, observation, kind)
@@ -1633,6 +1985,178 @@ impl Worker {
         if let Some(feedback) = &self.compact_feedback {
             feedback.validate_odometry(obs.world_odometry.as_ref())?;
         }
+        Ok(())
+    }
+    fn bind_bfm(&mut self, task_id: &str) -> Result<(), String> {
+        let client = self.client.as_ref().ok_or("runtime_not_connected")?;
+        let binding = Binding {
+            robot_id: "q1".into(),
+            hardware_profile: self.config.hardware_profile.clone(),
+            model_package: self.primary_model_id.clone(),
+            runtime_session: client.runtime_session.clone(),
+            control_epoch: monotonic_ns(),
+            task_id: task_id.into(),
+            task_generation: self
+                .snap
+                .generation
+                .checked_add(1)
+                .ok_or("control_generation_overflow")?,
+            model_generation: self.snap.generation,
+            mode: Mode::Motion,
+            source: None,
+        };
+        let binding = prepare_allocated_binding(|r| self.request(r), binding)?;
+        self.binding = Some(binding);
+        if let Some(bfm) = &mut self.bfm {
+            bfm.reset_live();
+        }
+        self.standing_task = None;
+        self.standing_kind = None;
+        self.standing_entry = None;
+        self.snap.debug_trace = None;
+        self.snap.mode = Mode::Motion;
+        self.snap.phase = "ready".into();
+        self.snap.reason.clear();
+        self.episode = None;
+        self.clip_frame = 0;
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn bfm_running_tick(
+        &mut self,
+        b: Binding,
+        o: &edge_core::execution_wire::Observation,
+        ticket: super::schedule::Ticket,
+        begin: u64,
+        permit_returned_at: u64,
+        hoisted: bool,
+        max_target_age: u64,
+        max_operator_lease: u64,
+        source_deadline: Option<u64>,
+    ) -> Result<(), String> {
+        let inference_at = monotonic_ns();
+        let out = {
+            let bfm = self.bfm.as_mut().ok_or("bfm_adapter_not_loaded")?;
+            bfm.step_live(&o.q, &o.qd, o.pelvis_quaternion, o.gyro, self.bfm_command)?
+        };
+        let inference_finished = monotonic_ns();
+        self.snap.inference_ms = (inference_finished - inference_at) as f64 / 1e6;
+        if out.dance2_finished {
+            self.bfm_command =
+                crate::policies::bfm_zero_v18::BfmZeroCommand::Stand { ema_alpha: 0.20 };
+            self.snap.selected_clip = Some("bfm_stand".into());
+            self.snap.standing = StandingStatus {
+                available: true,
+                stage: "holding".into(),
+                ..StandingStatus::default()
+            };
+        }
+        let mut applied_native = out.target_q;
+        if hoisted {
+            let (lower, upper) = if let Some(cached) = self.hoisted_limits_cache {
+                cached
+            } else {
+                let scope = &self
+                    .snap
+                    .runtime_diagnostics
+                    .as_ref()
+                    .ok_or("runtime_scope_missing")?["execution_scope"];
+                let lower: [f32; 22] = serde_json::from_value(scope["lower"].clone())
+                    .map_err(|_| "sdk_limits_missing")?;
+                let upper: [f32; 22] = serde_json::from_value(scope["upper"].clone())
+                    .map_err(|_| "sdk_limits_missing")?;
+                self.hoisted_limits_cache = Some((lower, upper));
+                (lower, upper)
+            };
+            for i in 0..22 {
+                applied_native[i] = applied_native[i].clamp(lower[i], upper[i]);
+            }
+        }
+        let mut action29 = [0.0f32; 29];
+        action29[..22].copy_from_slice(&out.clipped_action);
+        let bfm_identity = self
+            .bfm
+            .as_ref()
+            .map(|b| b.identity.clone())
+            .unwrap_or(serde_json::Value::Null);
+        self.snap.latest_inference = Some(serde_json::json!({
+            "schema": "embodied.policy.inference/v1",
+            "kind": "policy_inference",
+            "clock": "policy_monotonic_ns",
+            "binding": serde_json::to_value(&b).map_err(|e| e.to_string())?,
+            "preview_mode": false,
+            "mode": out.mode,
+            "status": "ok",
+            "started_at_ns": inference_at,
+            "completed_at_ns": inference_finished,
+            "inference_ms": self.snap.inference_ms,
+            "model_artifact": bfm_identity,
+            "model_role": crate::policies::bfm_zero_v18::ADAPTER_NAME,
+            "raw_action_29": action29.to_vec(),
+            "native_goal_22_rad": applied_native.to_vec(),
+            "command_conversion": {
+                "basis": "bfm_zero_v18_direct_target",
+                "raw_policy_output_applied": true,
+                "application_stage": "prepared_command"
+            },
+            "trace": {
+                "runtime_session": b.runtime_session,
+                "control_epoch": b.control_epoch,
+                "task_id": b.task_id,
+                "task_generation": b.task_generation,
+                "model_generation": b.model_generation,
+                "target_sequence": ticket.sequence,
+                "inference_sequence": ticket.sequence,
+                "observation_sequence": o.sequence,
+            }
+        }));
+        let (now_rt, _) = self.client.as_ref().unwrap().runtime_now_bounds()?;
+        let generated = now_rt.max(o.observed_at_ns);
+        let operator_expires = generated.saturating_add(max_operator_lease);
+        let t = Target {
+            version: execution::VERSION,
+            binding: b,
+            sequence: ticket.sequence,
+            observation_sequence: o.sequence,
+            source_sequence: None,
+            deadlines: Deadlines {
+                generated_at_ns: generated,
+                target_expires_ns: generated.saturating_add(max_target_age),
+                observation_expires_ns: operator_expires,
+                operator_expires_ns: operator_expires,
+                source_expires_ns: source_deadline,
+            },
+            native_target: applied_native,
+            policy_action: action29,
+            moving: true,
+        };
+        let reply = self.request(Request::Target { target: t.clone() })?;
+        let receipt = reply.receipt.ok_or("published_receipt_missing")?;
+        self.snap
+            .record_publication_receipt(&receipt, monotonic_ns())?;
+        let cycle_finished = monotonic_ns();
+        let _ = self.audit.record(serde_json::json!({
+            "kind": "sdk_publication",
+            "adapter": crate::policies::bfm_zero_v18::ADAPTER_NAME,
+            "bfm_mode": out.mode,
+            "at_ns": cycle_finished.to_string(),
+            "cycle_elapsed_ms": cycle_finished.saturating_sub(begin) as f64 / 1e6,
+            "permit_ms": permit_returned_at.saturating_sub(begin) as f64 / 1e6,
+            "inference_ms": self.snap.inference_ms,
+            "raw_action": out.clipped_action.to_vec(),
+            "requested_native": t.native_target.to_vec(),
+            "receipt": receipt,
+        }));
+        let missing_none = [false; 29];
+        self.episode.as_mut().unwrap().finish(
+            &ticket,
+            &t,
+            &receipt,
+            monotonic_ns(),
+            &missing_none,
+            None,
+        )?;
+        self.snap.published += 1;
         Ok(())
     }
     fn bind_standing(&mut self, kind: EntryKind, task: Option<StandingTask>) -> Result<(), String> {
@@ -1698,19 +2222,10 @@ impl Worker {
         self.snap.standing = task.status();
         self.standing_task = Some(task);
         self.standing_kind = Some(kind);
-        self.standing_entry = if !matches!(
-            kind,
-            EntryKind::SupervisedNeutral | EntryKind::HoistedPreparation
-        ) {
-            let origin = self
-                .episode
-                .as_ref()
-                .and_then(Episode::last_published_native)
-                .unwrap_or(observation.q);
-            Some(StandingEntry::new(origin))
-        } else {
-            None
-        };
+        // Never inject an open-loop StandingEntry blend while transitioning from
+        // an already-running closed-loop episode (e.g. dance -> standing_neutral):
+        // attenuating live policy balance output for 25 frames causes immediate falls.
+        self.standing_entry = None;
         self.clip_frame = 0;
         Ok(())
     }
@@ -1834,6 +2349,7 @@ impl Worker {
             return Err("task_transition_receipt_mismatch".into());
         }
         self.binding = Some(next.clone());
+        self.pipelined_observation = None;
         if let Err(error) = self.audit.record_critical(serde_json::json!({"kind":"reference_transition","at_ns":monotonic_ns(),"from":old,"to":next,"history_reset":false,"sdk_stop_requested":false})) {
             self.fail(&error);
             return Err(error);
@@ -1991,33 +2507,120 @@ impl Worker {
         Ok(Some(sample))
     }
     fn fail(&mut self, error: &str) {
-        self.snap.startup_validated = false;
-        self.readonly_disconnect_recovery |= self
-            .snap
-            .readonly_disconnect_recoverable(self.binding.is_some(), self.episode.is_some());
-        eprintln!("blinkmorph policy episode stopped: {error}");
+        eprintln!("blinkmorph policy episode stopped (recoverable): {error}");
         self.snap.record_inference_error(error, monotonic_ns());
         if let Some(record) = &self.snap.latest_inference {
             let _ = self.audit.record(record.clone());
         }
         let binding = self.binding.clone();
-        let _ = self.stop();
-        self.snap.phase = "fault".into();
+        let stop_res = self.stop();
+        self.binding = None;
+        self.episode = None;
+        self.snap.phase = "disarmed".into();
         self.snap.reason = error.into();
         self.snap.standing.reason = Some(error.into());
-        let _=self.audit.record_critical(serde_json::json!({"kind":"episode_fault","at_ns":monotonic_ns().to_string(),"reason":error,"binding":binding,"trace_id":self.snap.debug_trace}));
+        let _ = self.audit.record_critical(serde_json::json!({"kind":"episode_recoverable_stop","at_ns":monotonic_ns().to_string(),"reason":error,"binding":binding,"trace_id":self.snap.debug_trace}));
         self.snap.generation = self.snap.generation.saturating_add(1);
-        self.client = None;
-        self.snap.connected = false;
-        self.disconnect_feedback(error);
+        if stop_res.is_err()
+            || error.contains("runtime_not_connected")
+            || error.contains("connection")
+            || error.contains("broken pipe")
+            || error.contains("eof")
+            || error.contains("timed out")
+        {
+            self.snap.startup_validated = false;
+            self.client = None;
+            self.snap.connected = false;
+            self.disconnect_feedback(error);
+        }
     }
     fn command(&mut self, c: Command, _received_at: std::time::Instant) -> Result<(), String> {
         self.snap.execution_allowed(&c)?;
-        if matches!(&c,Command::Prepare{..}|Command::Start){
+        if self.active_adapter == ActiveAdapter::MorphMimic
+            && matches!(&c, Command::Prepare { .. } | Command::Start)
+        {
             self.validate_compact_odometry()?;
         }
         let generation_before = self.snap.generation;
         match c {
+            Command::SelectModel(model_id) => {
+                if ["running", "stopping"].contains(&self.snap.phase.as_str()) {
+                    return Err("stop_before_switching_model".into());
+                }
+                if self.snap.phase == "ready" || self.binding.is_some() {
+                    self.stop()?;
+                }
+                if model_id == self.primary_model_id {
+                    self.active_adapter = ActiveAdapter::MorphMimic;
+                    self.snap.active_adapter = "morphmimic".into();
+                    self.snap.model_id = self.primary_model_id.clone();
+                    self.snap.config_id = self.primary_config_id.clone();
+                    self.snap.config_digest = self.primary_config_digest.clone();
+                    self.snap.clips = self.primary_clips.clone();
+                    self.snap.selected_clip = None;
+                    self.snap.mode = Mode::Motion;
+                    self.snap.model_artifacts = self.primary_artifacts.clone();
+                    self.snap.standing = StandingStatus {
+                        available: self.standing_plan.is_some(),
+                        stage: "idle".into(),
+                        ..StandingStatus::default()
+                    };
+                } else if let Some(bfm) = self.bfm.as_mut().filter(|b| b.model_id == model_id) {
+                    bfm.reset_live();
+                    bfm.reset_preview();
+                    self.active_adapter = ActiveAdapter::BfmZeroV18;
+                    self.bfm_command =
+                        crate::policies::bfm_zero_v18::BfmZeroCommand::Stand { ema_alpha: 0.25 };
+                    self.snap.active_adapter = crate::policies::bfm_zero_v18::ADAPTER_NAME.into();
+                    self.snap.model_id = bfm.model_id.clone();
+                    self.snap.config_id = format!("bfm-v18-{}", &bfm.config_digest[..12]);
+                    self.snap.config_digest = bfm.config_digest.clone();
+                    self.snap.clips = crate::policies::bfm_zero_v18::BFM_CLIPS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect();
+                    self.snap.selected_clip = Some("bfm_stand".into());
+                    self.snap.mode = Mode::Motion;
+                    self.snap.model_artifacts = bfm.identity.clone();
+                    self.snap.standing = StandingStatus {
+                        available: true,
+                        stage: "idle".into(),
+                        ..StandingStatus::default()
+                    };
+                } else {
+                    return Err(format!("unknown_model_id:{model_id}"));
+                }
+                self.history.reset();
+                self.preview_history.reset();
+                self.preview_previous = [0.; 29];
+                self.preview_window.clear();
+                self.preview_observation = 0;
+                self.snap.preview = serde_json::json!({"status":"waiting"});
+                self.snap.latest_inference = None;
+                self.snap.reason.clear();
+            }
+            Command::SetVelocity { vx_mm_s, wz_mrad_s } => {
+                if self.active_adapter != ActiveAdapter::BfmZeroV18 {
+                    return Err("set_velocity_requires_bfm_adapter".into());
+                }
+                if vx_mm_s == 0 && wz_mrad_s == 0 {
+                    self.bfm_command =
+                        crate::policies::bfm_zero_v18::BfmZeroCommand::Stand { ema_alpha: 0.20 };
+                    self.snap.selected_clip = Some("bfm_stand".into());
+                    if self.snap.phase == "running" {
+                        self.snap.standing.stage = "holding".into();
+                    }
+                } else {
+                    let vx = (vx_mm_s as f32 / 1000.0).clamp(0.0, 0.50);
+                    let wz = (wz_mrad_s as f32 / 1000.0).clamp(-0.45, 0.45);
+                    self.bfm_command =
+                        crate::policies::bfm_zero_v18::BfmZeroCommand::Walk { vx, wz };
+                    self.snap.selected_clip = Some(format!("bfm_walk({vx:.2},{wz:+.2})"));
+                    if self.snap.phase == "running" {
+                        self.snap.standing.stage = "idle".into();
+                    }
+                }
+            }
             Command::Preview => return Err("preview_task_not_supported_by_provider".into()),
             Command::StartCollection { task_name } => {
                 if self.snap.phase != "ready" || self.snap.mode != Mode::HumanH1 {
@@ -2049,18 +2652,108 @@ impl Worker {
                 self.stop()?;
             }
             Command::PrepareStand => {
-                if self.snap.phase != "disarmed" || self.binding.is_some() {
-                    return Err("stop_before_prepare".into());
+                if self.active_adapter == ActiveAdapter::BfmZeroV18 {
+                    if self.snap.phase != "disarmed" || self.binding.is_some() {
+                        return Err("stop_before_prepare".into());
+                    }
+                    self.fresh_standing_observation()?;
+                    self.bind_bfm("standing_neutral")?;
+                    self.snap.standing = StandingStatus {
+                        available: true,
+                        stage: "prepared".into(),
+                        ..StandingStatus::default()
+                    };
+                    self.snap.reason = "standing_prepared_ready".into();
+                } else {
+                    if self.snap.phase != "disarmed" || self.binding.is_some() {
+                        return Err("stop_before_prepare".into());
+                    }
+                    if self.standing_plan.is_none() {
+                        return Err("model_has_no_supported_standing_plan".into());
+                    }
+                    self.fresh_standing_observation()?;
+                    let kind = self.snap.standing_entry(EntryKind::HalfSquat)?;
+                    self.bind_standing(kind, None)?;
                 }
-                if self.standing_plan.is_none() {
-                    return Err("model_has_no_supported_standing_plan".into());
-                }
-                self.fresh_standing_observation()?;
-                let kind = self.snap.standing_entry(EntryKind::HalfSquat)?;
-                self.bind_standing(kind, None)?;
             }
-            Command::StandUp => self.request_standing(EntryKind::HalfSquat)?,
-            Command::StopAndStand => self.request_standing(EntryKind::Neutral)?,
+            Command::StandUp => {
+                if self.active_adapter == ActiveAdapter::BfmZeroV18 {
+                    self.bfm_command =
+                        crate::policies::bfm_zero_v18::BfmZeroCommand::Stand { ema_alpha: 0.25 };
+                    self.snap.selected_clip = Some("bfm_stand".into());
+                    if self.snap.phase == "running" {
+                        self.snap.standing = StandingStatus {
+                            available: true,
+                            stage: "holding".into(),
+                            ..StandingStatus::default()
+                        };
+                    } else {
+                        if self.snap.phase != "ready" {
+                            self.fresh_standing_observation()?;
+                            self.bind_bfm("standing_neutral")?;
+                        }
+                        self.snap.standing = StandingStatus {
+                            available: true,
+                            stage: "prepared".into(),
+                            ..StandingStatus::default()
+                        };
+                    }
+                } else {
+                    self.request_standing(EntryKind::HalfSquat)?
+                }
+            }
+            Command::StopAndStand => {
+                if self.active_adapter == ActiveAdapter::BfmZeroV18 {
+                    self.bfm_command =
+                        crate::policies::bfm_zero_v18::BfmZeroCommand::Stand { ema_alpha: 0.20 };
+                    self.snap.selected_clip = Some("bfm_stand".into());
+                    if self.snap.phase == "running" {
+                        self.snap.standing = StandingStatus {
+                            available: true,
+                            stage: "holding".into(),
+                            ..StandingStatus::default()
+                        };
+                    } else {
+                        if self.snap.phase != "ready" {
+                            self.fresh_standing_observation()?;
+                            self.bind_bfm("standing_neutral")?;
+                        }
+                        self.snap.standing = StandingStatus {
+                            available: true,
+                            stage: "prepared".into(),
+                            ..StandingStatus::default()
+                        };
+                    }
+                } else {
+                    self.request_standing(EntryKind::Neutral)?
+                }
+            }
+            Command::RpentStop { mode } => self.rpent_stop(&mode)?,
+            Command::RpentMotion {
+                task_id,
+                name,
+                duration_ms,
+            } => self.rpent_motion(task_id, &name, duration_ms)?,
+            Command::RpentExecute5pt {
+                task_id,
+                trajectory_id,
+                fps,
+                robot_pos_w,
+                robot_quat_w,
+                return_to_neutral,
+            } => self.rpent_execute_5pt(
+                task_id,
+                trajectory_id,
+                fps,
+                robot_pos_w,
+                robot_quat_w,
+                return_to_neutral,
+            )?,
+            Command::SwitchMode(Mode::HumanH1)
+                if self.active_adapter == ActiveAdapter::BfmZeroV18 =>
+            {
+                return Err("bfm_zero_v18_does_not_support_pico_human_h1".into());
+            }
             Command::SwitchMode(Mode::HumanH1) if self.snap.phase == "running" => {
                 self.start_standing_teleop()?;
             }
@@ -2076,6 +2769,27 @@ impl Worker {
                 self.snap.latest_inference = None;
             }
             Command::SelectMotion(id) => {
+                if self.active_adapter == ActiveAdapter::BfmZeroV18 {
+                    let cmd = crate::policies::bfm_zero_v18::BfmZeroCommand::from_clip(&id)?;
+                    self.bfm_command = cmd;
+                    self.snap.selected_clip = Some(id);
+                    if self.snap.phase == "running" {
+                        let is_stand = matches!(
+                            cmd,
+                            crate::policies::bfm_zero_v18::BfmZeroCommand::Stand { .. }
+                                | crate::policies::bfm_zero_v18::BfmZeroCommand::Getup
+                        );
+                        self.snap.standing = StandingStatus {
+                            available: true,
+                            stage: if is_stand { "holding" } else { "idle" }.into(),
+                            ..StandingStatus::default()
+                        };
+                        self.snap.generation += 1;
+                        return Ok(());
+                    }
+                    self.snap.generation += 1;
+                    return Ok(());
+                }
                 if !self.clips.iter().any(|c| c.name == id) {
                     return Err("unknown_motion_candidate".into());
                 }
@@ -2103,69 +2817,104 @@ impl Worker {
                 self.clip_frame = 0;
             }
             Command::Prepare { mode } => {
-                if !["disarmed", "fault"].contains(&self.snap.phase.as_str()) {
-                    return Err("stop_before_prepare".into());
-                }
-                let client = self.client.as_ref().ok_or("runtime_not_connected")?;
-                let session = client.runtime_session.clone();
-                let source = if mode == Mode::HumanH1 {
-                    let sample = human_sample(
-                        self.config
-                            .pico_state
-                            .ok_or("pico_receiver_not_configured")?,
-                    )?;
-                    if sample.kind != "native" || !sample.authorized {
-                        return Err("native_five_point_and_deadman_required".into());
+                if self.active_adapter == ActiveAdapter::BfmZeroV18 {
+                    if mode != Mode::Motion {
+                        return Err("bfm_zero_v18_requires_motion_mode".into());
                     }
-                    let s = sample.binding.clone();
-                    Some(s)
+                    if !["disarmed", "fault"].contains(&self.snap.phase.as_str()) {
+                        return Err("stop_before_prepare".into());
+                    }
+                    self.bind_bfm("standing_neutral")?;
                 } else {
-                    None
-                };
-                if mode == Mode::Motion
-                    && !self
-                        .clips
-                        .iter()
-                        .any(|clip| Some(&clip.name) == self.snap.selected_clip.as_ref())
-                {
-                    return Err("select_motion_before_prepare".into());
-                }
-                let b = Binding {
-                    robot_id: "q1".into(),
-                    hardware_profile: self.config.hardware_profile.clone(),
-                    model_package: self.snap.model_id.clone(),
-                    runtime_session: session,
-                    control_epoch: monotonic_ns(),
-                    task_id: if mode == Mode::Motion {
-                        self.snap
-                            .selected_clip
-                            .clone()
-                            .ok_or("motion_not_selected")?
+                    if !["disarmed", "fault"].contains(&self.snap.phase.as_str()) {
+                        return Err("stop_before_prepare".into());
+                    }
+                    let client = self.client.as_ref().ok_or("runtime_not_connected")?;
+                    let session = client.runtime_session.clone();
+                    let source = if mode == Mode::HumanH1 {
+                        let sample = human_sample(
+                            self.config
+                                .pico_state
+                                .ok_or("pico_receiver_not_configured")?,
+                        )?;
+                        if sample.kind != "native" || !sample.authorized {
+                            return Err("native_five_point_and_deadman_required".into());
+                        }
+                        let s = sample.binding.clone();
+                        Some(s)
                     } else {
-                        "human_h1".into()
-                    },
-                    task_generation: self.snap.generation + 1,
-                    model_generation: self.snap.generation,
-                    mode,
-                    source,
-                };
-                let b = prepare_allocated_binding(|r| self.request(r), b)?;
-                self.binding = Some(b);
-                self.snap.debug_trace = None;
-                self.snap.mode = mode;
-                self.history.reset();
-                self.preview_history.reset();
-                self.preview_previous = [0.; 29];
-                self.snap.latest_inference = None;
-                self.snap.phase = "ready".into();
-                self.snap.reason.clear();
-                self.clip_frame = 0;
-                self.history.reset();
+                        None
+                    };
+                    if mode == Mode::Motion
+                        && !self
+                            .clips
+                            .iter()
+                            .any(|clip| Some(&clip.name) == self.snap.selected_clip.as_ref())
+                    {
+                        return Err("select_motion_before_prepare".into());
+                    }
+                    let b = Binding {
+                        robot_id: "q1".into(),
+                        hardware_profile: self.config.hardware_profile.clone(),
+                        model_package: self.primary_model_id.clone(),
+                        runtime_session: session,
+                        control_epoch: monotonic_ns(),
+                        task_id: if mode == Mode::Motion {
+                            self.snap
+                                .selected_clip
+                                .clone()
+                                .ok_or("motion_not_selected")?
+                        } else {
+                            "human_h1".into()
+                        },
+                        task_generation: self.snap.generation + 1,
+                        model_generation: self.snap.generation,
+                        mode,
+                        source,
+                    };
+                    let b = prepare_allocated_binding(|r| self.request(r), b)?;
+                    self.binding = Some(b);
+                    self.snap.debug_trace = None;
+                    self.snap.mode = mode;
+                    self.history.reset();
+                    self.preview_history.reset();
+                    self.preview_previous = [0.; 29];
+                    self.snap.latest_inference = None;
+                    self.snap.phase = "ready".into();
+                    self.snap.reason.clear();
+                    self.clip_frame = 0;
+                    self.history.reset();
+                }
             }
             Command::Start => {
                 if self.snap.phase != "ready" {
                     return Err("policy_not_ready".into());
                 }
+                if self.active_adapter == ActiveAdapter::BfmZeroV18 {
+                    let response = self.request(Request::Observe)?;
+                    if response.state == "disarmed" {
+                        let binding = self.binding.clone().ok_or("task_binding_missing")?;
+                        let binding = prepare_allocated_binding(|r| self.request(r), binding)?;
+                        self.binding = Some(binding);
+                    }
+                    if let Some(bfm) = &mut self.bfm {
+                        bfm.reset_live();
+                    }
+                    self.episode = Some(Episode::new(self.snap.generation + 1)?);
+                    self.pico = None;
+                    let is_stand = matches!(
+                        self.bfm_command,
+                        crate::policies::bfm_zero_v18::BfmZeroCommand::Stand { .. }
+                            | crate::policies::bfm_zero_v18::BfmZeroCommand::Getup
+                    );
+                    self.snap.standing = StandingStatus {
+                        available: true,
+                        stage: if is_stand { "holding" } else { "idle" }.into(),
+                        ..StandingStatus::default()
+                    };
+                    self.snap.phase = "running".into();
+                    self.snap.reason.clear();
+                } else {
                 if self.snap.mode == Mode::HumanH1
                     && self.config.collection.is_some()
                     && !self
@@ -2215,6 +2964,7 @@ impl Worker {
                     ));
                 }
                 self.snap.phase = "running".into();
+                }
             }
         }
         if self.snap.generation == generation_before {
@@ -2312,11 +3062,41 @@ impl Worker {
         } else {
             None
         };
-        let permit = self.request(Request::Permit {
-            binding: b.clone(),
-            operator_expires_ns: operator_expires,
-            human,
-        })?;
+        // P2 single-RPC pipelining: reuse the fresh observation returned by the previous
+        // Target/PermitAndTarget reply when it is < 40 ms old and strictly newer than
+        // the last consumed observation, avoiding a separate Request::Permit round trip.
+        let last_obs_seq = self
+            .episode
+            .as_ref()
+            .map(Episode::last_observation)
+            .unwrap_or(0);
+        let pipelined_obs = if self.active_adapter == ActiveAdapter::MorphMimic {
+            self.pipelined_observation.take().and_then(|(obs, rx_at)| {
+                let fresh = begin.saturating_sub(rx_at) < 40_000_000
+                    && obs.runtime_session == b.runtime_session
+                    && obs.sequence > last_obs_seq
+                    && obs.validate().is_ok()
+                    && !self
+                        .standing_task
+                        .as_ref()
+                        .is_some_and(|t| t.observation_timestamp_tied(&obs));
+                fresh.then_some(obs)
+            })
+        } else {
+            self.pipelined_observation = None;
+            None
+        };
+        let (o, used_pipelined_obs, pipelined_human) = if let Some(obs) = pipelined_obs {
+            (obs, true, human)
+        } else {
+            let permit = self.request(Request::Permit {
+                binding: b.clone(),
+                operator_expires_ns: operator_expires,
+                human,
+            })?;
+            let obs = permit.observation.ok_or("robot_observation_missing")?;
+            (obs, false, None)
+        };
         let permit_returned_at = monotonic_ns();
         if let Some(kind) = self.standing_kind {
             let current_kind = self.snap.standing_entry(kind)?;
@@ -2328,7 +3108,6 @@ impl Worker {
         } else if self.snap.supervised_scope() {
             return Err("supervised_standing_trial_only_neutral".into());
         }
-        let o = permit.observation.ok_or("robot_observation_missing")?;
         o.validate()?;
         if self.config.environment == "mock" && o.source != SourceKind::Synthetic {
             return Err("mock_controller_refuses_native_observation".into());
@@ -2342,10 +3121,50 @@ impl Worker {
             episode.wait_for_input(begin);
             return Ok(());
         }
+        if self
+            .standing_task
+            .as_ref()
+            .is_some_and(|t| t.observation_timestamp_tied(&o))
+        {
+            // Joint state updates (~250 Hz) can increment `sequence` while the
+            // conservative min(joint, imu) timestamp remains pinned to the prior IMU
+            // frame. Wait briefly (up to 6 ms) for a fresher IMU timestamp before
+            // advancing into standing validation.
+            let wait_started = *self.standing_wait_started.get_or_insert(begin);
+            if begin.saturating_sub(wait_started) < 6_000_000 {
+                episode.wait_for_input(begin);
+                return Ok(());
+            }
+        }
+        self.standing_wait_started = None;
         let ticket = episode.begin(begin, o.sequence)?;
-        let is_motion_tick = b.mode == Mode::Motion && self.h1_hold_reference.is_none();
+        if self.active_adapter == ActiveAdapter::BfmZeroV18 {
+            return self.bfm_running_tick(
+                b,
+                &o,
+                ticket,
+                begin,
+                permit_returned_at,
+                hoisted,
+                max_target_age,
+                max_operator_lease,
+                source_deadline,
+            );
+        }
+        // Update RPent 5-point telemetry without aborting on tilt/height so
+        // policies with fall-recovery capability can recover autonomously.
+        let _ = self.update_rpent_state(&o);
+        let is_rpent_5pt = self.rpent_trajectory.is_some();
+        let is_motion_tick = !is_rpent_5pt && b.mode == Mode::Motion && self.h1_hold_reference.is_none();
         let human_horizon = self.model.human_horizon();
-        let human_window_for_tick: Option<([HumanPose; 10], [f32; 4])> = if !is_motion_tick {
+        let human_window_for_tick: Option<([HumanPose; 10], [f32; 4])> = if is_rpent_5pt {
+            let traj = self.rpent_trajectory.as_ref().unwrap();
+            let mapper = self
+                .rpent_mapper
+                .as_ref()
+                .ok_or("rpent_human_mapper_unavailable")?;
+            Some((traj.human_window(mapper)?, [1., 0., 0., 0.]))
+        } else if !is_motion_tick {
             if let Some(held) = &self.h1_hold_reference {
                 let frames = std::array::from_fn(|_| held.pose.clone());
                 Some((frames, held.heading_offset))
@@ -2367,7 +3186,18 @@ impl Worker {
         } else {
             None
         };
-        let dynamic_feedback = if let Some(feedback) = &mut self.compact_feedback {
+        let dynamic_feedback = if is_rpent_5pt {
+            let state = self.snap.rpent_state.as_ref().ok_or("rpent_state_missing")?;
+            let traj = self.rpent_trajectory.as_ref().unwrap();
+            let fb = traj.ref_feedback(&state.five_point_pos_w, &state.five_point_quat_w);
+            let prov = serde_json::json!({
+                "source": "rpent_5pt_world_trajectory",
+                "trajectory_id": traj.trajectory_id,
+                "step": traj.step,
+                "requested_steps": traj.requested_steps(),
+            });
+            Some((fb, prov, o.pelvis_quaternion))
+        } else if let Some(feedback) = &mut self.compact_feedback {
             let fb_key = format!("{}:{}:{}", b.runtime_session, b.control_epoch, b.task_generation);
             if is_motion_tick {
                 let (frames, remaining) = if let Some(task) = &self.standing_task {
@@ -2453,13 +3283,14 @@ impl Worker {
             ModelMode::HumanH1
         };
         let features_finished_at = monotonic_ns();
-        self.snap.begin_inference(
+        self.snap.begin_inference_with_options(
             &b,
             ticket.sequence,
             o.sequence,
             &input,
             &self.inference_constants,
             monotonic_ns(),
+            self.audit.debug().is_some(),
         )?;
         let (_, latest_runtime_now) = self
             .client
@@ -2516,19 +3347,27 @@ impl Worker {
             native
         };
         let hoisted_limits = if hoisted {
-            let scope = &self
-                .snap
-                .runtime_diagnostics
-                .as_ref()
-                .ok_or("runtime_scope_missing")?["execution_scope"];
-            let lower: [f32; 22] =
-                serde_json::from_value(scope["lower"].clone()).map_err(|_| "sdk_limits_missing")?;
-            let upper: [f32; 22] =
-                serde_json::from_value(scope["upper"].clone()).map_err(|_| "sdk_limits_missing")?;
-            for i in 0..22 {
-                if !lower[i].is_finite() || !upper[i].is_finite() || lower[i] >= upper[i] {
-                    return Err("sdk_limits_invalid".into());
+            let (lower, upper) = if let Some(cached) = self.hoisted_limits_cache {
+                cached
+            } else {
+                let scope = &self
+                    .snap
+                    .runtime_diagnostics
+                    .as_ref()
+                    .ok_or("runtime_scope_missing")?["execution_scope"];
+                let lower: [f32; 22] = serde_json::from_value(scope["lower"].clone())
+                    .map_err(|_| "sdk_limits_missing")?;
+                let upper: [f32; 22] = serde_json::from_value(scope["upper"].clone())
+                    .map_err(|_| "sdk_limits_missing")?;
+                for i in 0..22 {
+                    if !lower[i].is_finite() || !upper[i].is_finite() || lower[i] >= upper[i] {
+                        return Err("sdk_limits_invalid".into());
+                    }
                 }
+                self.hoisted_limits_cache = Some((lower, upper));
+                (lower, upper)
+            };
+            for i in 0..22 {
                 applied_native[i] = applied_native[i].clamp(lower[i], upper[i]);
             }
             Some((lower, upper))
@@ -2541,6 +3380,63 @@ impl Worker {
         } else if let Some(entry) = self.standing_entry.as_ref() {
             applied_native = entry.blend(applied_native);
         }
+        let future_ctx = if self.standing_task.is_some() || self.h1_hold_reference.is_some() {
+            super::lift_guard::FutureMotionContext::flat_ground()
+        } else if self.snap.mode == Mode::Motion && self.rpent_trajectory.is_none() {
+            let neutral_ankle_z = self
+                .rpent_neutral_local
+                .as_ref()
+                .map(|(p, _)| p[1][2].min(p[2][2]))
+                .unwrap_or(0.041053);
+            self.clips
+                .iter()
+                .find(|c| Some(&c.name) == self.snap.selected_clip.as_ref())
+                .or_else(|| self.clips.first())
+                .map(|clip| {
+                    super::lift_guard::FutureMotionContext::from_motion_clip(
+                        &clip.frames,
+                        self.clip_frame,
+                        &self.profile,
+                        self.compact_feedback.as_ref(),
+                        neutral_ankle_z,
+                    )
+                })
+                .unwrap_or_else(super::lift_guard::FutureMotionContext::flat_ground)
+        } else {
+            super::lift_guard::FutureMotionContext::flat_ground()
+        };
+        let lift_phase_before = self.lift_guard.phase();
+        let lift_action = self.lift_guard.update(&o, future_ctx, begin);
+        let lift_phase_after = self.lift_guard.phase();
+        self.snap.lift_guard = Some(self.lift_guard.diagnostics());
+        if lift_phase_after != lift_phase_before {
+            let _ = self.audit.record_critical(serde_json::json!({
+                "kind": "lift_guard_transition",
+                "at_ns": monotonic_ns().to_string(),
+                "task_id": b.task_id,
+                "from": lift_phase_before.as_str(),
+                "to": lift_phase_after.as_str(),
+                "lift_guard": self.lift_guard.diagnostics(),
+            }));
+        }
+        let mut lift_hold_active = false;
+        let mut lift_landed_resume = false;
+        match lift_action {
+            super::lift_guard::LiftAction::PassThrough => {}
+            super::lift_guard::LiftAction::HoldPose(hold) => {
+                applied_native = hold;
+                lift_hold_active = true;
+            }
+            super::lift_guard::LiftAction::LandedBeginResume(hold) => {
+                applied_native = hold;
+                lift_landed_resume = true;
+            }
+            super::lift_guard::LiftAction::BlendToPolicy { hold, alpha } => {
+                for i in 0..22 {
+                    applied_native[i] = hold[i] * (1.0 - alpha) + applied_native[i] * alpha;
+                }
+            }
+        }
         if let Some((lower, upper)) = hoisted_limits {
             for i in 0..22 {
                 applied_native[i] = applied_native[i].clamp(lower[i], upper[i]);
@@ -2550,6 +3446,15 @@ impl Worker {
             &applied_native,
             matches!(self.standing_kind, Some(EntryKind::SupervisedNeutral)),
         )?;
+        if lift_hold_active {
+            if let Some(record) = &mut self.snap.latest_inference {
+                record["command_conversion"] = serde_json::json!({
+                    "basis": "lift_guard_hold_pose",
+                    "raw_policy_output_applied": false,
+                    "application_stage": "prepared_command"
+                });
+            }
+        }
         if let (Some(entry), Some(record)) = (h1_entry, &mut self.snap.latest_inference) {
             record["command_conversion"] = serde_json::json!({
                 "basis":"h1_entry_blend_from_sdk_publication","raw_policy_output_applied":false,
@@ -2633,7 +3538,18 @@ impl Worker {
             moving: true,
         };
         self.audit.record(serde_json::json!({"reference_frame":reference_frame,"kind":"target_prepared","at_ns":monotonic_ns().to_string(),"target":t,"observation":o,"cycle_timing_ns":{"cycle_started":begin,"permit_returned":permit_returned_at,"features_finished":features_finished_at,"inference_started":inference_at,"inference_finished":inference_finished,"conversion_finished":conversion_finished_at,"inference_audit_queued":inference_audit_queued_at}}))?;
-        let reply = self.request(Request::Target { target: t.clone() })?;
+        let reply = if used_pipelined_obs {
+            self.request(Request::PermitAndTarget {
+                operator_expires_ns: operator_expires,
+                human: pipelined_human,
+                target: t.clone(),
+            })?
+        } else {
+            self.request(Request::Target { target: t.clone() })?
+        };
+        if let Some(next_obs) = reply.observation.clone().filter(|obs| obs.validate().is_ok()) {
+            self.pipelined_observation = Some((next_obs, monotonic_ns()));
+        }
         let receipt = reply.receipt.ok_or("published_receipt_missing")?;
         self.snap
             .record_publication_receipt(&receipt, monotonic_ns())?;
@@ -2665,7 +3581,72 @@ impl Worker {
                 }
             }
         }
-        if let Some(task) = &mut self.standing_task {
+        if lift_landed_resume
+            && self.standing_task.is_none()
+            && self.standing_plan.is_some()
+        {
+            if let Ok(kind) = self.snap.standing_entry(EntryKind::Neutral) {
+                let _ = self.transition_to_standing(kind, &o);
+            }
+        } else if let Some(traj) = &mut self.rpent_trajectory {
+            if !lift_hold_active {
+                if let Some(state) = &self.snap.rpent_state {
+                    traj.record_step(&state.five_point_pos_w, &state.five_point_quat_w);
+                }
+                if traj.is_finished() {
+                    let summary = traj.finalize_summary(true, None);
+                    self.snap.rpent_task = Some(super::rpent::RpentTaskSnapshot {
+                        task_id: traj.task_id.clone(),
+                        kind: "execute_5pt".into(),
+                        status: "completed".into(),
+                        error: None,
+                        summary: Some(summary),
+                        terminated: false,
+                        truncated: false,
+                    });
+                    self.rpent_trajectory = None;
+                    if self.standing_plan.is_some() {
+                        let kind = self.snap.standing_entry(EntryKind::Neutral)?;
+                        self.transition_to_standing(kind, &o)?;
+                    }
+                }
+            }
+        } else if let Some(motion) = &mut self.rpent_motion {
+            if let Some(task) = &mut self.standing_task {
+                task.published(&self.profile, &o)?;
+                self.snap.standing = task.status();
+            }
+            if let Some(entry) = &mut self.standing_entry {
+                if entry.published() {
+                    self.standing_entry = None;
+                }
+            }
+            if !lift_hold_active {
+                if let Some(state) = &self.snap.rpent_state {
+                    motion
+                        .trajectory
+                        .record_step(&state.five_point_pos_w, &state.five_point_quat_w);
+                }
+                let standing_ready = motion.name != "getup"
+                    || self
+                        .standing_task
+                        .as_ref()
+                        .is_some_and(|t| matches!(t.status().stage.as_str(), "holding" | "holding_neutral_observed"));
+                if motion.trajectory.step >= motion.target_steps && standing_ready {
+                    let summary = motion.trajectory.finalize_summary(true, None);
+                    self.snap.rpent_task = Some(super::rpent::RpentTaskSnapshot {
+                        task_id: motion.task_id.clone(),
+                        kind: "motion".into(),
+                        status: "completed".into(),
+                        error: None,
+                        summary: Some(summary),
+                        terminated: false,
+                        truncated: false,
+                    });
+                    self.rpent_motion = None;
+                }
+            }
+        } else if let Some(task) = &mut self.standing_task {
             task.published(&self.profile, &o)?;
             self.snap.standing = task.status();
             if let Some(entry) = &mut self.standing_entry {
@@ -2673,7 +3654,10 @@ impl Worker {
                     self.standing_entry = None;
                 }
             }
-        } else if self.snap.mode == Mode::Motion && self.h1_hold_reference.is_none() {
+        } else if !lift_hold_active
+            && self.snap.mode == Mode::Motion
+            && self.h1_hold_reference.is_none()
+        {
             let clip = self
                 .clips
                 .iter()
@@ -2687,6 +3671,313 @@ impl Worker {
                 self.transition_to_standing(kind, &o)?;
             }
         }
+        Ok(())
+    }
+
+    fn update_rpent_state(
+        &mut self,
+        o: &edge_core::execution_wire::Observation,
+    ) -> Result<super::rpent::FivePointState, String> {
+        let fb = self
+            .compact_feedback
+            .as_mut()
+            .ok_or("rpent_compact_feedback_unavailable")?;
+        let (mut pos_w, quat_w, odom_valid) = fb.live_five_point(
+            &o.q,
+            o.pelvis_quaternion,
+            o.world_odometry.as_ref(),
+            self.rpent_fallback_z,
+        )?;
+        let neutral_ankle_z = self
+            .rpent_neutral_local
+            .as_ref()
+            .map(|(p, _)| p[1][2].min(p[2][2]))
+            .unwrap_or(0.041053);
+        let z_locked = self.rpent_trajectory.is_some() || self.rpent_motion.is_some();
+        super::rpent::calibrate_world_z_offset(
+            &mut pos_w,
+            odom_valid,
+            z_locked,
+            neutral_ankle_z,
+            &mut self.rpent_world_z_offset,
+        );
+        let (local_pos, local_quat) = super::rpent::to_local_five_point(&pos_w, &quat_w)?;
+        let (neutral_local_pos, neutral_local_quat) = self
+            .rpent_neutral_local
+            .unwrap_or((local_pos, local_quat));
+        let pelvis_yaw_deg = super::rpent::quat_yaw_rad(quat_w[0]).to_degrees();
+        let torso_tilt_deg = super::rpent::compute_torso_tilt_deg(&self.profile, quat_w[0], &o.q);
+        let hardware_fault = self.snap.runtime_diagnostics.as_ref().is_some_and(|d| {
+            matches!(d["runtime_state"].as_str(), Some("fault"))
+                || !d["authority"]["fault"].is_null()
+        });
+        let fallen = self.rpent_fallen || self.rpent_estop_locked;
+        let terminated = fallen || (self.snap.phase == "fault" && hardware_fault);
+        let fall_reason = self.rpent_fall_reason.clone().or_else(|| {
+            if hardware_fault {
+                Some("estop".into())
+            } else {
+                None
+            }
+        });
+        let state = super::rpent::FivePointState {
+            embodiment: "q1".into(),
+            backend: "real".into(),
+            control_step: self.snap.published,
+            sim_time_s: (self.snap.published as f64) / (super::rpent::CONTROL_HZ as f64),
+            pelvis_z_m: pos_w[0][2],
+            pelvis_yaw_deg,
+            torso_tilt_deg,
+            fallen,
+            fall_reason,
+            terminated,
+            truncated: false,
+            five_point_names: super::rpent::FIVE_POINT_NAMES.map(String::from),
+            five_point_pos_w: pos_w,
+            five_point_quat_w: quat_w,
+            five_point_local_pos: local_pos,
+            five_point_local_quat: local_quat,
+            neutral_local_pos,
+            neutral_local_quat,
+        };
+        self.snap.rpent_state = Some(state.clone());
+        Ok(state)
+    }
+
+    fn rpent_stop(&mut self, mode: &str) -> Result<(), String> {
+        match mode {
+            "estop" => {
+                if let Some(traj) = self.rpent_trajectory.take() {
+                    let summary = traj.finalize_summary(false, Some("estop".into()));
+                    self.snap.rpent_task = Some(super::rpent::RpentTaskSnapshot {
+                        task_id: traj.task_id,
+                        kind: "execute_5pt".into(),
+                        status: "stopped".into(),
+                        error: Some("estop".into()),
+                        summary: Some(summary),
+                        terminated: true,
+                        truncated: true,
+                    });
+                }
+                if let Some(motion) = self.rpent_motion.take() {
+                    let summary = motion.trajectory.finalize_summary(false, Some("estop".into()));
+                    self.snap.rpent_task = Some(super::rpent::RpentTaskSnapshot {
+                        task_id: motion.task_id,
+                        kind: "motion".into(),
+                        status: "stopped".into(),
+                        error: Some("estop".into()),
+                        summary: Some(summary),
+                        terminated: true,
+                        truncated: true,
+                    });
+                }
+                self.rpent_estop_locked = true;
+                self.rpent_fallen = true;
+                self.rpent_fall_reason = Some("estop".into());
+                let _ = self.stop();
+                if let Some(state) = &mut self.snap.rpent_state {
+                    state.terminated = true;
+                    state.fallen = true;
+                    state.fall_reason = Some("estop".into());
+                }
+                Ok(())
+            }
+            "soft" => {
+                if let Some(traj) = self.rpent_trajectory.take() {
+                    let summary = traj.finalize_summary(true, None);
+                    self.snap.rpent_task = Some(super::rpent::RpentTaskSnapshot {
+                        task_id: traj.task_id,
+                        kind: "execute_5pt".into(),
+                        status: "stopped".into(),
+                        error: None,
+                        summary: Some(summary),
+                        terminated: false,
+                        truncated: true,
+                    });
+                }
+                if let Some(motion) = self.rpent_motion.take() {
+                    let summary = motion.trajectory.finalize_summary(true, None);
+                    self.snap.rpent_task = Some(super::rpent::RpentTaskSnapshot {
+                        task_id: motion.task_id,
+                        kind: "motion".into(),
+                        status: "stopped".into(),
+                        error: None,
+                        summary: Some(summary),
+                        terminated: false,
+                        truncated: true,
+                    });
+                }
+                if self.snap.phase == "running" && self.standing_task.is_none() {
+                    if let Ok(obs) = self.fresh_standing_observation() {
+                        let kind = self.snap.standing_entry(EntryKind::Neutral)?;
+                        self.transition_to_standing(kind, &obs)?;
+                    }
+                }
+                Ok(())
+            }
+            other => Err(format!("invalid_stop_mode:{other}")),
+        }
+    }
+
+    fn rpent_motion(&mut self, task_id: String, name: &str, duration_ms: u32) -> Result<(), String> {
+        if self.rpent_trajectory.is_some() || self.rpent_motion.is_some() {
+            return Err("trajectory already running".into());
+        }
+        let kind = match name {
+            "neutral" => EntryKind::Neutral,
+            "getup" => EntryKind::HalfSquat,
+            other => return Err(format!("unsupported_motion:{other}")),
+        };
+        if self.standing_plan.is_none() {
+            return Err("model_has_no_supported_standing_plan".into());
+        }
+        self.validate_compact_odometry()?;
+        // Neutral reset clears software estop/fall latch if hardware itself is healthy.
+        if name == "neutral" {
+            self.rpent_estop_locked = false;
+            self.rpent_fallen = false;
+            self.rpent_fall_reason = None;
+        }
+        if self.snap.phase == "fault" {
+            let _ = self.stop();
+            self.snap.phase = "disarmed".into();
+            self.snap.reason.clear();
+        }
+        if self.snap.phase == "running" {
+            let obs = self.fresh_standing_observation()?;
+            let _ = self.update_rpent_state(&obs)?;
+            let entry_kind = self.snap.standing_entry(kind)?;
+            self.transition_to_standing(entry_kind, &obs)?;
+        } else {
+            if self.snap.phase == "stopping" {
+                return Err("wait_for_measured_stop".into());
+            }
+            if self.snap.phase == "ready" {
+                let _ = self.stop();
+            }
+            self.prepare_standing(kind)?;
+            let obs = self.fresh_standing_observation()?;
+            let _ = self.update_rpent_state(&obs)?;
+            self.episode = Some(Episode::new(self.snap.generation + 1)?);
+            self.pico = None;
+            self.snap.phase = "running".into();
+        }
+        let state = self
+            .snap
+            .rpent_state
+            .as_ref()
+            .ok_or("rpent_state_unavailable")?
+            .clone();
+        let motion = super::rpent::ActiveMotionHold::new(
+            task_id.clone(),
+            name.into(),
+            duration_ms.max(20),
+            state.five_point_pos_w,
+            state.five_point_quat_w,
+        );
+        self.rpent_motion = Some(motion);
+        self.snap.rpent_task = Some(super::rpent::RpentTaskSnapshot {
+            task_id,
+            kind: "motion".into(),
+            status: "running".into(),
+            error: None,
+            summary: None,
+            terminated: false,
+            truncated: false,
+        });
+        Ok(())
+    }
+
+    fn rpent_execute_5pt(
+        &mut self,
+        task_id: String,
+        trajectory_id: String,
+        fps: u32,
+        robot_pos_w: Vec<[[f32; 3]; 5]>,
+        mut robot_quat_w: Vec<[[f32; 4]; 5]>,
+        return_to_neutral: bool,
+    ) -> Result<(), String> {
+        if self.rpent_estop_locked || self.rpent_fallen {
+            return Err("estop_or_fallen_reset_required".into());
+        }
+        if self.rpent_trajectory.is_some() || self.rpent_motion.is_some() {
+            return Err("trajectory already running".into());
+        }
+        if !self.model.human_loaded() || self.rpent_mapper.is_none() {
+            return Err("human_h10_model_or_mapper_unavailable".into());
+        }
+        self.validate_compact_odometry()?;
+        let obs = self.fresh_standing_observation()?;
+        let state = self.update_rpent_state(&obs)?;
+        super::rpent::validate_five_point_trajectory(
+            fps,
+            &robot_pos_w,
+            &mut robot_quat_w,
+            Some(&state.five_point_pos_w),
+        )
+        .map_err(|e| format!("invalid_trajectory:{e}"))?;
+
+        if self.snap.phase == "running" {
+            self.transition_reference("rpent_5pt", Mode::Motion, None)?;
+        } else {
+            if self.snap.phase == "stopping" {
+                return Err("wait_for_measured_stop".into());
+            }
+            if self.snap.phase == "ready" {
+                let _ = self.stop();
+            }
+            let client = self.client.as_ref().ok_or("runtime_not_connected")?;
+            let proposed = Binding {
+                robot_id: "q1".into(),
+                hardware_profile: self.config.hardware_profile.clone(),
+                model_package: self.snap.model_id.clone(),
+                runtime_session: client.runtime_session.clone(),
+                control_epoch: monotonic_ns(),
+                task_id: "rpent_5pt".into(),
+                task_generation: self.snap.generation + 1,
+                model_generation: self.snap.generation,
+                mode: Mode::Motion,
+                source: None,
+            };
+            let allocated = prepare_allocated_binding(|r| self.request(r), proposed)?;
+            self.binding = Some(allocated);
+            self.history.reset();
+            self.episode = Some(Episode::new(self.snap.generation + 1)?);
+            self.snap.phase = "running".into();
+        }
+        self.clear_pico_teleop();
+        self.standing_task = None;
+        self.standing_kind = None;
+        self.standing_entry = None;
+        self.standing_wait_started = None;
+        self.hoisted_limits_cache = None;
+        self.lift_guard.reset();
+        self.snap.lift_guard = Some(self.lift_guard.diagnostics());
+        self.pipelined_observation = None;
+        self.snap.standing = StandingStatus {
+            available: self.standing_plan.is_some(),
+            stage: "idle".into(),
+            ..StandingStatus::default()
+        };
+        self.snap.mode = Mode::Motion;
+        self.snap.selected_clip = Some("rpent_5pt".into());
+        self.snap.reason.clear();
+        self.rpent_trajectory = Some(super::rpent::ActiveFivePointTrajectory::new(
+            task_id.clone(),
+            trajectory_id,
+            robot_pos_w,
+            robot_quat_w,
+            return_to_neutral,
+        ));
+        self.snap.rpent_task = Some(super::rpent::RpentTaskSnapshot {
+            task_id,
+            kind: "execute_5pt".into(),
+            status: "running".into(),
+            error: None,
+            summary: None,
+            terminated: false,
+            truncated: false,
+        });
         Ok(())
     }
 }
@@ -3172,6 +4463,8 @@ mod readonly_runtime_tests {
     use super::*;
     pub(super) fn snapshot() -> Snapshot {
         Snapshot {
+            active_adapter: "morphmimic".into(),
+            available_models: vec![],
             model_artifacts: serde_json::Value::Null,
             collection: serde_json::Value::Null,
             pico_trigger_state: None,
@@ -3197,6 +4490,9 @@ mod readonly_runtime_tests {
             debug_trace: None,
             runtime_session: None,
             standing: StandingStatus::default(),
+            rpent_state: None,
+            rpent_task: None,
+            lift_guard: None,
         }
     }
     #[test]
@@ -3216,7 +4512,7 @@ mod readonly_runtime_tests {
             stopped: false,
             error: None,
         };
-        s.record_runtime_response(&r, false);
+        s.record_runtime_response(&r);
         assert!(s.connected && s.runtime_read_only);
         assert_eq!(s.runtime_session.as_deref(), Some("real-readonly"));
         assert_eq!(s.runtime_diagnostics, Some(diagnostics));
@@ -3243,7 +4539,7 @@ mod readonly_runtime_tests {
         assert!(!r.stopped, "read-only link does not assert measured stop");
     }
     #[test]
-    fn only_idle_readonly_transport_fault_recovers_disarmed_on_fresh_observe() {
+    fn runtime_response_always_clears_stale_fault_phase_to_disarmed() {
         let response = Response {
             prepared_binding: None,
             runtime_session: "new-readonly-session".into(),
@@ -3259,32 +4555,17 @@ mod readonly_runtime_tests {
         };
         let mut s = snapshot();
         s.runtime_read_only = true;
-        let recover = s.readonly_disconnect_recoverable(false, false);
-        assert!(recover);
-        assert!(!s.readonly_disconnect_recoverable(true, false));
-        assert!(!s.readonly_disconnect_recoverable(false, true));
         s.phase = "fault".into();
         s.reason = "connection_reset".into();
-        s.record_runtime_response(&response, recover);
+        s.record_runtime_response(&response);
         assert!(s.connected && s.runtime_read_only);
         assert_eq!(s.phase, "disarmed");
         assert_eq!(s.reason, "runtime_read_only");
         assert_eq!(s.published, 0);
         let mut writable = snapshot();
-        let recover = writable.readonly_disconnect_recoverable(false, false);
-        assert!(!recover);
         writable.phase = "fault".into();
-        writable.record_runtime_response(&response, recover);
-        assert_eq!(writable.phase, "fault", "writable failures must retain their fault even after connecting to a read-only endpoint");
-        let mut running = snapshot();
-        running.runtime_read_only = true;
-        running.phase = "running".into();
-        assert!(!running.readonly_disconnect_recoverable(false, false));
-        running.phase = "fault".into();
-        assert!(
-            !running.readonly_disconnect_recoverable(false, false),
-            "an existing fault never becomes auto-recoverable"
-        );
+        writable.record_runtime_response(&response);
+        assert_eq!(writable.phase, "disarmed");
     }
     #[test]
     fn runtime_feedback_cache_is_single_writer_private_and_preserves_sdk_clocks() {
@@ -3347,7 +4628,7 @@ mod readonly_runtime_tests {
             stopped: false,
             error: None,
         };
-        s.record_runtime_response(&r, false);
+        s.record_runtime_response(&r);
         assert!(!s.runtime_read_only);
         assert!(s.runtime_diagnostics.is_none());
         assert!(s.reason.is_empty());
@@ -3380,6 +4661,8 @@ mod standing_control_tests {
                 qd: [0.; 22],
                 gyro: [0.; 3],
                 pelvis_quaternion: [1., 0., 0., 0.],
+                linear_acceleration: None,
+                motor_effort: None,
                 world_odometry: None,
             }),
         }
@@ -3506,6 +4789,27 @@ mod standing_control_tests {
             s.standing_entry(EntryKind::Neutral).unwrap(),
             EntryKind::Neutral
         ));
+    }
+    #[test]
+    fn operational_and_hoisted_exact_profiles_enable_supported_standing_entry() {
+        let hoisted_diag = serde_json::json!({
+            "hardware_profile": "q1-hoisted-sdk-historical-v1",
+            "execution_scope": {"kind": "hoisted_sdk"}
+        });
+        let operational_diag = serde_json::json!({
+            "hardware_profile": "q1-operational-sdk-historical-v1",
+            "execution_scope": {"kind": "operational_sdk"}
+        });
+        let trial_diag = serde_json::json!({
+            "hardware_profile": "q1-supervised-standing-trial-v1",
+            "execution_scope": {"kind": "supervised_standing_trial"}
+        });
+        assert!(supported_hoisted_entry(Some(&hoisted_diag), "q1-hoisted-sdk-historical-v1"));
+        assert!(supported_hoisted_entry(Some(&operational_diag), "q1-operational-sdk-historical-v1"));
+        assert!(!supported_hoisted_entry(Some(&operational_diag), "q1-hoisted-sdk-historical-v1"));
+        assert!(!supported_hoisted_entry(Some(&hoisted_diag), "q1-operational-sdk-historical-v1"));
+        assert!(!supported_hoisted_entry(Some(&trial_diag), "q1-operational-sdk-historical-v1"));
+        assert!(!supported_hoisted_entry(None, "q1-operational-sdk-historical-v1"));
     }
     #[test]
     fn standing_commands_are_mutations_and_never_bypass_readonly_runtime() {
@@ -4174,7 +5478,7 @@ mod operator_audit_tests {
             error: None,
         };
         assert!(runtime_connection_audit_record(&s, &r, 100).is_some());
-        s.record_runtime_response(&r, false);
+        s.record_runtime_response(&r);
         assert!(runtime_connection_audit_record(&s, &r, 101).is_none());
         let mut next = r;
         next.runtime_session = "r2".into();
@@ -4245,13 +5549,17 @@ fn compact_clip_window(clip:&Clip,command_frame:usize)->Result<([super::features
 }
 fn record_compact_feedback(snap:&mut Snapshot,feedback:&[f32;160],provenance:&serde_json::Value)->Result<(),String>{
  let record=snap.latest_inference.as_mut().ok_or("compact_inference_audit_missing")?;
- record["inputs"]["ref_feedback"]=serde_json::json!({"shape":[1,160],"dtype":"float32","values":feedback.to_vec()});
- record["input_shapes"]["ref_feedback"]=serde_json::json!([1,160]);
- record["ref_feedback_source"]=provenance.clone();
  let human=record["model_role"]=="human_h1";
  let keep=if human {vec!["obs_history","goal_human","human_heading","ref_feedback"]}else{vec!["obs_history","goal_motion","ref_feedback"]};
- record["inputs"].as_object_mut().ok_or("compact_inference_inputs_missing")?.retain(|name,_|keep.contains(&name.as_str()));
- record["input_shapes"]=serde_json::Value::Object(record["inputs"].as_object().unwrap().iter().map(|(name,tensor)|(name.clone(),tensor["shape"].clone())).collect());
+ if let Some(inputs) = record.get_mut("inputs").and_then(|v| v.as_object_mut()) {
+  inputs.insert("ref_feedback".into(), serde_json::json!({"shape":[1,160],"dtype":"float32","values":feedback.to_vec()}));
+  inputs.retain(|name,_|keep.contains(&name.as_str()));
+ }
+ if let Some(shapes) = record.get_mut("input_shapes").and_then(|v| v.as_object_mut()) {
+  shapes.insert("ref_feedback".into(), serde_json::json!([1,160]));
+  shapes.retain(|name,_|keep.contains(&name.as_str()));
+ }
+ record["ref_feedback_source"]=provenance.clone();
  record["input_contract"]="mimic-compact-ref-feedback/v1".into();
  record["normalization_and_masks"]="frozen_in_graph".into();Ok(())
 }

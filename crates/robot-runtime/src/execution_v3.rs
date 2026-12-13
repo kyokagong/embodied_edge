@@ -82,6 +82,8 @@ impl Publisher for MockPublisher {
             qd: [0.; 22],
             gyro: [0.; 3],
             pelvis_quaternion: [1., 0., 0., 0.],
+            linear_acceleration: None,
+            motor_effort: None,
             world_odometry: None,
         })
     }
@@ -118,6 +120,7 @@ pub struct ChannelRuntime<P: Publisher> {
     trusted_source: Option<SourceBinding>,
     binding: Option<Binding>,
     observation: Option<Observation>,
+    delivered_observations: std::collections::VecDeque<Observation>,
     last_observed_ns: u64,
     last_issued_ns: u64,
     last_receipt: Option<Receipt>,
@@ -183,6 +186,7 @@ impl<P: Publisher> ChannelRuntime<P> {
             trusted_source,
             binding: None,
             observation: None,
+            delivered_observations: std::collections::VecDeque::with_capacity(16),
             last_observed_ns: 0,
             last_issued_ns: 0,
             last_receipt: None,
@@ -218,6 +222,9 @@ impl<P: Publisher> ChannelRuntime<P> {
             ) || ["error", "sdk_error", "gate_error"]
                 .iter()
                 .any(|key| detail.get(key).is_some_and(|v| !v.is_null()));
+            if !important && audit.is_info_only() {
+                return audit.check();
+            }
             // Keep raw observations once per new sample and targets at reception;
             // subsequent checkpoints refer to their sequence instead of copying arrays.
             let row = serde_json::json!({"version":3,"component":"runtime","event":event,"at_ns":at,"state":self.state(),"reason":self.gate.reason(),"binding":self.binding,"target_sequence":self.last_target.as_ref().map(|t|t.sequence),"observation_sequence":self.observation.as_ref().map(|o|o.sequence),"observation":if event=="observation"{self.observation.as_ref()}else{None},"detail":detail});
@@ -252,7 +259,6 @@ impl<P: Publisher> ChannelRuntime<P> {
             State::ActiveMotion => "active_motion",
             State::ActiveHuman => "active_human",
             State::Stopping => "stopping",
-            State::Fault => "fault",
         }
     }
     fn execution_diagnostics(&self, now: u64) -> Option<serde_json::Value> {
@@ -293,18 +299,10 @@ impl<P: Publisher> ChannelRuntime<P> {
                 "max_operator_lease_ns": q.max_operator_lease_ns,
             });
         }
-        if matches!(state, State::Fault | State::Stopping) {
-            let reason = if state == State::Fault {
-                self.gate.reason()
-            } else {
-                "runtime_stopping"
-            };
+        if state == State::Stopping {
+            let reason = "runtime_stopping";
             value["authority"]["model_writable"] = false.into();
-            value["authority"]["fault"] = if state == State::Fault {
-                self.gate.reason().into()
-            } else {
-                serde_json::Value::Null
-            };
+            value["authority"]["fault"] = serde_json::Value::Null;
             for key in ["blockers", "model_blockers"] {
                 let list = if key == "blockers" {
                     &mut value[key]
@@ -325,7 +323,7 @@ impl<P: Publisher> ChannelRuntime<P> {
         // avoid repeating filesystem/DDS graph diagnostics just for the reply.
         if let Some(value) = self.diagnostics.as_ref().filter(|value| {
             now.saturating_sub(self.last_diagnostics_ns) < 20_000_000
-                && !matches!(value["runtime_state"].as_str(), Some("fault" | "stopping"))
+                && !matches!(value["runtime_state"].as_str(), Some("stopping"))
         }) {
             // Identity, gate state, live audit health and faults are never cached.
             return Some(self.decorate_diagnostics(value.clone(), now));
@@ -493,7 +491,8 @@ impl<P: Publisher> ChannelRuntime<P> {
                     }
                     Ok(false) => {}
                     Err(e) => {
-                        self.gate.fault(&e);
+                        self.gate.force_disarm(&e);
+                        self.binding = None;
                         self.last_error = Some(e);
                     }
                 }
@@ -502,9 +501,9 @@ impl<P: Publisher> ChannelRuntime<P> {
                     self.last_target = None;
                 }
             }
-            CycleOutput::Fault { reason } => {
-                self.audit_or_stop("runtime_fault", now, serde_json::json!({"reason":reason}));
-                self.last_error = Some(reason);
+            CycleOutput::Disarmed => {
+                self.binding = None;
+                self.last_target = None;
             }
             _ => {}
         }
@@ -541,7 +540,10 @@ impl<P: Publisher> ChannelRuntime<P> {
             };
         }
         let mut target_sequence = None;
-        let cycle_request = matches!(&request, Request::Permit { .. } | Request::Target { .. });
+        let cycle_request = matches!(
+            &request,
+            Request::Permit { .. } | Request::Target { .. } | Request::PermitAndTarget { .. }
+        );
         let allocate_epoch = matches!(&request, Request::PrepareNext { .. });
         let mut prepared_binding = None;
         let result = (|| -> Result<(), String> {
@@ -743,7 +745,73 @@ impl<P: Publisher> ChannelRuntime<P> {
                     // poll() can reject the SDK handoff and enter stopping.
                     // Return that first cause instead of a successful response
                     // with no publication receipt.
-                    if matches!(self.gate.state(), State::Stopping | State::Fault) {
+                    if self.gate.state() == State::Stopping {
+                        return Err(self
+                            .last_error
+                            .clone()
+                            .unwrap_or_else(|| self.gate.reason().into()));
+                    }
+                    Ok(())
+                }
+                Request::PermitAndTarget {
+                    operator_expires_ns,
+                    human,
+                    target,
+                } => {
+                    let binding = target.binding.clone();
+                    if self.binding.as_ref() != Some(&binding) {
+                        return Err("permit_identity_mismatch".into());
+                    }
+                    let o = self
+                        .observation
+                        .as_ref()
+                        .filter(|obs| obs.sequence == target.observation_sequence)
+                        .or_else(|| {
+                            self.delivered_observations
+                                .iter()
+                                .rev()
+                                .find(|obs| obs.sequence == target.observation_sequence)
+                        })
+                        .ok_or("permit_observation_sequence_mismatch")?
+                        .clone();
+                    let human = match (human, binding.source.as_ref()) {
+                        (None, None) => None,
+                        (Some(h), Some(s)) if self.trusted_source.as_ref() == Some(s) => {
+                            Some(HumanPermit {
+                                source: s.clone(),
+                                sample_sequence: h.sample_sequence,
+                                oldest_sample_at_ns: h.oldest_sample_at_ns,
+                                all_five_valid: h.all_five_valid,
+                                deadman_pressed: h.deadman_pressed,
+                            })
+                        }
+                        _ => return Err("untrusted_human_permit".into()),
+                    };
+                    let issued = now;
+                    if issued <= self.last_issued_ns {
+                        return Err("permit_time_not_advancing".into());
+                    }
+                    self.gate.update_permit(
+                        RuntimePermit {
+                            binding,
+                            issued_at_ns: issued,
+                            operator_expires_ns,
+                            operator_authorized: true,
+                            observation_sequence: o.sequence,
+                            observed_at_ns: o.observed_at_ns,
+                            observation_valid: o.valid,
+                            clock_mapping_verified: true,
+                            human,
+                        },
+                        now,
+                    )?;
+                    self.last_issued_ns = issued;
+                    target_sequence = Some(target.sequence);
+                    self.audit_event("target_received", now, serde_json::json!({"target":target}))?;
+                    self.gate.submit(target.clone(), now)?;
+                    self.last_target = Some(target);
+                    self.poll(now);
+                    if self.gate.state() == State::Stopping {
                         return Err(self
                             .last_error
                             .clone()
@@ -762,13 +830,7 @@ impl<P: Publisher> ChannelRuntime<P> {
                 }
             }
         })();
-        let mut error = result.err().or_else(|| {
-            if self.gate.state() == State::Fault {
-                self.last_error.clone()
-            } else {
-                None
-            }
-        });
+        let mut error = result.err();
         if !self.audit_or_stop(
             "request_result",
             self.fresh_now(now),
@@ -782,6 +844,18 @@ impl<P: Publisher> ChannelRuntime<P> {
                 .filter(|r| r.sequence == s)
                 .cloned()
         });
+        if let Some(obs) = self.observation.clone() {
+            if self
+                .delivered_observations
+                .back()
+                .is_none_or(|last| last.sequence != obs.sequence)
+            {
+                if self.delivered_observations.len() >= 16 {
+                    self.delivered_observations.pop_front();
+                }
+                self.delivered_observations.push_back(obs);
+            }
+        }
         Response {
             prepared_binding,
             read_only: false,
@@ -1041,18 +1115,13 @@ pub fn serve<P: Publisher>(
         }
     }
     runtime.disconnect(monotonic_ns());
-    // The gate owns the finite qualified deadline; wait until confirmation or fault.
+    // The gate owns the finite qualified deadline; wait until disarmed.
     while runtime.state() == "stopping" {
         runtime.poll(monotonic_ns());
         thread::sleep(Duration::from_millis(2));
     }
     if let Some(audit) = &runtime.audit {
         audit.check()?;
-    }
-    if runtime.state() == "fault" {
-        return Err(runtime
-            .last_error
-            .unwrap_or_else(|| "runtime_stop_fault".into()));
     }
     Ok(())
 }
@@ -1513,7 +1582,7 @@ mod trial_authority_tests {
         assert_eq!(next.control_epoch, 2);
     }
     #[test]
-    fn failed_exit_remains_faulted_in_authority_after_fresh_feedback() {
+    fn failed_exit_disarms_cleanly_and_remains_recoverable_after_fresh_feedback() {
         let template = ChannelRuntime::mock("trial-diagnostics", 1).unwrap();
         let mut publisher = MockPublisher::new();
         publisher.fail_stop = true;
@@ -1540,15 +1609,73 @@ mod trial_authority_tests {
             .handle(Request::Prepare { binding: b.clone() }, 10)
             .error
             .is_none());
-        r.handle(Request::Fence { binding: b }, 20);
-        assert_eq!(r.state(), "fault");
+        r.handle(Request::Fence { binding: b.clone() }, 20);
+        assert_eq!(r.state(), "disarmed");
         let response = r.handle(Request::Observe, 3_000_000);
         assert!(response.observation.is_some());
         let d = response.diagnostics.unwrap();
-        assert_eq!(d["authority"]["model_writable"], false);
-        assert_eq!(
-            d["authority"]["fault"],
-            "mock_stop_failed_or_profile_invalid"
+        assert_eq!(d["authority"]["model_writable"], true);
+        assert_eq!(d["authority"]["fault"], serde_json::Value::Null);
+        let mut next = b;
+        next.control_epoch = 2;
+        assert!(r
+            .handle(Request::Prepare { binding: next }, 3_000_010)
+            .error
+            .is_none());
+    }
+    #[test]
+    fn permit_and_target_publishes_in_single_round_trip_using_delivered_observation() {
+        let mut r = ChannelRuntime::mock("single-rpc", 1).unwrap();
+        let b = Binding {
+            robot_id: "q1".into(),
+            hardware_profile: "mock-hardware".into(),
+            model_package: "mock-model".into(),
+            runtime_session: "single-rpc".into(),
+            control_epoch: 1,
+            task_id: "dance".into(),
+            task_generation: 1,
+            model_generation: 1,
+            mode: Mode::Motion,
+            source: None,
+        };
+        let prep = r.handle(Request::Prepare { binding: b.clone() }, 10);
+        assert!(prep.error.is_none());
+        let obs1 = prep.observation.expect("initial observation");
+        // Intervening Observe replies advance observation sequence, but the ring buffer
+        // still retains obs1 so an in-flight PermitAndTarget never fails with sequence mismatch.
+        let _ = r.handle(Request::Observe, 3_000_000);
+        // Advance runtime clock past 2ms so poll() inside PermitAndTarget observes a newer sequence.
+        let now = 6_000_000;
+        let t = Target {
+            version: VERSION,
+            binding: b.clone(),
+            sequence: 1,
+            observation_sequence: obs1.sequence,
+            source_sequence: None,
+            deadlines: Deadlines {
+                generated_at_ns: now,
+                target_expires_ns: now + 40_000_000,
+                observation_expires_ns: now + 100_000_000,
+                operator_expires_ns: now + 100_000_000,
+                source_expires_ns: None,
+            },
+            native_target: [0.1; 22],
+            policy_action: [0.0; 29],
+            moving: true,
+        };
+        let reply = r.handle(
+            Request::PermitAndTarget {
+                operator_expires_ns: now + 100_000_000,
+                human: None,
+                target: t,
+            },
+            now,
         );
+        assert!(reply.error.is_none(), "unexpected error: {:?}", reply.error);
+        let receipt = reply.receipt.expect("receipt");
+        assert_eq!(receipt.stage, ReceiptStage::SdkPublished);
+        assert_eq!(receipt.sequence, 1);
+        let obs2 = reply.observation.expect("next observation");
+        assert!(obs2.sequence > obs1.sequence);
     }
 }

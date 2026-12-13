@@ -47,6 +47,6 @@ if __name__ == '__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--code', type=Path, required=True)
     p.add_argument('--sdk', type=Path, required=True)
-    p.add_argument('--model-id', default='bumi-40000-ema')
+    p.add_argument('--model-id', default='bumi-v8-25000-20261212')
     a=p.parse_args()
     materialize(a.code.resolve(), a.sdk.resolve(), a.model_id)

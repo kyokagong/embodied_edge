@@ -131,6 +131,8 @@ fn observation(profile: &RobotProfile, frame: Option<&MotionFrame>) -> Observati
         qd: [0.; 22],
         gyro: [0.; 3],
         pelvis_quaternion: frame.map_or([1., 0., 0., 0.], |f| f.pelvis_quaternion),
+        linear_acceleration: None,
+        motor_effort: None,
         world_odometry: None,
     }
 }

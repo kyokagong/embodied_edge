@@ -22,8 +22,6 @@ def deploy(args):
         raise RuntimeError('invalid deployment user')
     if not re.fullmatch(r'[a-zA-Z0-9.-]+', args.host):
         raise RuntimeError('invalid SSH host')
-    if not re.fullmatch(r'[0-9a-f]{64}', args.model_sha256):
-        raise RuntimeError('invalid model SHA256')
     ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-p', str(args.port), f'{args.user}@{args.host}']
     def remote(command, **kwargs):
         return subprocess.run(ssh+[shlex.join(command)], check=True, **kwargs)
@@ -38,7 +36,7 @@ def deploy(args):
     remote(['tar', 'xzf', stage+'/services.tar.gz', '-C', stage])
     code = stage+'/'+package.name
     final = remote(['python3',code+'/tools/materialize.py','--code',code,'--sdk',args.sdk,
-                    '--model',args.model,'--model-sha256',args.model_sha256,'--model-id',args.model_id], capture_output=True,text=True).stdout.strip()
+                    '--model-id',args.model_id], capture_output=True,text=True).stdout.strip()
     if not re.fullmatch(re.escape(stage)+r'/[0-9a-f]{64}', final):
         raise RuntimeError('invalid assembled package path')
     print(json.dumps({'staged': final, 'code_package': package.name}), flush=True)
@@ -69,9 +67,7 @@ if __name__ == '__main__':
     p.add_argument('--port',type=int,default=2222)
     p.add_argument('--user',default='noetix')
     p.add_argument('--sdk',default='/home/noetix/jetson-deploy/sdk')
-    p.add_argument('--model',default='/home/noetix/jetson-deploy/policy/policy_dance.onnx')
-    p.add_argument('--model-id',default='bumi-mimic-reference')
-    p.add_argument('--model-sha256',default='43451654f438fa0651e6fcc731ce947e8aa97203b3d7c1bc9da060fde7da3d18')
+    p.add_argument('--model-id',default='bumi-v8-25000-20261212')
     p.add_argument('--stage-only',action='store_true')
     p.add_argument('--sudo-password-stdin',action='store_true')
     deploy(p.parse_args())

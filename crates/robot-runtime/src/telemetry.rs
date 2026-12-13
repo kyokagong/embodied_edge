@@ -180,7 +180,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         let mut f = options().write(true).create_new(true).open(&temp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
         validate_cache(path)?;
         fs::rename(&temp, path)?;
         Ok(())

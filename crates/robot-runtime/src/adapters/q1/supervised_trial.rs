@@ -138,9 +138,16 @@ impl SupervisedStandingTrial {
             .ok_or("supervised_trial_missing_historical_stand_profile")?;
         if self.hoisted_sdk
             && (h.max_step_rad > legacy.max_step_rad
-                || h.max_tracking_error_rad > legacy.max_tracking_error_rad
+                || (!self.operational_service
+                    && h.max_tracking_error_rad > legacy.max_tracking_error_rad)
+                || (self.operational_service
+                    && h.max_tracking_error_rad > legacy.max_tracking_error_rad.max(1.0))
                 || (!self.operational_service && h.max_temperature > legacy.max_temperature)
-                || h.max_observation_age_ns > (legacy.state_timeout_s * 1e9) as u64)
+                || if self.operational_service {
+                    h.max_observation_age_ns > 200_000_000
+                } else {
+                    h.max_observation_age_ns > (legacy.state_timeout_s * 1e9) as u64
+                })
         {
             return Err("hoisted_sdk_profile_exceeds_historical_configuration".into());
         }

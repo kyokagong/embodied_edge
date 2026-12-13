@@ -1,6 +1,9 @@
 //! ONNX Runtime backend adapter supporting both CPU and CUDA execution providers.
 
-use super::{BackendOptions, EngineKind, GraphSpec, InferenceGraph};
+use super::{
+    BackendOptions, EngineKind, GraphSpec, InferenceGraph, TensorBuf, TensorDtype, TensorSpec,
+    TensorView,
+};
 use ort::{
     execution_providers::{CUDAExecutionProvider, ExecutionProvider},
     session::Session,
@@ -9,27 +12,52 @@ use ort::{
 };
 use std::path::Path;
 
-pub struct OnnxGraph {
-    engine: EngineKind,
-    session: Session,
-    input_names: Vec<(String, usize)>,
-    output_name: String,
-    output_width: usize,
+struct BoundTensor {
+    name: String,
+    dtype: TensorDtype,
+    resolved_shape: Vec<usize>,
+    num_elements: usize,
 }
 
-fn check_f32_1xn(ty: &ValueType, width: usize) -> bool {
+pub struct OnnxGraph {
+    engine: EngineKind,
+    spec: GraphSpec,
+    session: Session,
+    inputs: Vec<BoundTensor>,
+    outputs: Vec<BoundTensor>,
+}
+
+fn map_ort_dtype(ty: TensorElementType) -> Option<TensorDtype> {
     match ty {
-        ValueType::Tensor {
-            ty: TensorElementType::Float32,
-            shape,
-            ..
-        } => {
-            shape.len() == 2
-                && (shape[0] == 1 || shape[0] < 0)
-                && shape[1] == width as i64
+        TensorElementType::Float32 => Some(TensorDtype::F32),
+        TensorElementType::Float16 => Some(TensorDtype::F16),
+        TensorElementType::Int64 => Some(TensorDtype::I64),
+        TensorElementType::Bool => Some(TensorDtype::Bool),
+        _ => None,
+    }
+}
+
+fn check_tensor_type(actual: &ValueType, expected: &TensorSpec) -> bool {
+    match actual {
+        ValueType::Tensor { ty, shape, .. } => {
+            map_ort_dtype(*ty) == Some(expected.dtype) && expected.matches_actual_shape(shape)
         }
         _ => false,
     }
+}
+
+fn bind_tensor(spec: &TensorSpec) -> Result<BoundTensor, String> {
+    if spec.dtype == TensorDtype::F16 {
+        return Err(format!("onnx_f16_io_not_supported_directly:{}", spec.name));
+    }
+    let resolved_shape = spec.resolved_shape()?;
+    let num_elements = spec.num_elements()?;
+    Ok(BoundTensor {
+        name: spec.name.clone(),
+        dtype: spec.dtype,
+        resolved_shape,
+        num_elements,
+    })
 }
 
 /// Build an ONNX Runtime session for CPU or CUDA execution, failing closed if CUDA is requested
@@ -78,35 +106,59 @@ pub fn build_session(
 
 impl OnnxGraph {
     pub fn load(spec: &GraphSpec, options: &BackendOptions) -> Result<Self, String> {
+        spec.validate()?;
         let session = build_session(&spec.artifact_path, &spec.role, options)?;
 
-        if session.inputs.len() != spec.inputs.len() || session.outputs.len() != 1 {
-            return Err("compact_graph_arity_mismatch".into());
+        if session.inputs.len() != spec.inputs.len() || session.outputs.len() != spec.outputs.len()
+        {
+            return Err(format!(
+                "graph_arity_mismatch:{}:expected_in={}:actual_in={}:expected_out={}:actual_out={}",
+                spec.role,
+                spec.inputs.len(),
+                session.inputs.len(),
+                spec.outputs.len(),
+                session.outputs.len()
+            ));
         }
-        let mut input_names = Vec::with_capacity(spec.inputs.len());
+
+        let mut inputs = Vec::with_capacity(spec.inputs.len());
         for expected in &spec.inputs {
             let actual = session
                 .inputs
                 .iter()
                 .find(|i| i.name == expected.name)
-                .ok_or("compact_input_missing")?;
-            if !check_f32_1xn(&actual.input_type, expected.width) {
-                return Err(format!("compact_input_shape_mismatch:{}", expected.name));
+                .ok_or_else(|| format!("graph_input_missing:{}:{}", spec.role, expected.name))?;
+            if !check_tensor_type(&actual.input_type, expected) {
+                return Err(format!(
+                    "graph_input_type_or_shape_mismatch:{}:{}",
+                    spec.role, expected.name
+                ));
             }
-            input_names.push((expected.name.clone(), expected.width));
+            inputs.push(bind_tensor(expected)?);
         }
-        if session.outputs[0].name != spec.output.name
-            || !check_f32_1xn(&session.outputs[0].output_type, spec.output.width)
-        {
-            return Err("compact_output_mismatch".into());
+
+        let mut outputs = Vec::with_capacity(spec.outputs.len());
+        for expected in &spec.outputs {
+            let actual = session
+                .outputs
+                .iter()
+                .find(|o| o.name == expected.name)
+                .ok_or_else(|| format!("graph_output_missing:{}:{}", spec.role, expected.name))?;
+            if !check_tensor_type(&actual.output_type, expected) {
+                return Err(format!(
+                    "graph_output_type_or_shape_mismatch:{}:{}",
+                    spec.role, expected.name
+                ));
+            }
+            outputs.push(bind_tensor(expected)?);
         }
 
         Ok(Self {
             engine: options.engine,
+            spec: spec.clone(),
             session,
-            input_names,
-            output_name: spec.output.name.clone(),
-            output_width: spec.output.width,
+            inputs,
+            outputs,
         })
     }
 }
@@ -116,36 +168,115 @@ impl InferenceGraph for OnnxGraph {
         self.engine
     }
 
-    fn run(&mut self, inputs: &[(&str, &[f32])]) -> Result<Vec<f32>, String> {
-        if inputs.len() != self.input_names.len() {
+    fn spec(&self) -> &GraphSpec {
+        &self.spec
+    }
+
+    fn run_tensors(
+        &mut self,
+        inputs: &[(&str, TensorView<'_>)],
+    ) -> Result<Vec<(String, TensorBuf)>, String> {
+        if inputs.len() != self.inputs.len() {
             return Err("backend_input_count_mismatch".into());
         }
         let mut values: Vec<(String, ort::session::SessionInputValue<'_>)> =
             Vec::with_capacity(inputs.len());
-        for (expected_name, expected_width) in &self.input_names {
-            let (_, data) = inputs
+        for expected in &self.inputs {
+            let (_, view) = inputs
                 .iter()
-                .find(|(name, _)| *name == expected_name.as_str())
-                .ok_or_else(|| format!("backend_input_missing:{expected_name}"))?;
-            if data.len() != *expected_width {
-                return Err(format!("backend_input_width_mismatch:{expected_name}"));
+                .find(|(name, _)| *name == expected.name.as_str())
+                .ok_or_else(|| format!("backend_input_missing:{}", expected.name))?;
+            if view.dtype() != expected.dtype {
+                return Err(format!(
+                    "backend_input_dtype_mismatch:{}:expected={}:actual={}",
+                    expected.name,
+                    expected.dtype.as_str(),
+                    view.dtype().as_str()
+                ));
             }
-            values.push((
-                expected_name.clone(),
-                TensorRef::from_array_view(([1usize, data.len()], *data))
-                    .map_err(|e| e.to_string())?
-                    .into(),
-            ));
+            if view.len() != expected.num_elements {
+                return Err(format!(
+                    "backend_input_width_mismatch:{}:expected={}:actual={}",
+                    expected.name,
+                    expected.num_elements,
+                    view.len()
+                ));
+            }
+            let input_val: ort::session::SessionInputValue<'_> = match *view {
+                TensorView::F32(data) => {
+                    if data.iter().any(|v| !v.is_finite()) {
+                        return Err(format!("backend_input_non_finite:{}", expected.name));
+                    }
+                    let arr = ndarray::ArrayViewD::from_shape(expected.resolved_shape.as_slice(), data)
+                        .map_err(|e| e.to_string())?;
+                    TensorRef::from_array_view(arr)
+                        .map_err(|e| e.to_string())?
+                        .into()
+                }
+                TensorView::I64(data) => {
+                    let arr = ndarray::ArrayViewD::from_shape(expected.resolved_shape.as_slice(), data)
+                        .map_err(|e| e.to_string())?;
+                    TensorRef::from_array_view(arr)
+                        .map_err(|e| e.to_string())?
+                        .into()
+                }
+                TensorView::Bool(data) => {
+                    let arr = ndarray::ArrayViewD::from_shape(expected.resolved_shape.as_slice(), data)
+                        .map_err(|e| e.to_string())?;
+                    TensorRef::from_array_view(arr)
+                        .map_err(|e| e.to_string())?
+                        .into()
+                }
+            };
+            values.push((expected.name.clone(), input_val));
         }
+
         let result = self.session.run(values).map_err(|e| e.to_string())?;
-        let (shape, output) = result[self.output_name.as_str()]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| e.to_string())?;
-        if shape.as_ref() != [1, self.output_width as i64]
-            || output.iter().any(|x| !x.is_finite())
-        {
-            return Err("Invalid policy output".into());
+        let mut out_vec = Vec::with_capacity(self.outputs.len());
+        for expected in &self.outputs {
+            let expected_i64_shape: Vec<i64> =
+                expected.resolved_shape.iter().map(|&d| d as i64).collect();
+            let buf = match expected.dtype {
+                TensorDtype::F32 => {
+                    let (shape, data) = result[expected.name.as_str()]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| e.to_string())?;
+                    if shape.as_ref() != expected_i64_shape.as_slice()
+                        || data.len() != expected.num_elements
+                        || data.iter().any(|x| !x.is_finite())
+                    {
+                        return Err(format!("invalid_policy_output:{}", expected.name));
+                    }
+                    TensorBuf::F32(data.to_vec())
+                }
+                TensorDtype::I64 => {
+                    let (shape, data) = result[expected.name.as_str()]
+                        .try_extract_tensor::<i64>()
+                        .map_err(|e| e.to_string())?;
+                    if shape.as_ref() != expected_i64_shape.as_slice()
+                        || data.len() != expected.num_elements
+                    {
+                        return Err(format!("invalid_policy_output:{}", expected.name));
+                    }
+                    TensorBuf::I64(data.to_vec())
+                }
+                TensorDtype::Bool => {
+                    let (shape, data) = result[expected.name.as_str()]
+                        .try_extract_tensor::<bool>()
+                        .map_err(|e| e.to_string())?;
+                    if shape.as_ref() != expected_i64_shape.as_slice()
+                        || data.len() != expected.num_elements
+                    {
+                        return Err(format!("invalid_policy_output:{}", expected.name));
+                    }
+                    TensorBuf::Bool(data.to_vec())
+                }
+                TensorDtype::F16 => {
+                    return Err(format!("onnx_f16_io_not_supported_directly:{}", expected.name));
+                }
+            };
+            out_vec.push((expected.name.clone(), buf));
         }
-        Ok(output.to_vec())
+        Ok(out_vec)
     }
 }

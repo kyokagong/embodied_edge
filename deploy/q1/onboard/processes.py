@@ -50,7 +50,11 @@ class Processes:
         if self.config.get('schema')!=launcher.SCHEMA:raise ValueError('active schema mismatch')
         self.state=Path(self.config['process_state_dir']);private_directory(self.state)
         self.children={}
-        self.roles=('sdk','odometry','policy','console') if self.config.get('odometry_config') else ROLES
+        roles=['sdk']
+        if self.config.get('odometry_config'):roles.append('odometry')
+        if self.config.get('camera_enabled'):roles.append('camera')
+        roles.extend(['policy','console'])
+        self.roles=tuple(roles)
 
     def record(self,role):
         path=self.state/(role+'.json')
@@ -106,7 +110,13 @@ class Processes:
         if not selected and any(row['running'] for row in status['roles'].values()):raise ValueError('partial stack exists; stop it explicitly')
         # Check before creating an SDK publisher; never kill an untracked owner.
         host,port=self.config['listen'].rsplit(':',1)
-        for address in ([('127.0.0.1',9733)] if 'sdk' in roles else [])+([(host,int(port))] if 'console' in roles else []):
+        probes=[('127.0.0.1',9733)] if 'sdk' in roles else []
+        if 'console' in roles:
+            probes.append((host,int(port)))
+            if self.config.get('rpent_listen'):
+                rh,rp=self.config['rpent_listen'].rsplit(':',1)
+                probes.append((rh,int(rp)))
+        for address in probes:
             with socket.socket() as probe:
                 probe.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);probe.bind(address)
         args={role:launcher.command(self.path,role) for role in roles}
@@ -114,7 +124,7 @@ class Processes:
         log_root=Path(self.config.get('process_log_dir',str(self.state/'logs')));private_directory(log_root)
         logs=log_root/str(time.time_ns());private_directory(logs)
         for role in roles:
-            expected=str(Path(sys.executable).resolve()) if role=='odometry' else str(Path(self.config['sdk_release'] if role=='sdk' else self.config['release'])/'bin'/PROGRAMS[role])
+            expected=str(Path(sys.executable).resolve()) if role in ('odometry','camera') else str(Path(self.config['sdk_release'] if role=='sdk' else self.config['release'])/'bin'/PROGRAMS[role])
             environment=os.environ.copy()
             environment['PYTHONDONTWRITEBYTECODE']='1'
             environment['EMBODIED_DEBUG_CONFIG']=str(self.path.parent/'diagnostics.json')
@@ -132,7 +142,7 @@ class Processes:
             record=dict(birth,role=role,log_file=str(output),argv=args[role],active_sha256=launcher.digest(self.path),
                 started_unix_ns=time.time_ns(),expected_exe=expected,starting=True)
             put(self.state/(role+'.json'),record)
-            deadline=time.monotonic()+10
+            deadline=time.monotonic()+45
             while True:
                 current=process(child.pid)
                 if current and current['exe']==expected:break
@@ -140,6 +150,12 @@ class Processes:
                 if time.monotonic()>=deadline:raise RuntimeError(role+' did not exec expected binary; see '+str(output))
                 time.sleep(.05)
             record.update(current,starting=False)
+            if role=='sdk':
+                try:os.setpriority(os.PRIO_PROCESS,child.pid,-15)
+                except PermissionError:
+                    try:subprocess.run(['sudo','-n','renice','-n','-15','-p',str(child.pid)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=2,check=False)
+                    except Exception:pass
+                except Exception:pass
             put(logs/(role+'.json'),record);put(self.state/(role+'.json'),record)
         return self.status()
 
