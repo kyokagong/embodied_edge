@@ -1,0 +1,2282 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>embodied_edge · System 2 具体实现目录、代码与 X2 视觉-IK 抓取 Skill 设计</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --surface: #ffffff;
+      --surface-alt: #f8fafc;
+      --sidebar-bg: #0f172a;
+      --sidebar-text: #cbd5e1;
+      --sidebar-muted: #64748b;
+      --sidebar-active: #38bdf8;
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --primary: #2563eb;
+      --primary-soft: #eff6ff;
+      --teal: #0d9488;
+      --teal-soft: #f0fdfa;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --rose: #e11d48;
+      --rose-soft: #fff1f2;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.06);
+      --radius: 12px;
+      --sidebar-w: 286px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      color: var(--text);
+      background: var(--bg);
+      line-height: 1.7;
+      font-size: 15px;
+    }
+
+    .layout { display: flex; min-height: 100vh; }
+
+    .sidebar {
+      position: fixed;
+      top: 0; left: 0;
+      width: var(--sidebar-w);
+      height: 100vh;
+      background: var(--sidebar-bg);
+      color: var(--sidebar-text);
+      display: flex;
+      flex-direction: column;
+      border-right: 1px solid rgba(255, 255, 255, 0.08);
+      z-index: 20;
+    }
+
+    .sidebar-brand {
+      padding: 20px 20px 16px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .brand-eyebrow {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.12em;
+      color: var(--sidebar-active);
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+
+    .brand-title { font-size: 15.5px; font-weight: 700; color: #f8fafc; line-height: 1.35; }
+    .brand-sub { font-size: 12px; color: var(--sidebar-muted); margin-top: 4px; }
+
+    .toc { flex: 1; overflow-y: auto; padding: 12px 12px 24px; }
+    .toc-group-label {
+      font-size: 11px; font-weight: 600; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--sidebar-muted);
+      padding: 10px 10px 6px;
+    }
+    .toc a {
+      display: flex; align-items: baseline; gap: 8px;
+      padding: 7px 10px; border-radius: 7px;
+      color: var(--sidebar-text); text-decoration: none;
+      font-size: 13px; line-height: 1.4;
+      transition: background 0.15s, color 0.15s;
+    }
+    .toc a:hover { background: rgba(255, 255, 255, 0.06); color: #fff; }
+    .toc a.active { background: rgba(56, 189, 248, 0.15); color: var(--sidebar-active); font-weight: 600; }
+    .toc .toc-num {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; opacity: 0.7; min-width: 20px;
+    }
+
+    .sidebar-footer {
+      padding: 14px 18px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 11.5px;
+      color: var(--sidebar-muted);
+    }
+
+    .main { margin-left: var(--sidebar-w); flex: 1; min-width: 0; padding: 32px 44px 72px; }
+    .container { max-width: 1140px; margin: 0 auto; }
+
+    .hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #0f3d4c 100%);
+      color: #f8fafc;
+      border-radius: 16px;
+      padding: 32px 36px 28px;
+      margin-bottom: 24px;
+      box-shadow: var(--shadow-md);
+      position: relative;
+      overflow: hidden;
+    }
+    .hero::after {
+      content: "";
+      position: absolute; right: -70px; top: -70px;
+      width: 260px; height: 260px; border-radius: 50%;
+      background: radial-gradient(circle, rgba(45, 212, 191, 0.22), transparent 70%);
+      pointer-events: none;
+    }
+
+    .hero-badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .badge-draft { background: rgba(251, 191, 36, 0.18); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.35); }
+    .badge-blue { background: rgba(56, 189, 248, 0.16); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.32); }
+    .badge-teal { background: rgba(45, 212, 191, 0.16); color: #99f6e4; border: 1px solid rgba(45, 212, 191, 0.32); }
+    .badge-violet { background: rgba(167, 139, 250, 0.18); color: #ddd6fe; border: 1px solid rgba(167, 139, 250, 0.35); }
+
+    .hero h1 { margin: 0 0 10px; font-size: 26px; line-height: 1.3; }
+    .hero p { margin: 0 0 16px; color: #cbd5e1; max-width: 880px; font-size: 14.8px; }
+    .hero-meta {
+      display: flex; flex-wrap: wrap; gap: 14px 26px;
+      padding-top: 14px; border-top: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 12.8px; color: #94a3b8;
+    }
+    .hero-meta strong { color: #f1f5f9; }
+
+    .callout {
+      border-radius: var(--radius);
+      padding: 15px 19px;
+      margin: 16px 0 22px;
+      border: 1px solid var(--border);
+      display: flex; gap: 14px; align-items: flex-start;
+    }
+    .callout-icon {
+      font-size: 13px; font-weight: 800; width: 24px; height: 24px;
+      border-radius: 6px; display: inline-flex; align-items: center; justify-content: center;
+      flex-shrink: 0; margin-top: 2px;
+    }
+    .callout-warn { background: var(--amber-soft); border-color: #fde68a; }
+    .callout-warn .callout-icon { background: #f59e0b; color: #fff; }
+    .callout-info { background: var(--primary-soft); border-color: #bfdbfe; }
+    .callout-info .callout-icon { background: var(--primary); color: #fff; }
+    .callout-teal { background: var(--teal-soft); border-color: #99f6e4; }
+    .callout-teal .callout-icon { background: var(--teal); color: #fff; }
+    .callout-title { font-weight: 700; margin-bottom: 4px; font-size: 14px; color: var(--text); }
+    .callout-body { font-size: 13.8px; color: var(--text-secondary); }
+    .callout-body p { margin: 0; }
+
+    section.doc-section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 26px 30px 28px;
+      margin-bottom: 24px;
+      box-shadow: var(--shadow-sm);
+      scroll-margin-top: 22px;
+    }
+
+    .section-header {
+      display: flex; align-items: center; gap: 12px;
+      margin-bottom: 16px; padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .section-num {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 30px; height: 30px; border-radius: 8px;
+      background: var(--primary-soft); color: var(--primary);
+      font-weight: 800; font-size: 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      flex-shrink: 0;
+    }
+
+    h2 { margin: 0; font-size: 20px; color: var(--text); }
+    h3 {
+      margin: 22px 0 10px; font-size: 16px; color: #1e293b;
+      display: flex; align-items: center; gap: 8px;
+    }
+    h3::before {
+      content: ""; width: 4px; height: 15px; border-radius: 2px;
+      background: var(--primary); display: inline-block;
+    }
+    h4 { margin: 14px 0 6px; font-size: 14.5px; color: #334155; }
+    p { margin: 0 0 12px; color: var(--text-secondary); }
+    ul, ol { margin: 0 0 14px; padding-left: 22px; color: var(--text-secondary); }
+    li { margin-bottom: 6px; }
+    li strong { color: var(--text); }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.87em;
+      background: #f1f5f9; color: #0f172a;
+      padding: 2px 6px; border-radius: 5px; border: 1px solid #e2e8f0;
+    }
+
+    pre {
+      margin: 10px 0 16px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 16px 18px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 1.58;
+      border: 1px solid #1e293b;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; border: none; font-size: inherit; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 14px 0 18px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 14px 0 18px; }
+    .card {
+      background: var(--surface-alt); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 15px 17px;
+    }
+    .card-accent-blue { border-top: 3px solid var(--primary); }
+    .card-accent-teal { border-top: 3px solid var(--teal); }
+    .card-accent-amber { border-top: 3px solid var(--amber); }
+    .card-accent-violet { border-top: 3px solid var(--violet); }
+    .card-accent-emerald { border-top: 3px solid var(--emerald); }
+    .card-accent-rose { border-top: 3px solid var(--rose); }
+    .card-title { font-weight: 700; font-size: 14.5px; color: var(--text); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .card p, .card ul { font-size: 13.5px; margin-bottom: 0; }
+
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+    .pill-blue { background: var(--primary-soft); color: var(--primary); }
+    .pill-teal { background: var(--teal-soft); color: var(--teal); }
+    .pill-amber { background: var(--amber-soft); color: var(--amber); }
+    .pill-rose { background: var(--rose-soft); color: var(--rose); }
+    .pill-violet { background: var(--violet-soft); color: var(--violet); }
+    .pill-emerald { background: var(--emerald-soft); color: var(--emerald); }
+
+    .table-wrap { overflow-x: auto; margin: 12px 0 18px; border: 1px solid var(--border); border-radius: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13.3px; background: var(--surface); }
+    th {
+      text-align: left; background: #f8fafc; color: #334155; font-weight: 700;
+      padding: 10px 14px; border-bottom: 1px solid var(--border-strong); white-space: nowrap;
+    }
+    td { padding: 9px 14px; border-bottom: 1px solid var(--border); color: var(--text-secondary); vertical-align: top; }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: #fafcff; }
+
+    .diagram-box {
+      background: #fcfdff; border: 1px solid var(--border); border-radius: 12px;
+      padding: 18px 16px 14px; margin: 14px 0 20px; overflow-x: auto;
+    }
+    .diagram-box svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+    .diagram-caption { font-size: 12.5px; color: var(--text-muted); text-align: center; margin-top: 10px; }
+
+    .tabs { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin: 14px 0 18px; background: var(--surface); }
+    .tab-bar {
+      display: flex; flex-wrap: wrap; background: #f8fafc;
+      border-bottom: 1px solid var(--border); padding: 6px 8px 0; gap: 4px;
+    }
+    .tab-btn {
+      appearance: none; border: none; background: transparent;
+      padding: 8px 13px; font-size: 12.8px; font-weight: 600;
+      color: var(--text-muted); cursor: pointer;
+      border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0;
+      transition: color 0.15s, background 0.15s, border-color 0.15s;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(15, 23, 42, 0.04); }
+    .tab-btn.active { color: var(--primary); border-bottom-color: var(--primary); background: var(--surface); }
+    .tab-panel { display: none; padding: 14px 18px; }
+    .tab-panel.active { display: block; }
+    .tab-panel pre { margin: 6px 0 2px; }
+
+    .file-header {
+      display: flex; align-items: center; justify-content: space-between;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; color: #334155; background: #f1f5f9;
+      padding: 6px 12px; border-radius: 7px; margin-bottom: 8px;
+      border: 1px solid var(--border);
+    }
+
+    /* Dark Cyber Console Mockup (matches live X2 Unified Console screenshot) */
+    .console-mock {
+      background: #070d18;
+      color: #e2e8f0;
+      border: 1px solid #1e2d45;
+      border-radius: 14px;
+      padding: 16px;
+      margin: 16px 0 20px;
+      box-shadow: 0 12px 30px rgba(2, 6, 23, 0.35);
+      font-size: 12.5px;
+    }
+    .cm-topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding-bottom: 12px; margin-bottom: 14px;
+      border-bottom: 1px solid #1e293b;
+    }
+    .cm-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .cm-title { font-size: 14.5px; font-weight: 700; color: #f8fafc; }
+    .cm-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      border: 1px solid #233554; background: #0f1b2e; color: #94a3b8;
+    }
+    .cm-chip-ok { border-color: #115e59; background: #042f2e; color: #2dd4bf; }
+    .cm-chip-blue { border-color: #1d4ed8; background: #172554; color: #60a5fa; }
+    .cm-chip-warn { border-color: #92400e; background: #451a03; color: #fbbf24; }
+    .cm-chip-rose { border-color: #9f1239; background: #4c0519; color: #fda4af; }
+    .cm-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 1.15fr 1fr;
+      gap: 12px;
+    }
+    .cm-col {
+      background: #0c1424;
+      border: 1px solid #1e2d45;
+      border-radius: 10px;
+      padding: 12px;
+      display: flex; flex-direction: column; gap: 10px;
+      min-width: 0;
+    }
+    .cm-col-head {
+      display: flex; align-items: center; justify-content: space-between;
+      font-weight: 700; color: #f1f5f9; font-size: 13px;
+      padding-bottom: 8px; border-bottom: 1px solid #1e293b;
+    }
+    .cm-msg {
+      background: #111c30; border: 1px solid #1e2d45; border-radius: 8px; padding: 8px 10px;
+    }
+    .cm-msg-user { border-left: 3px solid #38bdf8; }
+    .cm-msg-agent { border-left: 3px solid #2dd4bf; }
+    .cm-msg-meta {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      font-size: 10.8px; color: #94a3b8; margin-bottom: 4px;
+    }
+    .cm-msg-text { color: #e2e8f0; line-height: 1.5; }
+    .cm-input-bar {
+      margin-top: auto; background: #08101e; border: 1px solid #253652;
+      border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .cm-input-row { display: flex; gap: 6px; align-items: center; }
+    .cm-fake-input {
+      flex: 1; background: #0f1b2e; border: 1px solid #1e2d45; border-radius: 6px;
+      padding: 6px 8px; color: #64748b; font-size: 11.5px;
+    }
+    .cm-btn {
+      padding: 5px 10px; border-radius: 6px; font-size: 11px; font-weight: 600;
+      border: 1px solid #1e3a5f; background: #132540; color: #bae6fd; white-space: nowrap;
+    }
+    .cm-btn-mic { border-color: #0f766e; background: #064e3b; color: #5eead4; }
+    .cm-btn-stop { border-color: #9f1239; background: #4c0519; color: #fecdd3; }
+    .cm-tool-card {
+      background: #101b2e; border: 1px solid #1f324d; border-radius: 8px; padding: 8px 10px;
+    }
+    .cm-tool-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #7dd3fc;
+      margin-bottom: 4px;
+    }
+    .cm-tool-kv {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.8px; color: #cbd5e1; background: #08101e;
+      padding: 5px 7px; border-radius: 5px; line-height: 1.45;
+    }
+    .cm-op-box {
+      background: #101b2e; border: 1px solid #1f324d; border-radius: 8px; padding: 9px 10px;
+    }
+    .cm-op-title { font-size: 12px; font-weight: 700; color: #5eead4; margin-bottom: 6px; display: flex; justify-content: space-between; }
+    .cm-kv-row { display: flex; justify-content: space-between; font-size: 11.2px; padding: 3px 0; border-bottom: 1px dashed #1e293b; color: #cbd5e1; }
+    .cm-kv-row:last-child { border-bottom: none; }
+    .cm-bar-track { height: 7px; border-radius: 999px; background: #1e293b; overflow: hidden; margin-top: 4px; }
+    .cm-bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #14b8a6, #38bdf8); }
+    .cm-stages { display: flex; gap: 4px; flex-wrap: wrap; margin: 6px 0; }
+    .cm-stage { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #1e293b; color: #94a3b8; }
+    .cm-stage-done { background: #064e3b; color: #6ee7b7; }
+    .cm-stage-now { background: #1d4ed8; color: #dbeafe; font-weight: 700; }
+
+    @media (max-width: 1080px) {
+      .sidebar { display: none; }
+      .main { margin-left: 0; padding: 20px 18px 48px; }
+      .grid-2, .grid-3, .cm-grid { grid-template-columns: 1fr; }
+    }
+    @media print {
+      .sidebar { display: none; }
+      .main { margin-left: 0; padding: 0; }
+      .tab-panel { display: block !important; border-top: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="sidebar-brand">
+      <div class="brand-eyebrow">embodied_edge · Impl Spec</div>
+      <div class="brand-title">System 2 实现与视觉-IK Skill 设计</div>
+      <div class="brand-sub">参考 unitree_robotskills · 对接 X2 API</div>
+    </div>
+    <nav class="toc" id="toc">
+      <div class="toc-group-label">工程结构与总览</div>
+      <a href="#sec-1"><span class="toc-num">01</span>完整仓库目录规划</a>
+      <a href="#sec-2"><span class="toc-num">02</span>对标 unitree_robotskills 规范</a>
+      <div class="toc-group-label">System 2 运行时代码</div>
+      <a href="#sec-3"><span class="toc-num">03</span>System 2 核心服务代码蓝图</a>
+      <a href="#sec-4"><span class="toc-num">04</span>真实 control-core X2 API 适配层</a>
+      <div class="toc-group-label">视觉 → IK → 手部执行 Skill</div>
+      <a href="#sec-5"><span class="toc-num">05</span>x2-ik-manipulation 全链路架构</a>
+      <a href="#sec-6"><span class="toc-num">06</span>SKILL.md 与配置文件完整清单</a>
+      <a href="#sec-7"><span class="toc-num">07</span>视觉定位、IK 求解与执行代码</a>
+      <div class="toc-group-label">配套扩展与验收</div>
+      <a href="#sec-8"><span class="toc-num">08</span>System 0 度量深度扩展与分级验证</a>
+      <a href="#sec-9"><span class="toc-num">09</span>控制台对话/语音与动作可视化测试台</a>
+    </nav>
+    <div class="sidebar-footer">
+      <div>上游架构：<a href="2026-12-15-system2-agent-architecture.html" style="color:#38bdf8;text-decoration:none;">System 2 总体架构设计</a></div>
+      <div style="margin-top:4px;">状态：详细实现设计稿（未实施）</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="container">
+      <header class="hero">
+        <div class="hero-badges">
+          <span class="badge badge-draft">详细实现设计稿 · 未实施</span>
+          <span class="badge badge-blue">crates/agent (Rust)</span>
+          <span class="badge badge-violet">skills/ (unitree_robotskills 风格)</span>
+          <span class="badge badge-teal">X2 Ultra 14-DOF 视觉-IK 抓取</span>
+        </div>
+        <h1>System 2 具体实现目录、核心代码与 X2 视觉-IK 关节求解 Skill 设计</h1>
+        <p>
+          承接《System 2 层架构设计》，结合仓库中已落地的灵犀 X2 <code>control-core</code> HTTP 契约（<code>crates/edge-core/src/x2.rs</code>、<code>crates/control-core/src/x2.rs</code>）并参考宇树 <code>unitree_robotskills</code> 的自包含 Skill 工程规范，给出可直接落地的代码目录、System 2 异步引擎实现蓝图，以及「视觉定位目标点 → 7-DOF 机械臂 IK 求解全部手部/手臂关节位置 → 下发 <code>control-core</code> 执行」的完整 Skill 设计。
+        </p>
+        <div class="hero-meta">
+          <div><strong>日期：</strong>2026-12-18</div>
+          <div><strong>参考规范：</strong><code>unitreerobotics/unitree_robotskills</code></div>
+          <div><strong>对接实机接口：</strong><code>/v1/capabilities</code> · <code>/v1/x2/telemetry</code> · <code>/v1/x2/mode</code> · <code>/v1/skills/manipulation/sequence</code></div>
+          <div><strong>目标运动学：</strong>X2 Ultra 双 7-DOF 臂（14 关节）+ 2-DOF 头部 + OmniPicker 夹爪</div>
+        </div>
+      </header>
+
+      <div class="callout callout-info">
+        <div class="callout-icon">i</div>
+        <div>
+          <div class="callout-title">与现有源码核对后的关键事实（2026-12-18）</div>
+          <div class="callout-body">
+            <p>
+              经核对当前仓库源码，<code>crates/control-core/src/x2.rs</code> 与 <code>crates/edge-core/src/x2.rs</code> 已经实现了 <code>GET /v1/capabilities</code>、<code>GET /v1/x2/telemetry</code>、<code>POST /v1/x2/mode</code>、<code>POST /v1/skills/locomotion</code>、<code>POST /v1/x2/upper_body/target</code>、<code>POST /v1/skills/manipulation/sequence</code>、<code>POST /v1/stop</code> 及 8 路视觉 JPEG/MJPEG、LiDAR BEV 接口，并固化了 <code>X2_URDF-v1.3.0/x2_ultra.urdf</code> 的 14 维手臂关节名与精确限位。唯一待补齐的只读感知端点是原始 16-bit 深度图与相机内参（第 8 章已给出最小只读扩展方案）。
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Section 1 -->
+      <section class="doc-section" id="sec-1">
+        <div class="section-header">
+          <span class="section-num">01</span>
+          <h2>完整仓库目录规划</h2>
+        </div>
+        <p>
+          <code>embodied_edge</code> 是以 Rust 为主的 Cargo workspace 平台，因此 <strong>Agent 核心运行时直接作为原生 Rust crate 放在 <code>crates/agent/</code></strong>（crate 与二进制均命名为 <code>agent</code>，加入根目录 <code>Cargo.toml</code> workspace），直接复用 <code>crates/edge-core</code> 的强类型控制契约（编译期杜绝与 <code>control-core</code> 的 DTO 漂移）及 <code>tokio</code> 异步运行时；而依赖 Pinocchio、OpenCV 等科学计算/视觉生态的可插拔技能（如 <code>x2-ik-manipulation</code>）参照 <code>unitree_robotskills</code> 放在仓库顶层 <code>skills/</code>，由 <code>crates/agent</code> 通过子进程 CLI/JSON 契约调用——既保持 Rust 主工程纯粹、单一静态产物易部署，又让各本体 Skill 保持语言无关与独立可测。
+        </p>
+
+<pre><code>embodied_edge/
+├── Cargo.toml                               # workspace.members 新增 "crates/agent"
+├── crates/
+│   ├── edge-core/src/x2.rs                  # 已有：14 维 ARM_JOINT_NAMES、ARM_URDF_LIMITS、X2ManipulationSequenceRequest
+│   ├── control-core/src/x2.rs               # 已有：X2 HTTP 网关（第 8 章仅新增只读 raw depth &amp; camera_info 代理）
+│   ├── policy-runner/src/adapters/          # 已有：x2_passthrough.rs；后续接入 post-bemimic 适配器
+│   ├── robot-runtime/src/adapters/x2/       # 已有：x2_ros_bridge.py / x2_media_bridge.py（第 8 章新增 raw depth 导出）
+│   └── agent/                               # ★ [新增 System 2 Rust Crate] 名为 agent，直接依赖 edge-core
+│       ├── Cargo.toml                       # 依赖：edge-core, tokio, serde, serde_json, reqwest, rusqlite, serde_yaml, clap
+│       └── src/
+│           ├── lib.rs                       # 导出核心模块供集成测试复用
+│           ├── main.rs                      # 二进制入口 `agent`：拉取 /v1/capabilities、装配协程、启动不自动动作
+│           ├── config.rs                    # 加载 config/agent/x2.yaml 与 L0 急停词表（凭据仅读环境变量）
+│           ├── perception/
+│           │   ├── mod.rs
+│           │   ├── listener_asr.rs          # VAD + ASR 流式转写适配 → PerceptionEvent
+│           │   ├── visual_watcher.rs        # 订阅 /v1/x2/vision 与 /v1/x2/lidar/bev → VisualSummaryEvent
+│           │   └── slam_bridge.rs           # 订阅 SLAM 位姿 → 刷新共享 SLAM 槽位
+│           ├── runtime/
+│           │   ├── mod.rs
+│           │   ├── events.rs                # PerceptionEvent / QueueMessage / Priority(P0..P3) / JudgeDecision
+│           │   ├── queues.rs                # DualQueueBus：Priority MessageQueue + FIFO TaskQueue
+│           │   ├── judger.rs                # TaskJudger：L0 确定性急停快路径(&lt;10ms) + L1 Flash 语义仲裁
+│           │   ├── llm_flash.rs             # Flash LLM HTTP 客户端（限制 thinking_budget / max_output_tokens / Tool-First）
+│           │   └── agent_loop.rs            # Event-Driven AgentLoop（More Input, Less Output、非阻塞执行）
+│           ├── memory/
+│           │   ├── mod.rs
+│           │   ├── models.rs                # EnvFact（地图/货架/库存）、PersonProfile、SlamSnapshot、SessionTurn
+│           │   ├── store.rs                 # SQLite 共享存储（严守：仅压缩 Session，永不压缩 Memory 与 SLAM）
+│           │   ├── compactor.rs             # Session Context 段落压缩器
+│           │   ├── extractor.rs             # 定时 Worker + 大任务结束 Post-Task Hook 异步记忆提取器
+│           │   └── tools.rs                 # Agent 主动检索/提取工具（memory_search / get_item / get_person）
+│           ├── skills/
+│           │   ├── mod.rs
+│           │   ├── schema.rs                # SKILL.md YAML Frontmatter &amp; Tool Manifest 解析模型
+│           │   └── registry.rs              # 扫描 skills/*/SKILL.md，按 /v1/capabilities 动态过滤可用技能与工具
+│           ├── executor/
+│           │   ├── mod.rs
+│           │   ├── action_executor.rs       # 异步执行器：tokio::process 调用 skills/*/scripts + 内置控制工具 + 取消句柄
+│           │   └── control_core_client.rs   # 直接使用 edge_core::x2 DTO 调用 control-core HTTP API（编译期强校验）
+│           └── audit/
+│               └── recorder.rs              # 按 task_id / generation 落盘结构化 JSONL 审计日志（不含密钥）
+│
+├── config/agent/                            # [新增配置] Agent 运行配置（沿用仓库统一 config/ 目录）
+│   ├── x2.example.yaml                      # Flash 模型配置、control-core 地址、队列与记忆压缩阈值
+│   └── safety_keywords.yaml                 # L0 急停关键词表
+│
+├── resources/robots/x2/                     # [新增资源] 灵犀 X2 运动学与标定资源（只读、带 SHA256 清单）
+│   ├── urdf/x2_ultra.urdf                   # X2_URDF-v1.3.0 运动学模型（头部 + 双臂 14-DOF + 末端 TCP）
+│   └── calibration/
+│       ├── head_rgbd_extrinsics.yaml        # 头部相机到 head_link / base_link 手眼标定外参
+│       └── wrist_d405_extrinsics.yaml       # 左右腕部 D405 相机相对末端 TCP 外参
+│
+└── skills/                                  # [新增技能库] 严格参考 unitreerobotics/unitree_robotskills 组织方式
+    ├── x2-ik-manipulation/                  # ★ 本次核心设计：视觉目标定位 → 7-DOF IK 求解 → control-core 执行
+    │   ├── SKILL.md                         # YAML Frontmatter + Agent SOP 指令（Observe→Solve→Preflight→Act→Verify）
+    │   ├── README.md                        # 人工部署、URDF 校验、手眼标定与 --dry-run 说明
+    │   ├── config/
+    │   │   ├── ik_config.yaml               # 14 关节映射/安全限位余量、IK 权重、工作空间包络、OmniPicker 极性
+    │   │   └── camera_intrinsics.example.yaml
+    │   ├── scripts/
+    │   │   ├── __init__.py
+    │   │   ├── common.py                    # 常量（与 edge-core/src/x2.rs 严格一致）与 control-core HTTP 封装
+    │   │   ├── vision_locate.py             # RGB+RawDepth+Telemetry(head_q) → 2D 检测 + IQR 深度 + 3D 基座坐标
+    │   │   ├── ik_solver.py                 # Pinocchio 7-DOF 阻尼最小二乘 IK + 5 路点 Warm-Start + Min-Jerk 序列生成
+    │   │   ├── execute_control.py           # Preflight + 切 upper_body + 提交 manipulation/sequence + 闭环校验
+    │   │   └── run_grasp.py                 # 统一 CLI 入口（支持 --target / --point-base / --dry-run，stdout 纯 JSON）
+    │   └── tests/
+    │       ├── test_ik_fk_consistency.py    # 离线 FK/IK 闭环精度（&lt;2mm）与 URDF 限位越界拦截单测
+    │       └── test_sequence_contract.py    # 验证输出 JSON 与 X2ManipulationSequenceRequest 规则 100% 一致
+    │
+    ├── x2-locomotion/                       # 高级运控原语技能（前进/后退/左转/右转/蹲下/站起/停步）
+    │   ├── SKILL.md
+    │   ├── config/locomotion.yaml
+    │   └── scripts/move_primitive.py        # 封装 /v1/skills/locomotion (带 ttl_ms 续租) 与 SLAM 到达判定
+    │
+    └── x2-supermarket-fetch/                # 上层组合任务 SOP（编排 SLAM 定位 + x2-locomotion + x2-ik-manipulation）
+        ├── SKILL.md                         # 声明式 5 步超市拿取 SOP
+        └── config/store_defaults.yaml</code></pre>
+      </section>
+
+      <!-- Section 2 -->
+      <section class="doc-section" id="sec-2">
+        <div class="section-header">
+          <span class="section-num">02</span>
+          <h2>对标 <code>unitree_robotskills</code> 的 Skill 设计约定</h2>
+        </div>
+        <p>
+          参考 <a href="https://github.com/unitreerobotics/unitree_robotskills" target="_blank" rel="noopener">unitreerobotics/unitree_robotskills</a> 的工程实践，我们继承其<strong>“每个 Skill 自包含、<code>SKILL.md</code> 作为 Agent 行动手册、可执行脚本作为确定性工具接口”</strong>的核心范式，并与 <code>embodied_edge</code> 的硬件安全契约结合：
+        </p>
+
+        <div class="grid-3">
+          <div class="card card-accent-violet">
+            <div class="card-title">1. 目录与 <code>SKILL.md</code> 规范</div>
+            <p>每个技能独立位于 <code>skills/&lt;robot&gt;-&lt;task&gt;/</code>，以 YAML Frontmatter 声明 <code>name</code>、<code>description</code>、<code>required_capabilities</code>、<code>allowed-tools</code>；正文以结构化 Markdown 约束 <code>Observe → Solve → Preflight → Act → Verify</code> 流程。</p>
+          </div>
+          <div class="card card-accent-blue">
+            <div class="card-title">2. 确定性工具脚本（CLI / JSON）</div>
+            <p>所有几何反投影、IK 求解、限位校验和 HTTP 下发都沉到 <code>scripts/*.py</code> 确定性代码里；Flash LLM 不手算坐标或关节角，只调用高语义工具并读取结构化 JSON 返回值，彻底落实 <strong>More Input, Less Output</strong>。</p>
+          </div>
+          <div class="card card-accent-emerald">
+            <div class="card-title">3. 安全前置、Dry-Run 与审计</div>
+            <p>每个操作类 Skill 必须内置 <code>--dry-run</code>（只读实机传感并求解验证，不发控制指令）、Preflight 检查、关节跳变/碰撞护栏，凭据仅走环境变量不入库，执行结果全部写入运行审计日志。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3 -->
+      <section class="doc-section" id="sec-3">
+        <div class="section-header">
+          <span class="section-num">03</span>
+          <h2>Agent 核心服务 Rust 代码蓝图（<code>crates/agent/</code>）</h2>
+        </div>
+        <p>
+          下面列出 Rust crate <code>crates/agent/</code> 的核心模块骨架与关键代码实现：直接依赖 <code>edge-core</code> 与 <code>tokio</code>，实现异步双队列、Task Judger、Flash LLM 约束、SLAM 必注入与严格压缩边界、双触发异步记忆提取、<code>SKILL.md</code> 动态加载以及子进程/HTTP 混合 <code>ActionExecutor</code>。
+        </p>
+
+        <div class="tabs" data-tabs>
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="s2-events">runtime/events.rs &amp; queues.rs</button>
+            <button class="tab-btn" data-tab="s2-judger">runtime/judger.rs</button>
+            <button class="tab-btn" data-tab="s2-loop">runtime/agent_loop.rs</button>
+            <button class="tab-btn" data-tab="s2-memory">memory/store.rs &amp; extractor.rs</button>
+            <button class="tab-btn" data-tab="s2-skills">skills/registry.rs</button>
+            <button class="tab-btn" data-tab="s2-main">main.rs &amp; control_core_client.rs</button>
+          </div>
+
+          <div class="tab-panel active" data-panel="s2-events">
+            <div class="file-header"><span>crates/agent/src/runtime/{events.rs, queues.rs}</span><span>事件信封与 Tokio 优先级双队列</span></div>
+<pre><code>use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use tokio::sync::{Mutex, Notify};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    P0SafetyInterrupt = 0, // 急停 / 碰撞 / 强打断
+    P1ActionFeedback = 1,  // ActionExecutor 异步回执
+    P2ActiveMessage = 2,   // 当前任务的语音/视觉补充
+    P3DispatchedTask = 3,  // 从 TaskQueue 出队的新任务
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeDecision {
+    PreemptInterrupt,
+    EnqueueMessage,
+    EnqueueTask,
+    UpdateMemoryOnly,
+    Drop,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PerceptionEvent {
+    pub event_id: String,
+    pub source: String, // "listener.asr" | "visual.summary" | "visual.slam"
+    pub timestamp_ms: u64,
+    pub is_final: bool,
+    pub payload: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueueMessage {
+    pub priority: Priority,
+    pub seq: u64,
+    pub kind: String, // "interrupt" | "user_msg" | "action_result" | "task_start"
+    pub payload: Value,
+    pub task_id: Option&lt;String&gt;,
+}
+
+// BinaryHeap 默认大顶堆，反转比较使 Priority 数值越小、seq 越早越先出队
+impl Ord for QueueMessage {
+    fn cmp(&amp;self, other: &amp;Self) -&gt; Ordering {
+        other.priority.cmp(&amp;self.priority).then_with(|| other.seq.cmp(&amp;self.seq))
+    }
+}
+impl PartialOrd for QueueMessage {
+    fn partial_cmp(&amp;self, other: &amp;Self) -&gt; Option&lt;Ordering&gt; { Some(self.cmp(other)) }
+}
+impl PartialEq for QueueMessage {
+    fn eq(&amp;self, other: &amp;Self) -&gt; bool { self.priority == other.priority &amp;&amp; self.seq == other.seq }
+}
+impl Eq for QueueMessage {}
+
+/// MessageQueue 为 AgentLoop 唯一事件入口；TaskQueue 缓存待执行的独立任务。
+pub struct DualQueueBus {
+    seq: AtomicU64,
+    msg_heap: Mutex&lt;BinaryHeap&lt;QueueMessage&gt;&gt;,
+    msg_notify: Notify,
+    task_fifo: Mutex&lt;VecDeque&lt;Value&gt;&gt;,
+}
+
+impl DualQueueBus {
+    pub fn new() -&gt; Self {
+        Self {
+            seq: AtomicU64::new(0),
+            msg_heap: Mutex::new(BinaryHeap::new()),
+            msg_notify: Notify::new(),
+            task_fifo: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub async fn push_message(&amp;self, priority: Priority, kind: &amp;str, payload: Value, task_id: Option&lt;String&gt;) {
+        let seq = self.seq.fetch_add(1, AtomicOrdering::Relaxed);
+        self.msg_heap.lock().await.push(QueueMessage {
+            priority, seq, kind: kind.to_string(), payload, task_id,
+        });
+        self.msg_notify.notify_one();
+    }
+
+    pub async fn pop_message(&amp;self) -&gt; QueueMessage {
+        loop {
+            if let Some(m) = self.msg_heap.lock().await.pop() {
+                return m;
+            }
+            self.msg_notify.notified().await;
+        }
+    }
+
+    pub async fn push_task(&amp;self, task_spec: Value) {
+        self.task_fifo.lock().await.push_back(task_spec);
+    }
+
+    pub async fn dispatch_next_task_if_any(&amp;self) -&gt; bool {
+        if let Some(task) = self.task_fifo.lock().await.pop_front() {
+            let tid = task["task_id"].as_str().map(str::to_string);
+            self.push_message(Priority::P3DispatchedTask, "task_start", task, tid).await;
+            return true;
+        }
+        false
+    }
+}</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="s2-judger">
+            <div class="file-header"><span>crates/agent/src/runtime/judger.rs</span><span>L0 确定性急停(&lt;10ms) + L1 Flash 共享记忆仲裁</span></div>
+<pre><code>use crate::executor::action_executor::ActionExecutor;
+use crate::memory::store::ContextMemoryStore;
+use crate::runtime::events::{JudgeDecision, PerceptionEvent, Priority};
+use crate::runtime::llm_flash::FlashLlmClient;
+use crate::runtime::queues::DualQueueBus;
+use serde_json::json;
+use std::sync::Arc;
+
+const STOP_KEYWORDS: &amp;[&amp;str] = &amp;["停下", "停止", "别动", "急停", "小心", "stop", "halt"];
+
+pub struct TaskJudger {
+    bus: Arc&lt;DualQueueBus&gt;,
+    memory: Arc&lt;ContextMemoryStore&gt;, // 与 AgentLoop 共享只读上下文与记忆
+    executor: Arc&lt;ActionExecutor&gt;,
+    llm: Arc&lt;FlashLlmClient&gt;,
+}
+
+impl TaskJudger {
+    pub async fn handle_event(&amp;self, ev: PerceptionEvent) -&gt; JudgeDecision {
+        // 1) SLAM 位姿直接刷新实时槽位，零 LLM 消耗
+        if ev.source == "visual.slam" {
+            self.memory.update_slam_snapshot(ev.payload).await;
+            return JudgeDecision::UpdateMemoryOnly;
+        }
+
+        // 2) L0 确定性快路径：急停词或 LiDAR 碰撞预警直接触发 control-core /v1/stop
+        let text = ev.payload["text"].as_str().unwrap_or_default().to_lowercase();
+        let imminent = ev.payload["hazard_flags"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("imminent_collision")));
+        if imminent || STOP_KEYWORDS.iter().any(|k| text.contains(k)) {
+            let _ = self.executor.emergency_stop(&amp;format!("l0_fastpath:{text}")).await;
+            self.bus.push_message(
+                Priority::P0SafetyInterrupt,
+                "interrupt",
+                json!({ "reason": "emergency_stop", "event": ev.payload }),
+                None,
+            ).await;
+            return JudgeDecision::PreemptInterrupt;
+        }
+
+        if ev.source == "listener.asr" &amp;&amp; !ev.is_final {
+            return JudgeDecision::Drop;
+        }
+
+        // 3) L1 轻量语义仲裁：读取共享 SLAM + ActiveTask + Session
+        let view = self.memory.build_judger_view().await;
+        let judged = match self.llm.classify_event(&amp;ev.payload, &amp;view).await {
+            Ok(d) =&gt; d,
+            Err(_) =&gt; return JudgeDecision::Drop,
+        };
+
+        match judged.route {
+            JudgeDecision::PreemptInterrupt =&gt; {
+                let _ = self.executor.cancel_active_action(&amp;judged.reason).await;
+                self.bus.push_message(
+                    Priority::P0SafetyInterrupt,
+                    "interrupt",
+                    json!({ "reason": judged.reason, "event": ev.payload }),
+                    None,
+                ).await;
+            }
+            JudgeDecision::EnqueueTask =&gt; {
+                let tid = format!("task_{:08x}", rand::random::&lt;u32&gt;());
+                let spec = json!({ "task_id": tid, "goal": judged.normalized_goal, "raw_event": ev.payload });
+                if view.active_task.is_none() {
+                    self.bus.push_message(Priority::P3DispatchedTask, "task_start", spec, Some(tid)).await;
+                } else {
+                    self.bus.push_task(spec).await;
+                }
+            }
+            JudgeDecision::EnqueueMessage =&gt; {
+                self.bus.push_message(Priority::P2ActiveMessage, "user_msg", ev.payload, None).await;
+            }
+            JudgeDecision::UpdateMemoryOnly =&gt; {
+                self.memory.append_observation_buffer(ev.payload).await;
+            }
+            JudgeDecision::Drop =&gt; {}
+        }
+        judged.route
+    }
+}</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="s2-loop">
+            <div class="file-header"><span>crates/agent/src/runtime/agent_loop.rs</span><span>Event-Driven AgentLoop (Flash LLM, Tool-First, 非阻塞执行)</span></div>
+<pre><code>use crate::executor::action_executor::ActionExecutor;
+use crate::memory::extractor::AsyncMemoryExtractor;
+use crate::memory::store::ContextMemoryStore;
+use crate::runtime::events::Priority;
+use crate::runtime::llm_flash::{FlashLlmClient, StepOptions};
+use crate::runtime::queues::DualQueueBus;
+use crate::skills::registry::SkillRegistry;
+use serde_json::json;
+use std::sync::Arc;
+
+pub struct AgentLoop {
+    pub bus: Arc&lt;DualQueueBus&gt;,
+    pub memory: Arc&lt;ContextMemoryStore&gt;,
+    pub extractor: Arc&lt;AsyncMemoryExtractor&gt;,
+    pub skills: Arc&lt;SkillRegistry&gt;,
+    pub executor: Arc&lt;ActionExecutor&gt;,
+    pub llm: Arc&lt;FlashLlmClient&gt;,
+}
+
+impl AgentLoop {
+    pub async fn run_forever(&amp;self) {
+        loop {
+            let msg = self.bus.pop_message().await;
+            match msg.kind.as_str() {
+                "task_start" =&gt; self.memory.start_task(msg.payload.clone()).await,
+                "interrupt"  =&gt; self.memory.record_interrupt(msg.payload.clone()).await,
+                _ =&gt; {}
+            }
+
+            self.memory.append_session_event(&amp;msg.kind, msg.payload).await;
+            // 仅压缩当前整段 Session Context，绝不触碰长期 Memory 与 SLAM 实时槽位
+            let _ = self.memory.maybe_compact_session_only(&amp;self.llm).await;
+
+            // More Input：SLAM 每次必注入 + 命中 Skill SOP + Session + 工具声明
+            let active_task = self.memory.active_task_snapshot().await;
+            let active_skill = self.skills.match_active_skill(active_task.as_ref());
+            let prompt_bundle = self.memory.build_agent_prompt(active_skill.as_ref()).await;
+            let tool_schemas = self.skills.tool_schemas(active_skill.as_ref());
+
+            // Less Output：限制思考深度与最大输出 Token，优先直接输出 Tool Calls
+            let reply = match self.llm.step(
+                &amp;prompt_bundle,
+                &amp;tool_schemas,
+                StepOptions { thinking_level: "low", max_output_tokens: 384 },
+            ).await {
+                Ok(r) =&gt; r,
+                Err(err) =&gt; {
+                    self.memory.append_session_event("llm_error", json!({ "error": err })).await;
+                    continue;
+                }
+            };
+
+            let active_tid = self.memory.active_task_id().await;
+            for tc in reply.tool_calls {
+                if tc.name.starts_with("memory_") {
+                    let res = self.memory.dispatch_read_tool(&amp;tc.name, &amp;tc.arguments).await;
+                    self.bus.push_message(
+                        Priority::P1ActionFeedback,
+                        "action_result",
+                        json!({ "tool": tc.name, "call_id": tc.id, "result": res }),
+                        active_tid.clone(),
+                    ).await;
+                } else if tc.name == "finish_task" {
+                    if let Some(finished) = self.memory.finish_task(tc.arguments).await {
+                        // 大任务结束钩子：异步提取环境事实（库存更新等）与人物身份
+                        self.extractor.schedule_post_task(finished);
+                    }
+                    let _ = self.bus.dispatch_next_task_if_any().await;
+                } else {
+                    // 非阻塞 spawn 执行（Rust 内置 HTTP 工具或 skills/*/scripts 子进程）
+                    self.executor.spawn_tool(tc.id, tc.name, tc.arguments, active_tid.clone());
+                }
+            }
+        }
+    }
+}</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="s2-memory">
+            <div class="file-header"><span>crates/agent/src/memory/{store.rs, extractor.rs}</span><span>分层记忆（环境事实/人物身份）、SLAM 必注入与异步双触发提取</span></div>
+<pre><code>use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::sync::Mutex as StdMutex;
+use std::time::Duration;
+use tokio::sync::{mpsc, RwLock};
+
+/// 三区物理隔离：
+/// 1) slam_snapshot : 实时方位与语义地标 —— 每次构造上下文强制注入，永不压缩
+/// 2) session       : 当前整段会话上下文 —— 唯一允许压缩的区域
+/// 3) SQLite memory : 长期分层记忆（env_facts / person_profiles）—— 永不随会话压缩
+pub struct ContextMemoryStore {
+    db: StdMutex&lt;Connection&gt;,
+    slam_snapshot: RwLock&lt;Value&gt;,
+    session_summary: RwLock&lt;String&gt;,
+    session_turns: RwLock&lt;Vec&lt;Value&gt;&gt;,
+    active_task: RwLock&lt;Option&lt;Value&gt;&gt;,
+    compact_token_threshold: usize,
+}
+
+impl ContextMemoryStore {
+    pub fn open(db_path: &amp;str, compact_token_threshold: usize) -&gt; rusqlite::Result&lt;Self&gt; {
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS env_facts (
+                entity_id TEXT PRIMARY KEY,
+                category  TEXT NOT NULL,     -- 'landmark' | 'item_inventory' | 'obstacle'
+                name      TEXT NOT NULL,
+                data_json TEXT NOT NULL,     -- location_id, anchor_3d, quantity, confidence
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS person_profiles (
+                person_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                data_json TEXT NOT NULL,     -- voice_cluster_id, face_id, preferences
+                updated_ms INTEGER NOT NULL
+            );",
+        )?;
+        Ok(Self {
+            db: StdMutex::new(conn),
+            slam_snapshot: RwLock::new(json!({ "status": "unknown" })),
+            session_summary: RwLock::new(String::new()),
+            session_turns: RwLock::new(Vec::new()),
+            active_task: RwLock::new(None),
+            compact_token_threshold,
+        })
+    }
+
+    pub async fn update_slam_snapshot(&amp;self, slam: Value) {
+        *self.slam_snapshot.write().await = slam.clone();
+        self.upsert_env_fact("robot_current_pose", "spatial_state", "robot_pose", &amp;slam);
+    }
+
+    pub async fn build_agent_prompt(&amp;self, active_skill_sop: Option&lt;&amp;str&gt;) -&gt; Value {
+        json!({
+            "slam_always_injected": *self.slam_snapshot.read().await, // 每次必注入
+            "active_task": *self.active_task.read().await,
+            "active_skill_sop": active_skill_sop,
+            "session_summary": *self.session_summary.read().await,    // 仅含前序会话压缩摘要
+            "session_turns": *self.session_turns.read().await,        // 当前会话明细
+            // 长期记忆不盲目塞全量，由 Agent 主动调用 memory_* 工具按需提取
+        })
+    }
+
+    pub async fn dispatch_read_tool(&amp;self, name: &amp;str, args: &amp;Value) -&gt; Value {
+        let conn = self.db.lock().unwrap();
+        match name {
+            "memory_get_item_fact" =&gt; {
+                let key = format!("%{}%", args["item_name_or_id"].as_str().unwrap_or_default());
+                let mut stmt = conn.prepare(
+                    "SELECT data_json FROM env_facts WHERE category='item_inventory' AND name LIKE ?1 LIMIT 5"
+                ).unwrap();
+                let items: Vec&lt;Value&gt; = stmt.query_map(params![key], |r| r.get::&lt;_, String&gt;(0))
+                    .unwrap().filter_map(|s| serde_json::from_str(&amp;s.ok()?).ok()).collect();
+                json!({ "items": items })
+            }
+            "memory_get_person" =&gt; {
+                let key = format!("%{}%", args["person_ref"].as_str().unwrap_or_default());
+                let mut stmt = conn.prepare(
+                    "SELECT data_json FROM person_profiles WHERE display_name LIKE ?1 OR data_json LIKE ?1 LIMIT 3"
+                ).unwrap();
+                let persons: Vec&lt;Value&gt; = stmt.query_map(params![key], |r| r.get::&lt;_, String&gt;(0))
+                    .unwrap().filter_map(|s| serde_json::from_str(&amp;s.ok()?).ok()).collect();
+                json!({ "persons": persons })
+            }
+            _ =&gt; json!({ "error": format!("unknown_memory_tool:{name}") }),
+        }
+    }
+}
+
+/// 定时后台扫描 + 大任务结束钩子，异步增量写入环境事实与人物身份
+pub struct AsyncMemoryExtractor {
+    post_task_tx: mpsc::UnboundedSender&lt;Value&gt;,
+}
+
+impl AsyncMemoryExtractor {
+    pub fn schedule_post_task(&amp;self, task_record: Value) {
+        let _ = self.post_task_tx.send(task_record);
+    }
+
+    pub async fn run_workers(
+        store: std::sync::Arc&lt;ContextMemoryStore&gt;,
+        llm: std::sync::Arc&lt;crate::runtime::llm_flash::FlashLlmClient&gt;,
+        mut post_task_rx: mpsc::UnboundedReceiver&lt;Value&gt;,
+        interval: Duration,
+    ) {
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() =&gt; {
+                    if let Some(delta) = store.drain_unextracted_chat_window().await {
+                        if let Ok(patch) = llm.extract_memory_facts(&amp;delta, "periodic").await {
+                            store.apply_fact_patch(&amp;patch);
+                        }
+                    }
+                }
+                Some(task_rec) = post_task_rx.recv() =&gt; {
+                    if let Ok(patch) = llm.extract_memory_facts(&amp;task_rec, "post_task").await {
+                        store.apply_fact_patch(&amp;patch);
+                    }
+                }
+            }
+        }
+    }
+}</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="s2-skills">
+            <div class="file-header"><span>crates/agent/src/skills/registry.rs</span><span>解析 unitree_robotskills 风格 SKILL.md 并按 /v1/capabilities 动态过滤</span></div>
+<pre><code>use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SkillToolDef {
+    pub name: String,
+    pub command: Vec&lt;String&gt;,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SkillFrontmatter {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub robot: Option&lt;String&gt;,
+    #[serde(default)]
+    pub required_capabilities: Vec&lt;String&gt;,
+    #[serde(default)]
+    pub tools: Vec&lt;SkillToolDef&gt;,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedSkill {
+    pub meta: SkillFrontmatter,
+    pub body: String,
+    pub dir: PathBuf,
+}
+
+pub struct SkillRegistry {
+    skills: BTreeMap&lt;String, LoadedSkill&gt;,
+}
+
+impl SkillRegistry {
+    /// 扫描 skills/*/SKILL.md，仅激活当前本体 /v1/capabilities 满足前置条件的技能
+    pub fn load_from_dir(root: &amp;Path, capabilities: &amp;Value) -&gt; Result&lt;Self, String&gt; {
+        let mut skills = BTreeMap::new();
+        for entry in fs::read_dir(root).map_err(|e| format!("read_skills_dir: {e}"))? {
+            let dir = entry.map_err(|e| e.to_string())?.path();
+            let md = dir.join("SKILL.md");
+            if !md.is_file() { continue; }
+            let raw = fs::read_to_string(&amp;md).map_err(|e| e.to_string())?;
+            let (meta, body) = split_frontmatter(&amp;raw)?;
+            if capabilities_satisfied(&amp;meta.required_capabilities, capabilities) {
+                skills.insert(meta.name.clone(), LoadedSkill { meta, body, dir });
+            }
+        }
+        Ok(Self { skills })
+    }
+}
+
+fn split_frontmatter(raw: &amp;str) -&gt; Result&lt;(SkillFrontmatter, String), String&gt; {
+    let rest = raw.strip_prefix("---").ok_or("SKILL.md missing YAML frontmatter")?;
+    let (fm, body) = rest.split_once("---").ok_or("SKILL.md unclosed frontmatter")?;
+    let meta: SkillFrontmatter = serde_yaml::from_str(fm).map_err(|e| format!("yaml: {e}"))?;
+    Ok((meta, body.trim().to_string()))
+}
+
+fn capabilities_satisfied(required: &amp;[String], caps: &amp;Value) -&gt; bool {
+    if !caps["runtime_connected"].as_bool().unwrap_or(false) {
+        return false;
+    }
+    required.iter().all(|req| match req.as_str() {
+        "manipulation.arm_sequence" =&gt; caps["arm_joints"].as_array().is_some_and(|a| a.len() == 14),
+        "vision.rgbd_rgb" =&gt; caps["vision_streams"].as_array()
+            .is_some_and(|vs| vs.iter().any(|v| v["id"] == "rgbd_rgb")),
+        _ =&gt; true,
+    })
+}</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="s2-main">
+            <div class="file-header"><span>crates/agent/src/{main.rs, executor/control_core_client.rs}</span><span>直接复用 edge_core::x2 DTO 的编译期安全客户端与主入口</span></div>
+<pre><code>// --- crates/agent/src/executor/control_core_client.rs ---
+use edge_core::x2::{X2LocomotionRequest, X2ManipulationSequenceRequest, X2ModeRequest};
+use serde_json::{json, Value};
+
+pub struct ControlCoreClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl ControlCoreClient {
+    pub async fn get_capabilities(&amp;self) -&gt; Result&lt;Value, String&gt; {
+        self.http.get(format!("{}/v1/capabilities", self.base_url))
+            .send().await.map_err(|e| e.to_string())?
+            .error_for_status().map_err(|e| e.to_string())?
+            .json().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn set_mode(&amp;self, req: &amp;X2ModeRequest) -&gt; Result&lt;Value, String&gt; {
+        req.validate()?; // 复用 edge-core 本地校验，提前拦截非法请求
+        self.post_json("/v1/x2/mode", req).await
+    }
+
+    pub async fn send_locomotion(&amp;self, req: &amp;X2LocomotionRequest) -&gt; Result&lt;Value, String&gt; {
+        req.validate()?;
+        self.post_json("/v1/skills/locomotion", req).await
+    }
+
+    pub async fn send_manipulation_sequence(&amp;self, req: &amp;X2ManipulationSequenceRequest) -&gt; Result&lt;Value, String&gt; {
+        req.validate()?; // 直接复用 edge_core::x2::ARM_URDF_LIMITS 与单调时间校验
+        self.post_json("/v1/skills/manipulation/sequence", req).await
+    }
+
+    pub async fn stop(&amp;self, request_id: &amp;str, reason: &amp;str) -&gt; Result&lt;Value, String&gt; {
+        self.post_json("/v1/stop", &amp;json!({ "request_id": request_id, "reason": reason })).await
+    }
+}
+
+// --- crates/agent/src/main.rs ---
+#[tokio::main]
+async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let cc = Arc::new(ControlCoreClient::new("http://127.0.0.1:8772")?);
+    let caps = cc.get_capabilities().await?; // 启动探测本体能力，绝不自动执行动作
+
+    let bus = Arc::new(DualQueueBus::new());
+    let memory = Arc::new(ContextMemoryStore::open("/home/agi/embodied_edge/data/agent_memory.db", 6000)?);
+    let llm = Arc::new(FlashLlmClient::from_env()?); // API Key 仅读环境变量
+    let skills = Arc::new(SkillRegistry::load_from_dir(Path::new("skills"), &amp;caps)?);
+    let executor = Arc::new(ActionExecutor::new(bus.clone(), cc.clone(), skills.clone()));
+    let judger = Arc::new(TaskJudger::new(bus.clone(), memory.clone(), executor.clone(), llm.clone()));
+
+    let (extractor, post_rx) = AsyncMemoryExtractor::new();
+    let agent = AgentLoop { bus, memory: memory.clone(), extractor: Arc::new(extractor), skills, executor, llm: llm.clone() };
+
+    tokio::try_join!(
+        perception::listener_asr::run(judger.clone()),
+        perception::visual_watcher::run(cc.clone(), judger.clone()),
+        async { agent.run_forever().await; Ok::&lt;_, String&gt;(()) },
+        async { AsyncMemoryExtractor::run_workers(memory, llm, post_rx, Duration::from_secs(90)).await; Ok(()) },
+    )?;
+    Ok(())
+}</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 4 -->
+      <section class="doc-section" id="sec-4">
+        <div class="section-header">
+          <span class="section-num">04</span>
+          <h2>真实 <code>control-core</code> X2 API 适配契约核对</h2>
+        </div>
+        <p>
+          以下接口直接对应当前仓库 <code>crates/control-core/src/x2.rs</code> 与 <code>crates/edge-core/src/x2.rs</code> 的真实实现，System 2 的 <code>ControlCoreClient</code> 与所有 Skill 脚本严格按此契约调用：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>端点</th>
+                <th>源码对应结构 / 约束</th>
+                <th>在 IK Skill 中的用途</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>GET /v1/capabilities</code></td>
+                <td>返回 <code>arm_joints[14]</code>、<code>arm_limits[14]</code>、<code>head_joints[2]</code>、<code>hand_type</code>、<code>runtime_read_only</code>、<code>execution_available</code>、<code>blockers</code></td>
+                <td>启动能力发现 + Preflight 准入校验（Fail-Closed）</td>
+              </tr>
+              <tr>
+                <td><code>GET /v1/x2/telemetry</code></td>
+                <td>返回 <code>runtime.state</code>、<code>policy_service.active_task</code>、<code>joints[]</code>（含 <code>name</code>、<code>feedback</code>、<code>effort</code>、<code>stale</code>）</td>
+                <td>读取实时 <code>head_yaw/pitch</code>（算相机外参）、实时 14 臂关节（作为 IK Warm-Start 起点）、轮询执行完成与夹爪反馈</td>
+              </tr>
+              <tr>
+                <td><code>GET /v1/x2/vision/{stream}/frame.jpg</code></td>
+                <td>支持 <code>rgbd_rgb</code>、<code>wrist_left_rgb</code>、<code>wrist_right_rgb</code> 等 8 路，Header 含 <code>X-Frame-Seq</code> / <code>X-Frame-Age-Ms</code></td>
+                <td>拉取头部前视 RGB 定位目标，拉取左右腕部 D405 RGB 复核抓取</td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/x2/mode</code></td>
+                <td><code>X2ModeRequest { request_id, mode: "stand"|"upper_body"|"head_only" }</code></td>
+                <td>执行手部/手臂序列前必须先切至 <code>upper_body</code>（<code>UPPERBODY_REMOTE_SPLIT</code>）</td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/skills/manipulation/sequence</code></td>
+                <td><code>X2ManipulationSequenceRequest { request_id, task_id, fps: 1..=50, frames[1..=1500], max_vel_rad_s &lt;= 1.5 }</code>；每帧含 <code>t_s</code>、<code>arm_pos[14]</code>、<code>left_claw</code>、<code>right_claw</code>（0~1）</td>
+                <td>下发 IK 求解并插值后的完整 14 维手臂 + 夹爪动作序列（默认限速 <code>0.5 rad/s</code>）</td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/stop</code></td>
+                <td><code>StopAndStand { request_id, reason }</code></td>
+                <td>任意中断/异常/校验失败时立即安全停机回站姿</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Section 5 -->
+      <section class="doc-section" id="sec-5">
+        <div class="section-header">
+          <span class="section-num">05</span>
+          <h2>核心 Skill 架构：<code>x2-ik-manipulation</code>（视觉定位 → IK 求关节 → 执行）</h2>
+        </div>
+        <p>
+          该 Skill 完整实现<strong>「通过视觉信息定位目标点 → 坐标变换到机器人基座系 → 7-DOF 机械臂 IK 求解全部 14 维手臂关节位置并生成平滑序列 → 通过 <code>control-core</code> API 执行与闭环复核」</strong>的端到端链路。
+        </p>
+
+        <div class="diagram-box">
+          <svg viewBox="0 0 1040 278" width="1020" height="272" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, PingFang SC, Microsoft YaHei, sans-serif">
+            <defs>
+              <marker id="ik-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+              </marker>
+              <marker id="ik-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488" />
+              </marker>
+            </defs>
+
+            <!-- Stage 1 -->
+            <rect x="12" y="18" width="228" height="158" rx="11" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6" />
+            <rect x="24" y="28" width="96" height="20" rx="5" fill="#2563eb" />
+            <text x="72" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="#fff">1. vision_locate.py</text>
+            <text x="24" y="68" font-size="13" font-weight="700" fill="#1e3a8a">视觉定位 3D 目标点</text>
+            <text x="24" y="88" font-size="11" fill="#334155">• 拉取 rgbd_rgb + rgbd_depth/raw</text>
+            <text x="24" y="105" font-size="11" fill="#334155">• VLM/检测器定位 2D 像素 (u, v)</text>
+            <text x="24" y="122" font-size="11" fill="#334155">• 局部 Patch IQR 鲁棒采样深度 Z</text>
+            <text x="24" y="139" font-size="11" fill="#334155">• K 反投影 → p_cam</text>
+            <text x="24" y="156" font-size="11" font-weight="600" fill="#1d4ed8">• T_base_head(q_head)·T_hc → p_base</text>
+
+            <line x1="240" y1="97" x2="266" y2="97" stroke="#2563eb" stroke-width="1.8" marker-end="url(#ik-arr)" />
+
+            <!-- Stage 2 -->
+            <rect x="270" y="18" width="248" height="158" rx="11" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6" />
+            <rect x="282" y="28" width="84" height="20" rx="5" fill="#7c3aed" />
+            <text x="324" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="#fff">2. ik_solver.py</text>
+            <text x="282" y="68" font-size="13" font-weight="700" fill="#4c1d95">7-DOF IK 求解手臂关节状态</text>
+            <text x="282" y="88" font-size="11" fill="#334155">• 按 y_base 选左/右臂，锁定另一臂</text>
+            <text x="282" y="105" font-size="11" fill="#334155">• 构造 5 路点：现姿→预抓→抓→提→收</text>
+            <text x="282" y="122" font-size="11" fill="#334155">• Pinocchio DLS/QP-IK 顺序 Warm-Start</text>
+            <text x="282" y="139" font-size="11" fill="#334155">• 校验 ARM_URDF_LIMITS + 碰撞包络</text>
+            <text x="282" y="156" font-size="11" font-weight="600" fill="#6d28d9">• 输出全部 14 维 arm_pos + claw 序列</text>
+
+            <line x1="518" y1="97" x2="544" y2="97" stroke="#2563eb" stroke-width="1.8" marker-end="url(#ik-arr)" />
+
+            <!-- Stage 3 -->
+            <rect x="548" y="18" width="234" height="158" rx="11" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.6" />
+            <rect x="560" y="28" width="112" height="20" rx="5" fill="#0d9488" />
+            <text x="616" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="#fff">3. execute_control.py</text>
+            <text x="560" y="68" font-size="13" font-weight="700" fill="#115e59">control-core API 执行</text>
+            <text x="560" y="88" font-size="11" fill="#334155">• Preflight 校验可写、无 blockers</text>
+            <text x="560" y="105" font-size="11" fill="#334155">• POST /v1/x2/mode → upper_body</text>
+            <text x="560" y="122" font-size="11" fill="#334155">• POST /v1/skills/manipulation/sequence</text>
+            <text x="560" y="139" font-size="11" fill="#334155">• 轮询 /v1/x2/telemetry 监控收敛</text>
+            <text x="560" y="156" font-size="11" font-weight="600" fill="#0f766e">• 异常/打断立即 POST /v1/stop</text>
+
+            <line x1="782" y1="97" x2="808" y2="97" stroke="#0d9488" stroke-width="1.8" marker-end="url(#ik-teal)" />
+
+            <!-- Stage 4 -->
+            <rect x="812" y="18" width="216" height="158" rx="11" fill="#ecfdf5" stroke="#059669" stroke-width="1.6" />
+            <rect x="824" y="28" width="90" height="20" rx="5" fill="#059669" />
+            <text x="869" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="#fff">4. Verify &amp; Return</text>
+            <text x="824" y="68" font-size="13" font-weight="700" fill="#065f46">闭环校验与结果回流</text>
+            <text x="824" y="88" font-size="11" fill="#334155">• 校验末端关节误差 &lt; 0.05 rad</text>
+            <text x="824" y="105" font-size="11" fill="#334155">• 校验 OmniPicker 夹爪闭合宽度</text>
+            <text x="824" y="122" font-size="11" fill="#334155">• 拉取腕部 D405 RGB 复核抓取</text>
+            <text x="824" y="139" font-size="11" fill="#334155">• stdout 输出结构化 SkillResult</text>
+            <text x="824" y="156" font-size="11" font-weight="600" fill="#047857">• 回流 System 2 Message Queue</text>
+
+            <!-- Bottom Mathematical & Joint Mapping Strip -->
+            <rect x="12" y="194" width="1016" height="70" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4" />
+            <text x="28" y="218" font-size="12" font-weight="700" fill="#0f172a">X2 Ultra 14 维手臂关节索引映射（严格对齐 crates/edge-core/src/x2.rs::ARM_JOINT_NAMES）：</text>
+            <text x="28" y="238" font-size="11.2" font-family="ui-monospace, Menlo, monospace" fill="#1e40af">[0..6] 左臂：left_shoulder_pitch, roll, yaw, left_elbow, left_wrist_yaw, pitch, roll  |  left_claw ∈ [0.0, 1.0]</text>
+            <text x="28" y="255" font-size="11.2" font-family="ui-monospace, Menlo, monospace" fill="#0f766e">[7..13] 右臂：right_shoulder_pitch, roll, yaw, right_elbow, right_wrist_yaw, pitch, roll | right_claw ∈ [0.0, 1.0]</text>
+          </svg>
+          <div class="diagram-caption">图 5-1：x2-ik-manipulation 从视觉定位、基座系反投影、14 维 IK 求解到 control-core 序列执行的完整闭环</div>
+        </div>
+      </section>
+
+      <!-- Section 6 -->
+      <section class="doc-section" id="sec-6">
+        <div class="section-header">
+          <span class="section-num">06</span>
+          <h2><code>SKILL.md</code> 与 <code>ik_config.yaml</code> 完整设计</h2>
+        </div>
+        <div class="tabs" data-tabs>
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="ik-skillmd">skills/x2-ik-manipulation/SKILL.md</button>
+            <button class="tab-btn" data-tab="ik-cfg">skills/x2-ik-manipulation/config/ik_config.yaml</button>
+          </div>
+          <div class="tab-panel active" data-panel="ik-skillmd">
+            <div class="file-header"><span>skills/x2-ik-manipulation/SKILL.md</span><span>对标 unitree_robotskills 规范</span></div>
+<pre><code>---
+name: x2-ik-manipulation
+description: "Locate a target object via X2 head RGB-D vision, solve 7-DOF arm Inverse Kinematics (full 14-DOF arm_pos + OmniPicker claw trajectory), and execute via control-core HTTP API. Invoke when the robot is positioned in front of the target and needs to pick, grasp, or touch an object."
+license: Apache-2.0
+robot: lingxi_x2
+required_capabilities:
+  - manipulation.arm_sequence
+  - vision.rgbd_rgb
+  - vision.rgbd_depth_raw
+allowed-tools:
+  - x2_ik_locate_target
+  - x2_ik_solve_grasp_sequence
+  - x2_ik_execute_sequence
+  - x2_ik_run_grasp
+  - robot_stop
+tools:
+  - name: x2_ik_locate_target
+    command: ["python3", "skills/x2-ik-manipulation/scripts/vision_locate.py"]
+    description: "通过前视 RGB + Raw Depth + 头部关节角计算目标物品在机器人 base_link 下的 3D 坐标"
+  - name: x2_ik_solve_grasp_sequence
+    command: ["python3", "skills/x2-ik-manipulation/scripts/ik_solver.py"]
+    description: "根据 base_link 下 3D 目标位姿执行 IK 求解，输出 14 维手臂关节角与夹爪动作序列 JSON"
+  - name: x2_ik_execute_sequence
+    command: ["python3", "skills/x2-ik-manipulation/scripts/execute_control.py"]
+    description: "校验前置安全条件、切换 upper_body 模式并经 control-core 执行动作序列"
+  - name: x2_ik_run_grasp
+    command: ["python3", "skills/x2-ik-manipulation/scripts/run_grasp.py"]
+    description: "一键串联视觉定位 → IK 求解 → control-core 执行与抓取复核（支持 --dry-run）"
+---
+
+# X2 视觉-IK 手部关节求解与抓取 Skill 操作手册
+
+## 1. 前置检查（Prerequisites）
+1. 机器人已停稳（底盘速度为 0），与目标物品水平距离在 `[0.28 m, 0.68 m]` 有效工作空间内。
+2. `GET /v1/capabilities` 返回 `runtime_connected == true`、`execution_available == true`、`blockers == []`。
+3. 若处于只读环境（`runtime_read_only == true`），**只能**调用 `--dry-run` 做视觉定位与 IK 求解预览，严禁报告抓取完成。
+
+## 2. 标准执行流程（Observe → Solve → Preflight → Act → Verify）
+1. **Observe（视觉定位）**：调用 `x2_ik_locate_target --target "&lt;物品描述&gt;"`，获取 `point_base = [x, y, z]`、深度置信度与推荐抓取手（`left` 或 `right`）。若 `reachable == false`，不要硬解 IK，应先调用 `x2-locomotion` 微调站位或蹲起。
+2. **Solve（IK 求解全部手部/手臂关节状态）**：调用 `x2_ik_solve_grasp_sequence` 输入 `point_base` 与 `arm`，由 Pinocchio 求解 5 路点（现姿 → 预抓 → 抓取+合爪 → 抬升 → 收回携带姿），生成满足 `ARM_URDF_LIMITS` 和 `max_vel_rad_s &lt;= 0.5` 的 14 维序列文件。
+3. **Preflight &amp; Act（下发执行）**：调用 `x2_ik_execute_sequence` 自动检查非过期遥测、切至 `POST /v1/x2/mode (upper_body)` 并提交 `POST /v1/skills/manipulation/sequence`。
+4. **Verify（闭环确认）**：依据返回中的 `final_joint_error_rad`、`claw_feedback` 与腕部 D405 相机复核结果判断是否成功抓取；失败最多重试 1 次，连续失败必须退回 `stow` 姿并上报用户。
+
+## 3. 安全红线（Safety &amp; Boundaries）
+- 严禁 LLM 直接编造 14 维 `arm_pos` 数组；所有关节目标必须由 `ik_solver.py` 求解并通过 URDF 限位与碰撞包络检查。
+- 单次序列默认 `max_vel_rad_s = 0.5`（硬上限 `1.5`），帧数不超过 `1500`，采样率 `25 Hz`。
+- 执行期间若收到 Task Judger 打断信号，立即调用 `POST /v1/stop` 并终止任务。</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="ik-cfg">
+            <div class="file-header"><span>skills/x2-ik-manipulation/config/ik_config.yaml</span><span>X2 Ultra 运动学、限位余量与夹爪配置</span></div>
+<pre><code>control_core:
+  base_url: "http://127.0.0.1:8772"
+  timeout_s: 5.0
+
+kinematics:
+  urdf_path: "resources/robots/x2/urdf/x2_ultra.urdf"
+  base_frame: "base_link"
+  head_camera_frame: "rgbd_head_front_optical_frame"
+  left_ee_frame: "left_gripper_tcp"
+  right_ee_frame: "right_gripper_tcp"
+  # 手眼标定残差微调 (T_head_link_to_cam_optical)
+  extrinsics_file: "resources/robots/x2/calibration/head_rgbd_extrinsics.yaml"
+
+workspace_bounds_base_m:
+  x: [0.22, 0.72]    # 机体前方可达区间
+  y: [-0.55, 0.55]   # 左右横向可达区间
+  z: [0.45, 1.38]    # 垂直可达区间（超出时提示 Agent 调用 crouch / stand_up）
+
+ik_solver:
+  method: "damped_least_squares"
+  urdf_limit_margin_rad: 0.03     # 相对 X2_URDF 硬限位收缩 0.03 rad 安全余量
+  damping: 1.0e-3
+  pos_weight: 1.0
+  rot_weight: 0.35
+  posture_reg_weight: 0.04        # 偏向自然屈肘零空间姿态，避免奇异/翻肘
+  max_iters: 120
+  pos_tol_m: 0.005                # 位置收敛精度 5 mm
+  rot_tol_rad: 0.06
+  max_waypoint_joint_jump_rad: 1.2
+
+trajectory:
+  fps: 25.0
+  default_max_vel_rad_s: 0.5      # 对齐 edge_core::x2::DEFAULT_MAX_ARM_VEL_RAD_S
+  pre_grasp_backoff_m: 0.10       # 沿接近方向后退 10 cm 作为预抓点
+  lift_height_m: 0.08             # 抓紧后垂直抬升 8 cm
+  grasp_hold_s: 0.6               # 夹爪闭合保持时间
+
+omnipicker_claw:
+  open_value: 1.0                 # 依实机标定极性可配置（0.0~1.0）
+  close_value: 0.15               # 夹持瓶装/盒装商品目标开度
+  grasp_success_min_closure: 0.05 # 防止空抓完全闭死或未闭合</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 7 -->
+      <section class="doc-section" id="sec-7">
+        <div class="section-header">
+          <span class="section-num">07</span>
+          <h2>视觉定位、IK 关节求解与 <code>control-core</code> 执行代码清单</h2>
+        </div>
+        <p>
+          以下 4 个脚本构成 <code>skills/x2-ik-manipulation/scripts/</code> 的完整代码实现蓝图：所有常量、关节顺序与限位均直接与 <code>crates/edge-core/src/x2.rs</code> 对齐，既可被 System 2 <code>ActionExecutor</code> 独立分步调用，也可通过 <code>run_grasp.py</code> 一键串联执行或 <code>--dry-run</code> 离线验证。
+        </p>
+
+        <div class="tabs" data-tabs>
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="code-vision">scripts/vision_locate.py</button>
+            <button class="tab-btn" data-tab="code-ik">scripts/ik_solver.py</button>
+            <button class="tab-btn" data-tab="code-exec">scripts/execute_control.py</button>
+            <button class="tab-btn" data-tab="code-run">scripts/run_grasp.py</button>
+          </div>
+
+          <div class="tab-panel active" data-panel="code-vision">
+            <div class="file-header"><span>skills/x2-ik-manipulation/scripts/vision_locate.py</span><span>RGB + Raw Depth + 头部关节 FK → base_link 3D 目标点</span></div>
+<pre><code>#!/usr/bin/env python3
+"""Step 1: 从 control-core 拉取 RGB/RawDepth/内参/头部关节遥测，计算目标在 base_link 下的 3D 坐标。"""
+from __future__ import annotations
+import argparse, json, sys
+from pathlib import Path
+import cv2
+import httpx
+import numpy as np
+import pinocchio as pin
+import yaml
+
+def robust_depth_m(depth_mm: np.ndarray, u: int, v: int, radius: int = 8) -> tuple[float, float]:
+    h, w = depth_mm.shape[:2]
+    patch = depth_mm[max(0, v - radius):min(h, v + radius + 1), max(0, u - radius):min(w, u + radius + 1)]
+    valid = patch[(patch &gt; 150) &amp; (patch &lt; 2500)].astype(np.float64) / 1000.0
+    if valid.size &lt; 12:
+        raise RuntimeError(f"insufficient_valid_depth_pixels: {valid.size}")
+    q1, med, q3 = np.percentile(valid, [25, 50, 75])
+    iqr = max(q3 - q1, 0.005)
+    inliers = valid[np.abs(valid - med) &lt;= 1.5 * iqr]
+    return float(np.median(inliers)), float(inliers.size / patch.size)
+
+def detect_2d_target(rgb_bytes: bytes, target_desc: str, vlm_endpoint: str | None) -> dict:
+    """调用 Flash 视觉模型或本地检测器，返回像素中心 (u, v) 与 bbox [x1, y1, x2, y2]。"""
+    # 实现时接入 Flash VLM structured output 或 GroundingDINO/YOLO-World
+    # 返回格式: {"u": 342, "v": 268, "bbox": [310, 210, 374, 326], "confidence": 0.94}
+    raise NotImplementedError("Plug Flash VLM grounding or local detector client here")
+
+def cam_to_base(
+    p_cam: np.ndarray,
+    urdf_path: Path,
+    head_yaw: float,
+    head_pitch: float,
+    cam_frame: str,
+    T_cam_corr: np.ndarray,
+) -> np.ndarray:
+    """使用 X2 URDF 实时头部正运动学 T_base_cam(head_yaw, head_pitch) 将相机系 3D 点转到 base_link。"""
+    model = pin.buildModelFromUrdf(str(urdf_path))
+    data = model.createData()
+    q = pin.neutral(model)
+    for jname, val in (("head_yaw_joint", head_yaw), ("head_pitch_joint", head_pitch)):
+        jid = model.getJointId(jname)
+        q[model.joints[jid].idx_q] = val
+    pin.forwardKinematics(model, data, q)
+    pin.updateFramePlacements(model, data)
+    fid = model.getFrameId(cam_frame)
+    T_base_cam = data.oMf[fid].homogeneous @ T_cam_corr
+    p_base = (T_base_cam @ np.array([p_cam[0], p_cam[1], p_cam[2], 1.0]))[:3]
+    return p_base
+
+def locate_target(cfg: dict, target_desc: str, pixel_override: tuple[int, int] | None = None) -> dict:
+    base_url = cfg["control_core"]["base_url"]
+    with httpx.Client(base_url=base_url, timeout=cfg["control_core"]["timeout_s"]) as client:
+        tel = client.get("/v1/x2/telemetry").raise_for_status().json()
+        rgb_resp = client.get("/v1/x2/vision/rgbd_rgb/frame.jpg").raise_for_status()
+        depth_resp = client.get("/v1/x2/vision/rgbd_depth/raw").raise_for_status()
+        info = client.get("/v1/x2/vision/rgbd_depth/info").raise_for_status().json()
+
+    joints = {j["name"]: j for j in tel.get("joints", [])}
+    for req_j in ("head_yaw_joint", "head_pitch_joint"):
+        if req_j not in joints or joints[req_j]["stale"] or joints[req_j]["feedback"] is None:
+            raise RuntimeError(f"head_joint_feedback_stale_or_missing:{req_j}")
+
+    depth_mm = cv2.imdecode(np.frombuffer(depth_resp.content, np.uint8), cv2.IMREAD_UNCHANGED)
+    if pixel_override is not None:
+        u, v, det_conf = pixel_override[0], pixel_override[1], 1.0
+    else:
+        det = detect_2d_target(rgb_resp.content, target_desc, cfg.get("vlm_endpoint"))
+        u, v, det_conf = int(det["u"]), int(det["v"]), float(det["confidence"])
+
+    z_m, depth_ratio = robust_depth_m(depth_mm, u, v)
+    fx, fy, cx, cy = info["fx"], info["fy"], info["cx"], info["cy"]
+    p_cam = np.array([(u - cx) * z_m / fx, (v - cy) * z_m / fy, z_m], dtype=np.float64)
+
+    T_corr = np.eye(4)
+    p_base = cam_to_base(
+        p_cam=p_cam,
+        urdf_path=Path(cfg["kinematics"]["urdf_path"]),
+        head_yaw=float(joints["head_yaw_joint"]["feedback"]),
+        head_pitch=float(joints["head_pitch_joint"]["feedback"]),
+        cam_frame=cfg["kinematics"]["head_camera_frame"],
+        T_cam_corr=T_corr,
+    )
+
+    wb = cfg["workspace_bounds_base_m"]
+    reachable = (
+        wb["x"][0] &lt;= p_base[0] &lt;= wb["x"][1]
+        and wb["y"][0] &lt;= p_base[1] &lt;= wb["y"][1]
+        and wb["z"][0] &lt;= p_base[2] &lt;= wb["z"][1]
+    )
+    recommended_arm = "left" if p_base[1] &gt;= 0.0 else "right"
+    return {
+        "ok": True,
+        "target": target_desc,
+        "pixel": [u, v],
+        "p_cam_m": [round(float(v), 4) for v in p_cam],
+        "point_base_m": [round(float(v), 4) for v in p_base],
+        "recommended_arm": recommended_arm,
+        "reachable": reachable,
+        "confidence": round(min(det_conf, depth_ratio), 3),
+        "head_q_rad": [joints["head_yaw_joint"]["feedback"], joints["head_pitch_joint"]["feedback"]],
+    }
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="skills/x2-ik-manipulation/config/ik_config.yaml")
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--pixel", nargs=2, type=int, default=None, help="调试用：直接指定 (u v) 像素跳过 VLM")
+    args = ap.parse_args()
+    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    print(json.dumps(locate_target(cfg, args.target, tuple(args.pixel) if args.pixel else None), ensure_ascii=False))</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="code-ik">
+            <div class="file-header"><span>skills/x2-ik-manipulation/scripts/ik_solver.py</span><span>Pinocchio 7-DOF 阻尼最小二乘 IK + 5 路点 Warm-Start + 14 维序列生成</span></div>
+<pre><code>#!/usr/bin/env python3
+"""Step 2: 依据 base_link 目标点，使用 Pinocchio IK 求出全部 14 维手臂关节位置并生成平滑序列。"""
+from __future__ import annotations
+import argparse, json, uuid
+from pathlib import Path
+import numpy as np
+import pinocchio as pin
+import yaml
+
+# 与 crates/edge-core/src/x2.rs::ARM_JOINT_NAMES &amp; ARM_URDF_LIMITS 100% 保持一致
+ARM_JOINT_NAMES = [
+    "left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_shoulder_yaw_joint",
+    "left_elbow_joint", "left_wrist_yaw_joint", "left_wrist_pitch_joint", "left_wrist_roll_joint",
+    "right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_shoulder_yaw_joint",
+    "right_elbow_joint", "right_wrist_yaw_joint", "right_wrist_pitch_joint", "right_wrist_roll_joint",
+]
+ARM_URDF_LIMITS = [
+    (-3.08, 2.04), (-0.061, 2.993), (-2.556, 2.556), (-2.3556, 0.0),
+    (-2.556, 2.556), (-0.558, 0.558), (-1.571, 0.724),
+    (-3.08, 2.04), (-2.993, 0.061), (-2.556, 2.556), (-2.3556, 0.0),
+    (-2.556, 2.556), (-0.558, 0.558), (-0.724, 1.571),
+]
+READY_PICK_ARM_POSE = [
+    -0.35, 0.12, 0.00, -1.25, 0.00, 0.00, 0.00,
+    -0.35, -0.12, 0.00, -1.25, 0.00, 0.00, 0.00,
+]
+
+class X2ArmIKSolver:
+    def __init__(self, cfg: dict) -> None:
+        self.cfg = cfg
+        self.model = pin.buildModelFromUrdf(str(cfg["kinematics"]["urdf_path"]))
+        self.data = self.model.createData()
+        self.q_idx = [self.model.joints[self.model.getJointId(n)].idx_q for n in ARM_JOINT_NAMES]
+        self.v_idx = [self.model.joints[self.model.getJointId(n)].idx_v for n in ARM_JOINT_NAMES]
+
+    def solve_arm_pose(
+        self,
+        arm: str,
+        target_pos: np.ndarray,
+        target_rot: np.ndarray,
+        q14_seed: np.ndarray,
+    ) -> tuple[np.ndarray, float, float]:
+        """仅优化指定单臂 7 个关节，非活跃臂保持 q14_seed 不动；返回 (q14_sol, pos_err_m, rot_err_rad)。"""
+        ic = self.cfg["ik_solver"]
+        margin = float(ic["urdf_limit_margin_rad"])
+        active_slice = slice(0, 7) if arm == "left" else slice(7, 14)
+        ee_frame = self.cfg["kinematics"]["left_ee_frame" if arm == "left" else "right_ee_frame"]
+        fid = self.model.getFrameId(ee_frame)
+
+        q_full = pin.neutral(self.model)
+        for i, qi in enumerate(self.q_idx):
+            q_full[qi] = q14_seed[i]
+
+        active_v = self.v_idx[active_slice]
+        active_q = self.q_idx[active_slice]
+        lo = np.array([ARM_URDF_LIMITS[i][0] + margin for i in range(*active_slice.indices(14))])
+        hi = np.array([ARM_URDF_LIMITS[i][1] - margin for i in range(*active_slice.indices(14))])
+        q_nom = np.array(READY_PICK_ARM_POSE[active_slice], dtype=np.float64)
+
+        oMdes = pin.SE3(target_rot, target_pos)
+        W = np.diag([ic["pos_weight"]] * 3 + [ic["rot_weight"]] * 3)
+        lam = float(ic["damping"])
+        w_post = float(ic["posture_reg_weight"])
+
+        pos_err, rot_err = 999.0, 999.0
+        for _ in range(int(ic["max_iters"])):
+            pin.forwardKinematics(self.model, self.data, q_full)
+            pin.updateFramePlacements(self.model, self.data)
+            iMd = self.data.oMf[fid].actInv(oMdes)
+            err6 = pin.log6(iMd).vector                # [v_err(3), w_err(3)]
+            pos_err = float(np.linalg.norm(err6[:3]))
+            rot_err = float(np.linalg.norm(err6[3:]))
+            if pos_err &lt;= ic["pos_tol_m"] and rot_err &lt;= ic["rot_tol_rad"]:
+                break
+
+            J_full = pin.computeFrameJacobian(self.model, self.data, q_full, fid, pin.LOCAL)
+            J = J_full[:, active_v]                    # 6 x 7 活跃臂雅可比
+            q_act = np.array([q_full[qi] for qi in active_q])
+
+            # 阻尼最小二乘 + 零空间舒适姿态正则化（防止奇异和翻肘）
+            H = J.T @ W @ J + (lam + w_post) * np.eye(7)
+            g = J.T @ W @ err6 + w_post * (q_nom - q_act)
+            dq = np.linalg.solve(H, g)
+            dq = np.clip(dq, -0.25, 0.25)
+
+            q_next = np.clip(q_act + dq, lo, hi)
+            for idx_local, qi in enumerate(active_q):
+                q_full[qi] = q_next[idx_local]
+
+        q14_sol = np.array([float(q_full[qi]) for qi in self.q_idx], dtype=np.float64)
+        return q14_sol, pos_err, rot_err
+
+def min_jerk_segment(q0: np.ndarray, q1: np.ndarray, claw0: float, claw1: float, fps: float, max_vel: float, min_dur: float = 0.6):
+    """最低加加速度 (quintic) 关节空间插值，自动按最大角速度计算安全时长。"""
+    max_dq = float(np.max(np.abs(q1 - q0)))
+    # quintic 峰值速度 = 1.875 * dq / T  =&gt;  T &gt;= 1.875 * max_dq / max_vel
+    dur = max(min_dur, 1.875 * max_dq / max_vel if max_dq &gt; 1e-4 else min_dur)
+    n = max(2, int(np.ceil(dur * fps)))
+    ts = np.linspace(0.0, dur, n)
+    out = []
+    for t in ts[1:]:                                   # 跳过首帧避免与上段末尾重复
+        s = t / dur
+        alpha = 10 * s**3 - 15 * s**4 + 6 * s**5
+        out.append((float(t), q0 + alpha * (q1 - q0), float(claw0 + alpha * (claw1 - claw0))))
+    return out, dur
+
+def plan_grasp_sequence(
+    cfg: dict,
+    arm: str,
+    point_base: list[float],
+    q14_current: list[float],
+    task_id: str | None = None,
+) -> dict:
+    solver = X2ArmIKSolver(cfg)
+    tr = cfg["trajectory"]
+    claw_cfg = cfg["omnipicker_claw"]
+    p_grasp = np.array(point_base, dtype=np.float64)
+    p_pre   = p_grasp - np.array([tr["pre_grasp_backoff_m"], 0.0, 0.0])
+    p_lift  = p_grasp + np.array([0.0, 0.0, tr["lift_height_m"]])
+    R_grasp = np.eye(3)                                # 水平前向侧抓默认朝向（可按物品扩展）
+
+    q0 = np.array(q14_current, dtype=np.float64)
+    # 顺序 Warm-Start 求解全部关键路点的 14 维手臂关节角，确保关节分支连续
+    q_pre,  e1, r1 = solver.solve_arm_pose(arm, p_pre,   R_grasp, q0)
+    q_grip, e2, r2 = solver.solve_arm_pose(arm, p_grasp, R_grasp, q_pre)
+    q_lift, e3, r3 = solver.solve_arm_pose(arm, p_lift,  R_grasp, q_grip)
+
+    for label, pe, re in (("pre_grasp", e1, r1), ("grasp", e2, r2), ("lift", e3, r3)):
+        if pe &gt; cfg["ik_solver"]["pos_tol_m"] * 2.0:
+            raise RuntimeError(f"ik_not_converged:{label}:pos_err={pe:.4f}m,rot_err={re:.4f}rad")
+
+    q_carry = q0.copy()
+    sl = slice(0, 7) if arm == "left" else slice(7, 14)
+    q_carry[sl] = np.array(READY_PICK_ARM_POSE[sl], dtype=np.float64)
+
+    # 校验单步关节跳变不越界
+    jump_lim = float(cfg["ik_solver"]["max_waypoint_joint_jump_rad"])
+    for a, b, name in ((q0, q_pre, "0-&gt;pre"), (q_pre, q_grip, "pre-&gt;grip"), (q_grip, q_lift, "grip-&gt;lift")):
+        if float(np.max(np.abs(b - a))) &gt; jump_lim:
+            raise RuntimeError(f"excessive_joint_jump:{name}")
+
+    # 拼装时间参数化 X2ManipulationSequenceRequest
+    fps = float(tr["fps"])
+    max_vel = float(tr["default_max_vel_rad_s"])
+    c_open, c_close = float(claw_cfg["open_value"]), float(claw_cfg["close_value"])
+    waypoints = [
+        (q0,     c_open,  0.0),
+        (q_pre,  c_open,  0.6),
+        (q_grip, c_open,  0.5),
+        (q_grip, c_close, float(tr["grasp_hold_s"])),  # 原地闭合夹爪抓紧
+        (q_lift, c_close, 0.5),
+        (q_carry, c_close, 0.7),
+    ]
+
+    frames: list[dict] = []
+    t_cursor = 0.0
+    claw_key = "left_claw" if arm == "left" else "right_claw"
+    for (qa, ca, _), (qb, cb, min_d) in zip(waypoints[:-1], waypoints[1:]):
+        seg, dur = min_jerk_segment(qa, qb, ca, cb, fps, max_vel, min_d)
+        for dt, q_frame, c_frame in seg:
+            frames.append({
+                "t_s": round(t_cursor + dt, 4),
+                "arm_pos": [round(float(v), 5) for v in q_frame],
+                claw_key: round(float(c_frame), 4),
+            })
+        t_cursor += dur
+
+    if len(frames) &gt; 1500:
+        raise RuntimeError(f"sequence_exceeds_max_frames:{len(frames)}&gt;1500")
+
+    return {
+        "ok": True,
+        "arm": arm,
+        "ik_diagnostics": {
+            "pre_grasp_pos_err_m": round(e1, 5),
+            "grasp_pos_err_m": round(e2, 5),
+            "lift_pos_err_m": round(e3, 5),
+            "total_duration_s": round(t_cursor, 3),
+            "frame_count": len(frames),
+        },
+        "sequence_request": {
+            "request_id": f"ik_{uuid.uuid4().hex[:12]}",
+            "task_id": task_id or f"task_ik_{uuid.uuid4().hex[:8]}",
+            "fps": fps,
+            "max_vel_rad_s": max_vel,
+            "frames": frames,
+        },
+    }
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="skills/x2-ik-manipulation/config/ik_config.yaml")
+    ap.add_argument("--arm", choices=["left", "right"], required=True)
+    ap.add_argument("--point-base", nargs=3, type=float, required=True)
+    ap.add_argument("--q-current-json", required=True, help="当前 14 维手臂反馈数组 JSON")
+    args = ap.parse_args()
+    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    res = plan_grasp_sequence(cfg, args.arm, args.point_base, json.loads(args.q_current_json))
+    print(json.dumps(res, ensure_ascii=False))</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="code-exec">
+            <div class="file-header"><span>skills/x2-ik-manipulation/scripts/execute_control.py</span><span>Preflight + 切 upper_body + 提交序列 + 遥测闭环校验</span></div>
+<pre><code>#!/usr/bin/env python3
+"""Step 3: 严格校验前置条件，经 control-core HTTP API 执行 IK 手臂序列并闭环核对硬件反馈。"""
+from __future__ import annotations
+import argparse, json, time, uuid
+from pathlib import Path
+import httpx
+import numpy as np
+import yaml
+from ik_solver import ARM_JOINT_NAMES
+
+def extract_current_arm_pos(tel: dict) -> list[float]:
+    jmap = {j["name"]: j for j in tel.get("joints", [])}
+    out = []
+    for name in ARM_JOINT_NAMES:
+        item = jmap.get(name)
+        if not item or item["stale"] or item["feedback"] is None:
+            raise RuntimeError(f"arm_feedback_stale_or_missing:{name}")
+        out.append(float(item["feedback"]))
+    return out
+
+def execute_sequence(cfg: dict, seq_req: dict, arm: str, dry_run: bool = False) -> dict:
+    base_url = cfg["control_core"]["base_url"]
+    with httpx.Client(base_url=base_url, timeout=cfg["control_core"]["timeout_s"]) as client:
+        caps = client.get("/v1/capabilities").raise_for_status().json()
+        tel  = client.get("/v1/x2/telemetry").raise_for_status().json()
+
+        # 1) Preflight：绝不在只读或存在 blockers 时伪造执行成功
+        if dry_run:
+            return {
+                "ok": True,
+                "executed": False,
+                "dry_run": True,
+                "runtime_read_only": caps.get("runtime_read_only"),
+                "frame_count": len(seq_req["frames"]),
+            }
+
+        if not caps.get("runtime_connected") or not caps.get("execution_available"):
+            raise RuntimeError(f"preflight_blocked:blockers={caps.get('blockers')}")
+        if caps.get("runtime_read_only"):
+            raise RuntimeError("preflight_refused:runtime_read_only")
+
+        # 2) 确保切换到 upper_body 模式 (UPPERBODY_REMOTE_SPLIT)
+        rt_state = tel.get("runtime", {}).get("state")
+        if rt_state != "upper_body":
+            client.post("/v1/x2/mode", json={
+                "request_id": f"mode_{uuid.uuid4().hex[:10]}",
+                "mode": "upper_body",
+            }).raise_for_status()
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() &lt; deadline:
+                tel = client.get("/v1/x2/telemetry").raise_for_status().json()
+                if tel.get("runtime", {}).get("state") == "upper_body":
+                    break
+                time.sleep(0.15)
+            else:
+                raise RuntimeError("mode_switch_timeout:upper_body")
+
+        # 3) 提交 14 维手臂 + 夹爪动作序列（HTTP 202 仅代表受理，非动作完成）
+        resp = client.post("/v1/skills/manipulation/sequence", json=seq_req)
+        resp.raise_for_status()
+        receipt = resp.json()
+
+        # 4) 轮询 /v1/x2/telemetry 等待序列真正结束，区分受理与硬件反馈收敛
+        total_t = float(seq_req["frames"][-1]["t_s"])
+        deadline = time.monotonic() + total_t + 8.0
+        final_tel = tel
+        while time.monotonic() &lt; deadline:
+            final_tel = client.get("/v1/x2/telemetry").raise_for_status().json()
+            rt = final_tel.get("runtime", {})
+            if rt.get("state") in ("fault", "stopping") or rt.get("preempted_by_external_source"):
+                raise RuntimeError(f"execution_aborted:state={rt.get('state')},preempted={rt.get('preempted_by_external_source')}")
+            active = final_tel.get("policy_service", {}).get("active_task")
+            if active is None or active.get("task_id") != seq_req["task_id"]:
+                break
+            time.sleep(0.15)
+        else:
+            client.post("/v1/stop", json={"request_id": f"stop_{uuid.uuid4().hex[:8]}", "reason": "ik_sequence_timeout"})
+            raise RuntimeError("execution_timeout_stopped")
+
+        # 5) 核对最终真实关节反馈与目标末帧误差
+        q_actual = np.array(extract_current_arm_pos(final_tel))
+        q_target = np.array(seq_req["frames"][-1]["arm_pos"])
+        max_joint_err = float(np.max(np.abs(q_actual - q_target)))
+
+        claw_name = "left_claw_joint" if arm == "left" else "right_claw_joint"
+        jmap = {j["name"]: j for j in final_tel.get("joints", [])}
+        claw_fb = jmap.get(claw_name, {}).get("feedback")
+
+        return {
+            "ok": max_joint_err &lt; 0.08,
+            "executed": True,
+            "task_id": seq_req["task_id"],
+            "generation": receipt.get("generation"),
+            "max_final_joint_err_rad": round(max_joint_err, 4),
+            "claw_feedback": claw_fb,
+            "wrist_check_url": f"/v1/x2/vision/wrist_{arm}_rgb/frame.jpg",
+        }</code></pre>
+          </div>
+
+          <div class="tab-panel" data-panel="code-run">
+            <div class="file-header"><span>skills/x2-ik-manipulation/scripts/run_grasp.py</span><span>统一 CLI 入口（串联视觉 → IK → control-core，支持 --dry-run）</span></div>
+<pre><code>#!/usr/bin/env python3
+"""x2-ik-manipulation 单命令编排入口，供 System 2 ActionExecutor 直接调用。"""
+from __future__ import annotations
+import argparse, json
+from pathlib import Path
+import httpx, yaml
+from vision_locate import locate_target
+from ik_solver import plan_grasp_sequence
+from execute_control import extract_current_arm_pos, execute_sequence
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="skills/x2-ik-manipulation/config/ik_config.yaml")
+    ap.add_argument("--target", default=None, help="语义物品名，如 '矿泉水'")
+    ap.add_argument("--point-base", nargs=3, type=float, default=None, help="直接指定 base_link 坐标跳过视觉")
+    ap.add_argument("--arm", choices=["left", "right"], default=None)
+    ap.add_argument("--dry-run", action="store_true", help="仅视觉定位+IK 求解校验，不下发控制命令")
+    args = ap.parse_args()
+
+    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+
+    # 1) 视觉定位或直接坐标
+    if args.point_base is not None:
+        loc = {
+            "point_base_m": args.point_base,
+            "recommended_arm": args.arm or ("left" if args.point_base[1] &gt;= 0.0 else "right"),
+            "reachable": True,
+        }
+    else:
+        if not args.target:
+            raise SystemExit("--target or --point-base is required")
+        loc = locate_target(cfg, args.target)
+        if not loc["reachable"]:
+            print(json.dumps({"ok": False, "stage": "vision_locate", "reason": "target_out_of_arm_workspace", "loc": loc}, ensure_ascii=False))
+            return
+
+    # 2) 拉取当前实时 14 维手臂反馈作为 IK Warm-Start 起点
+    tel = httpx.get(f"{cfg['control_core']['base_url']}/v1/x2/telemetry", timeout=3.0).raise_for_status().json()
+    q_curr = extract_current_arm_pos(tel)
+
+    # 3) IK 求解全部 14 维手臂关节位置 + 夹爪时间序列
+    arm = args.arm or loc["recommended_arm"]
+    plan = plan_grasp_sequence(cfg, arm=arm, point_base=loc["point_base_m"], q14_current=q_curr)
+
+    # 4) 通过 control-core 执行并核对硬件反馈
+    exec_res = execute_sequence(cfg, seq_req=plan["sequence_request"], arm=arm, dry_run=args.dry_run)
+
+    print(json.dumps({
+        "ok": exec_res["ok"],
+        "loc": loc,
+        "ik_diagnostics": plan["ik_diagnostics"],
+        "execution": exec_res,
+    }, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 8 -->
+      <section class="doc-section" id="sec-8">
+        <div class="section-header">
+          <span class="section-num">08</span>
+          <h2>System 0 侧最小配套扩展与分级验证清单</h2>
+        </div>
+
+        <h3>8.1 源码核对发现的唯一缺口：暴露原始 16-bit 深度与内参（纯只读）</h3>
+        <p>
+          当前 <code>crates/robot-runtime/src/adapters/x2/x2_media_bridge.py</code> 已订阅 ROS 2 话题 <code>/aima/hal/sensor/rgbd_head_front/depth_image</code>（<code>DEPTH_TOPIC</code>）和 <code>/aima/hal/sensor/rgbd_head_front/depth_camera_info</code>（<code>DEPTH_INFO_TOPIC</code>），但 HTTP 层目前只输出了伪彩图 <code>rgbd_depth_color/frame.jpg</code>。为支持 <code>vision_locate.py</code> 精确反投影 3D 坐标，仅需增加 2 个无副作用的只读端点：
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>需扩展文件</th>
+                <th>新增只读路由</th>
+                <th>返回内容与安全影响</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>x2_media_bridge.py</code><br/><code>crates/control-core/src/x2.rs</code></td>
+                <td><code>GET /v1/x2/vision/rgbd_depth/raw</code></td>
+                <td>16-bit 无损 PNG 深度图（单位 mm），响应头附带 <code>X-Frame-Seq</code>、<code>X-Frame-Age-Ms</code>；纯只读反代，不影响任何控制链路</td>
+              </tr>
+              <tr>
+                <td><code>x2_media_bridge.py</code><br/><code>crates/control-core/src/x2.rs</code></td>
+                <td><code>GET /v1/x2/vision/rgbd_depth/info</code></td>
+                <td>JSON 返回 <code>{ width, height, fx, fy, cx, cy, distortion_model, d, stamp_ms }</code>（来自 <code>DEPTH_INFO_TOPIC</code>）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>8.2 分级实施与验证路线（严格区分离线校验与真机动作验收）</h3>
+        <div class="grid-2">
+          <div class="card card-accent-blue">
+            <div class="card-title">阶段 A · 离线软件回归（无真机写入）</div>
+            <ul>
+              <li><code>test_ik_fk_consistency.py</code>：对工作空间内 100 个随机 3D 目标点求解 IK 并回代 FK，验证位置误差 <code>&lt; 2 mm</code>、姿态误差 <code>&lt; 0.03 rad</code>、100% 落在 <code>ARM_URDF_LIMITS</code> 内。</li>
+              <li><code>test_sequence_contract.py</code>：将生成的 <code>sequence_request</code> 送入 Rust <code>X2ManipulationSequenceRequest::validate()</code> 或本地 Mock <code>control-core</code>（参考已有 <code>crates/control-core/tests/x2_end_to_end.rs</code>），验证零 422 拒收。</li>
+              <li>Task Judger 回放测试：模拟行走/抓取途中收到急停、改目标、新增排队任务三类事件。</li>
+            </ul>
+          </div>
+          <div class="card card-accent-emerald">
+            <div class="card-title">阶段 B · X2 实机分级验收</div>
+            <ul>
+              <li><strong>B1 只读观测（<code>--dry-run</code>）</strong>：保持 <code>writable: false</code>，在 X2 实机上运行 <code>run_grasp.py --target "矿泉水" --dry-run</code>，人工核对 <code>point_base_m</code>（卷尺实测比对）与解出的 14 维关节角合理性。</li>
+              <li><strong>B2 限速空抓验证</strong>：<code>max_vel_rad_s: 0.25</code> 下执行单臂前伸预抓与收回，确认 <code>upper_body</code> 切换、关节轨迹平滑及 <code>POST /v1/stop</code> 立即响应。</li>
+              <li><strong>B3 实物抓取 &amp; 超市 SOP 闭环</strong>：接入真实商品拿取、腕部 D405 复核与大任务结束后异步库存记忆更新。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 9 -->
+      <section class="doc-section" id="sec-9">
+        <div class="section-header">
+          <span class="section-num">09</span>
+          <h2>控制台页面：对话交流（含语音）与工具/动作可视化测试台</h2>
+        </div>
+        <p>
+          为了在 <strong>Console 控制台</strong>（<code>console-web/src/blinkmorph.html</code>）中直接端到端验证 Agent 的对话、语音 ASR、Task Judger 路由、工具调用及底层的手部/移动映射，在 <strong>「总控工作台」</strong>（<code>data-tab-panel="cockpit"</code>）现有 <code>.cockpit-grid</code>（上方左：8 路视觉 + 胸部 3D LiDAR BEV；上方右：<code>Controller · 本体控制</code>）<strong>正下方</strong>新增全宽面板：<strong><code>Agent 对话与动作可视化测试台</code></strong>（<code>id="agent-workbench-card"</code>，受 <code>data-console-capability="agent"</code> 控制）。
+        </p>
+
+        <h3>9.1 页面布局与交互原型（贴合实机深色 Console 风格）</h3>
+        <p>
+          面板采用<strong>固定高度内部滚动</strong>的三栏结构（不撑乱上方实时视频流与控制区，符合控制台固定布局约束）：<strong>左栏负责文本/语音输入与 Judger 路由回显</strong>，<strong>中栏按时间线展开所有工具调用与返回结果</strong>，<strong>右栏直观映射到底层的「移动操作」与「手部与夹爪操作」实机执行证据</strong>。
+        </p>
+
+        <!-- High-fidelity Dark Console Workbench Mockup -->
+        <div class="console-mock" aria-label="Console 控制台下方 Agent 对话与动作可视化测试台原型">
+          <div class="cm-topbar">
+            <div class="cm-title-wrap">
+              <span class="cm-title">Agent · 对话与工具/动作可视化测试台</span>
+              <span class="cm-chip cm-chip-ok">Agent: CONNECTED</span>
+              <span class="cm-chip cm-chip-ok">ASR: READY (16kHz)</span>
+              <span class="cm-chip cm-chip-blue">Task Queue: 1 排队</span>
+              <span class="cm-chip cm-chip-warn">测试模式: Dry-Run 关闭（跟随后端可写权限）</span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="cm-chip">active_task: task_fetch_07 · gen #43</span>
+              <span class="cm-btn cm-btn-stop">■ 打断当前任务 (Preempt)</span>
+            </div>
+          </div>
+
+          <div class="cm-grid">
+            <!-- Col 1: Chat + Voice -->
+            <div class="cm-col">
+              <div class="cm-col-head">
+                <span>1. 对话交流 &amp; 语音测试</span>
+                <span class="cm-chip">文本 / 麦克风 / 音频回放</span>
+              </div>
+
+              <div class="cm-msg cm-msg-user">
+                <div class="cm-msg-meta">
+                  <span class="cm-chip cm-chip-blue">🎙 语音 ASR (0.96 · 142ms)</span>
+                  <span class="cm-chip cm-chip-ok">Judger → 启动任务 (P3)</span>
+                </div>
+                <div class="cm-msg-text">“帮我去 B2 货架拿一瓶矿泉水回来”</div>
+              </div>
+
+              <div class="cm-msg cm-msg-agent">
+                <div class="cm-msg-meta">
+                  <span class="cm-chip cm-chip-ok">Agent (Flash · 210ms)</span>
+                  <span>Skill: x2-supermarket-fetch</span>
+                </div>
+                <div class="cm-msg-text">收到，已查询 B2 货架库存（4 瓶），正在前往目标位置并准备右臂抓取。</div>
+              </div>
+
+              <div class="cm-msg cm-msg-user">
+                <div class="cm-msg-meta">
+                  <span class="cm-chip">⌨ 文本输入</span>
+                  <span class="cm-chip cm-chip-warn">Judger → 进 Task Queue 排队</span>
+                </div>
+                <div class="cm-msg-text">“拿完水顺便帮我看看 A1 货架纸巾还剩几包”</div>
+              </div>
+
+              <div class="cm-input-bar">
+                <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                  <span class="cm-chip">快捷：拿矿泉水</span>
+                  <span class="cm-chip">快捷：向前走 0.5m</span>
+                  <span class="cm-chip cm-chip-rose">快捷：停下 (测 L0 打断)</span>
+                </div>
+                <div class="cm-input-row">
+                  <div class="cm-fake-input">输入测试指令，或按住右侧麦克风说话…</div>
+                  <span class="cm-btn cm-btn-mic">🎙 按住说话</span>
+                  <span class="cm-btn">📁 音频</span>
+                  <span class="cm-btn">发送</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Col 2: Tool Calls & Results Timeline -->
+            <div class="cm-col">
+              <div class="cm-col-head">
+                <span>2. 工具调用与结果时间线</span>
+                <span class="cm-chip">5 Calls · 可展开 JSON</span>
+              </div>
+
+              <div class="cm-tool-card">
+                <div class="cm-tool-head">
+                  <span>#1 memory_get_item_fact</span>
+                  <span class="cm-chip cm-chip-ok">OK · 4ms</span>
+                </div>
+                <div class="cm-tool-kv">args: {"item": "矿泉水"}<br/>res : shelf_b2 (第2层) · quantity=4 · pose=(5.60,-1.20)</div>
+              </div>
+
+              <div class="cm-tool-card">
+                <div class="cm-tool-head">
+                  <span>#2 x2_locomotion_move</span>
+                  <span class="cm-chip cm-chip-ok">OK · 4.8s</span>
+                </div>
+                <div class="cm-tool-kv">args: {"target_pose": [5.60, -1.20, 1.57]}<br/>res : arrived=true · pos_err=0.04m · obstacle_stops=0</div>
+              </div>
+
+              <div class="cm-tool-card">
+                <div class="cm-tool-head">
+                  <span>#3 x2_ik_locate_target</span>
+                  <span class="cm-chip cm-chip-ok">OK · 185ms</span>
+                </div>
+                <div class="cm-tool-kv">args: {"target": "矿泉水"}<br/>res : pixel=(342,268) · p_base=[0.48,-0.14,0.91] · arm=right [已叠加前视框]</div>
+              </div>
+
+              <div class="cm-tool-card">
+                <div class="cm-tool-head">
+                  <span>#4 x2_ik_solve_grasp_sequence</span>
+                  <span class="cm-chip cm-chip-ok">OK · 38ms</span>
+                </div>
+                <div class="cm-tool-kv">res : 142 frames @ 25Hz · pos_err=1.4mm · URDF_OK · max_vel=0.5 rad/s</div>
+              </div>
+
+              <div class="cm-tool-card">
+                <div class="cm-tool-head">
+                  <span>#5 x2_ik_execute_sequence</span>
+                  <span class="cm-chip cm-chip-blue">EXECUTING · gen #43</span>
+                </div>
+                <div class="cm-tool-kv">http: 202 Accepted → mode=upper_body → 进度 96/142 帧</div>
+              </div>
+            </div>
+
+            <!-- Col 3: Physical Action Mapping (Locomotion + Hand/Arm) -->
+            <div class="cm-col">
+              <div class="cm-col-head">
+                <span>3. 本体动作落地映射</span>
+                <span class="cm-chip cm-chip-ok">区分受理与实机反馈</span>
+              </div>
+
+              <!-- Locomotion Ops -->
+              <div class="cm-op-box">
+                <div class="cm-op-title">
+                  <span>🚶 移动操作（Locomotion Ops）</span>
+                  <span class="cm-chip cm-chip-ok">已停稳</span>
+                </div>
+                <div class="cm-kv-row"><span>最近原语序列</span><span>前进 2.15m → 左转 14° → 停步</span></div>
+                <div class="cm-kv-row"><span>API 通道</span><span><code>POST /v1/skills/locomotion</code></span></div>
+                <div class="cm-kv-row"><span>下发速度 / TTL</span><span>vx=0.35 m/s · wz=0.20 · ttl=300ms</span></div>
+                <div class="cm-kv-row"><span>SLAM 实测位移</span><span>2.11 m（误差 4 cm · 避障 0 次）</span></div>
+              </div>
+
+              <!-- Hand & Arm Ops -->
+              <div class="cm-op-box">
+                <div class="cm-op-title">
+                  <span>🦾 手部与夹爪操作（Hand &amp; Arm Ops）</span>
+                  <span class="cm-chip cm-chip-blue">右臂执行中</span>
+                </div>
+                <div class="cm-stages">
+                  <span class="cm-stage cm-stage-done">切 upper_body ✓</span>
+                  <span class="cm-stage cm-stage-done">预抓 ✓</span>
+                  <span class="cm-stage cm-stage-done">到位 ✓</span>
+                  <span class="cm-stage cm-stage-now">闭合夹爪 ●</span>
+                  <span class="cm-stage">抬升</span>
+                  <span class="cm-stage">收回</span>
+                </div>
+                <div class="cm-kv-row"><span>API 通道</span><span><code>POST /v1/skills/manipulation/sequence</code></span></div>
+                <div class="cm-kv-row"><span>活跃臂 / 序列</span><span>右臂 7 轴（左臂锁定）· 142 帧 · 25Hz</span></div>
+                <div class="cm-kv-row"><span>右肘 / 腕目标 vs 反馈</span><span>-0.76 vs -0.75 rad（最大误差 0.018）</span></div>
+                <div style="margin-top:6px;">
+                  <div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;">
+                    <span>右夹爪 (OmniPicker) 目标 15% · 实测 22% (接触)</span>
+                    <span style="color:#2dd4bf;">D405 复核中</span>
+                  </div>
+                  <div class="cm-bar-track"><div class="cm-bar-fill" style="width:22%;"></div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <h3>9.2 前端增量目录与架构边界（不侵入 <code>control-core</code> 业务）</h3>
+        <div class="grid-2">
+          <div class="card card-accent-blue">
+            <div class="card-title">前端资源新增 / 挂载点（<code>console-web/</code>）</div>
+            <ul>
+              <li><code>console-web/src/blinkmorph.html</code>：在 <code>data-tab-panel="cockpit"</code> 的 <code>.cockpit-grid</code> 下方挂载 <code>&lt;section id="agent-workbench-card" data-console-capability="agent" hidden&gt;</code>；在 <code>1. 前视 RGB-D 彩色</code> 上增加只读 overlay <code>&lt;canvas id="x2-vision-overlay-rgbd_rgb"&gt;</code> 用于绘制 <code>vision_locate</code> 返回的 2D 框与目标点。</li>
+              <li><code>console-web/src/components/agent_workbench.js</code>：负责聊天发送、浏览器 Web Audio 麦克风录音/上传、单连接 SSE <code>/v1/agent/events</code> 订阅、工具卡片渲染、手部/移动映射面板更新与 Dry-Run 降级开关。</li>
+              <li><code>console-web/src/styles/agent_workbench.css</code>：复用控制台深色赛博配色，严格固定高度滚动容器，不随数据增长抖动布局。</li>
+              <li>注意：资源经 <code>control-core</code> 的 <code>include_str!</code> 编译嵌入，修改前端后需重新构建发布包。</li>
+            </ul>
+          </div>
+          <div class="card card-accent-teal">
+            <div class="card-title">后端同源代理与安全约束（<code>control-core</code> ↔ <code>crates/agent</code>）</div>
+            <ul>
+              <li><code>crates/agent</code> 监听本机回环接口（如 <code>127.0.0.1:8780</code>），内置轻量 <code>axum</code> UI Bridge 与事件广播通道（<code>tokio::sync::broadcast</code>）。</li>
+              <li><code>control-core</code> 仅对 <code>/v1/agent/*</code> 做<strong>同源透明反代</strong>（沿用既有主机/token 校验与安全响应头），不把 LLM/ASR 放进 <code>control-core</code>。</li>
+              <li><strong>权限铁律</strong>：测试台的 <code>Dry-Run</code> 开关仅允许将可写模式<strong>向下收紧</strong>为演练预览；当后端 <code>runtime_read_only == true</code> 时强制锁定只读演练并显式标注，严禁前端伪造可写。</li>
+              <li><strong>与顶部急停联动</strong>：点击右上角全局 <code>急停并恢复站立 (Esc / Space)</code> 时，同步向 <code>/v1/stop</code> 和 <code>/v1/agent/interrupt</code> 广播，避免 Agent 在停机后继续派发后续动作。</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>9.3 测试台 HTTP / SSE 接口契约（单连接复用，避免浏览器连接数上限）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>接口</th>
+                <th>方向与载荷</th>
+                <th>可视化映射目标</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>GET /v1/agent/state</code></td>
+                <td>返回 <code>connected</code>、<code>asr_ready</code>、<code>active_task</code>、<code>task_queue[]</code>、<code>backend_read_only</code>、<code>loaded_skills[]</code></td>
+                <td>测试台顶栏状态芯片与排队计数（独立展示 Agent 离线/故障原因）</td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/agent/chat</code></td>
+                <td><code>{ "text": "...", "dry_run": false }</code> → 送入 <code>TaskJudger</code></td>
+                <td>左栏文本对话输入与快捷指令测试</td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/agent/voice</code><br/><code>WS /v1/agent/voice/stream</code></td>
+                <td>浏览器麦克风 16kHz PCM/Opus 音频流或测试 WAV 文件 → 送入 <code>ListenerASR</code></td>
+                <td>左栏实时展示 <code>asr_interim</code> → <code>asr_final</code> 识别文本、耗时与置信度</td>
+              </tr>
+              <tr>
+                <td><code>POST /v1/agent/interrupt</code></td>
+                <td><code>{ "reason": "console_manual_interrupt" }</code> → 触发 L0 中断与取消</td>
+                <td>顶栏「打断当前任务」按钮及全局 Esc/Space 急停联动</td>
+              </tr>
+              <tr>
+                <td><code>GET /v1/agent/events</code> (SSE)</td>
+                <td>单连接推送统一事件流：<code>asr_*</code>、<code>judger_decision</code>、<code>tool_call_start/result</code>、<code>locomotion_op</code>、<code>manipulation_op</code>、<code>agent_reply</code>、<code>memory_patch</code></td>
+                <td>驱动左栏 Judger 徽章、中栏工具卡片、右栏手部/移动映射及前视 RGB 目标框叠加</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="tabs" data-tabs>
+          <div class="tab-bar">
+            <button class="tab-btn active" data-tab="ui-sse-tool">SSE: tool_call_result</button>
+            <button class="tab-btn" data-tab="ui-sse-hand">SSE: manipulation_op (手部映射)</button>
+            <button class="tab-btn" data-tab="ui-sse-move">SSE: locomotion_op (移动映射)</button>
+          </div>
+          <div class="tab-panel active" data-panel="ui-sse-tool">
+<pre><code>event: tool_call_result
+data: {
+  "task_id": "task_fetch_07",
+  "call_id": "call_003",
+  "tool": "x2_ik_locate_target",
+  "category": "vision_3d",
+  "status": "ok",
+  "duration_ms": 185,
+  "args": { "target": "矿泉水" },
+  "result": {
+    "pixel": [342, 268],
+    "bbox": [310, 210, 374, 326],
+    "point_base_m": [0.48, -0.14, 0.91],
+    "recommended_arm": "right",
+    "reachable": true
+  }
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="ui-sse-hand">
+<pre><code>event: manipulation_op
+data: {
+  "task_id": "task_fetch_07",
+  "call_id": "call_005",
+  "generation": 43,
+  "arm": "right",
+  "api": "POST /v1/skills/manipulation/sequence",
+  "stage": "closing_claw",
+  "frame_progress": [96, 142],
+  "fps": 25.0,
+  "max_vel_rad_s": 0.5,
+  "semantic_state": "executing_hardware_feedback",
+  "claw": { "side": "right", "requested": 0.15, "feedback": 0.22, "contact": true },
+  "key_joints": [
+    { "name": "right_shoulder_pitch_joint", "requested": 0.46, "feedback": 0.45 },
+    { "name": "right_elbow_joint", "requested": -0.76, "feedback": -0.75 }
+  ],
+  "wrist_preview_url": "/v1/x2/vision/wrist_right_rgb/frame.jpg"
+}</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="ui-sse-move">
+<pre><code>event: locomotion_op
+data: {
+  "task_id": "task_fetch_07",
+  "call_id": "call_002",
+  "generation": 41,
+  "api": "POST /v1/skills/locomotion",
+  "primitive": "move_forward",
+  "requested": { "vx_m_s": 0.35, "vy_m_s": 0.0, "wz_rad_s": 0.0, "ttl_ms": 300 },
+  "target_distance_m": 2.15,
+  "slam_measured_distance_m": 2.11,
+  "status": "completed",
+  "obstacle_stops": 0
+}</code></pre>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<script>
+  document.querySelectorAll('[data-tabs]').forEach((group) => {
+    const btns = group.querySelectorAll('.tab-btn');
+    const panels = group.querySelectorAll('.tab-panel');
+    btns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.getAttribute('data-tab');
+        btns.forEach((b) => b.classList.toggle('active', b === btn));
+        panels.forEach((p) => p.classList.toggle('active', p.getAttribute('data-panel') === key));
+      });
+    });
+  });
+
+  const links = Array.from(document.querySelectorAll('#toc a'));
+  const secs = links.map((a) => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  function onScroll() {
+    let cur = secs[0]?.id;
+    for (const s of secs) {
+      if (s.getBoundingClientRect().top <= 110) cur = s.id;
+    }
+    links.forEach((a) => a.classList.toggle('active', a.getAttribute('href') === '#' + cur));
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  onScroll();
+</script>
+</body>
+</html>

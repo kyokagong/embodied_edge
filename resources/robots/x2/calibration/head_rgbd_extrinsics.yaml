@@ -1,0 +1,13 @@
+# Optical frame alignment + hand-eye residual correction transform (T_cam_corr) applied after URDF frame `rgbd_head_front`.
+# Live X2 (X220026C3Z0041) head Orbbec RGB-D hardware is physically mounted 180 deg inverted, matching URDF `rgbd_head_front`.
+# `x2_media_bridge.py` now rectifies rgbd_rgb, rgbd_depth_color, rgbd_depth/raw, and depth CameraInfo (cx', cy') 180 deg upright
+# at the single source of truth (`upright_rectified: true`).
+# Therefore all downstream consumers see canonical upright OpenCV pinhole axes (+X right = -Y_base, +Y down = -Z_base, +Z forward-down),
+# which corresponds to rotating URDF `rgbd_head_front` by pi around Z (`rpy_rad: [0, 0, pi]`).
+parent_frame: "head_pitch_link"
+camera_frame: "rgbd_head_front"
+translation_m: [0.0, 0.0, 0.0]
+rpy_rad: [0.0, 0.0, 3.141592653589793]
+image_rotated_180: false
+calibrated: false
+note: "Canonical upright RGB-D optical alignment matching x2_media_bridge upright_rectified=true streams."

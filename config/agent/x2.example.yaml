@@ -1,0 +1,29 @@
+# Lingxi X2 System 2 Agent Runtime Configuration Example
+# Secrets (API keys) are stored in runtime agent-config.json (0600) or read from environment variables.
+robot: lingxi_x2
+listen: "127.0.0.1:8780"
+control_core_url: "http://127.0.0.1:8772"
+skills_dir: "skills"
+memory_db_path: "/home/agi/embodied_edge/data/agent_memory.db"
+audit_log_dir: "/home/agi/embodied_edge/logs/agent_audit"
+compact_token_threshold: 28000
+memory_extract_interval_secs: 90
+max_steps_per_turn: 100
+max_consecutive_tool_fails: 8
+dry_run_default: false
+action_only_mode: true
+judger_mode: "fast_rule" # "fast_rule" | "llm_flash"
+default_thinking_level: "low" # "off" | "minimal" | "low" | "medium" | "high"
+default_model_id: "gemini-flash"
+
+models:
+  - id: "gemini-flash"
+    name: "Gemini 2.5 Flash (OpenAI 兼容)"
+    provider: "openai_compat" # "openai_compat" | "gemini_native"
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+    model: "gemini-2.5-flash"
+    api_key_env: "GEMINI_API_KEY"
+    default_thinking_level: "low"
+    max_output_tokens: 512
+    temperature: 0.1
+    supports_vision: true

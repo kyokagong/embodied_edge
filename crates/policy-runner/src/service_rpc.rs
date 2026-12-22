@@ -83,9 +83,27 @@ pub fn read_config(path: &Path) -> Result<RunnerConfig, String> {
 }
 /// The process remains shared; deployment configuration selects the supported ABI.
 pub fn run_file(path: &Path, socket: &Path, shutdown: &AtomicBool) -> Result<(), String> {
+    run_file_with_adapter(path, socket, None, shutdown)
+}
+
+pub fn run_file_with_adapter(
+    path: &Path,
+    socket: &Path,
+    adapter: Option<&str>,
+    shutdown: &AtomicBool,
+) -> Result<(), String> {
     let bytes = read_config_bytes(path)?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if value["schema"] == crate::config::SCHEMA_V2 {
+    let is_x2_passthrough = adapter == Some("x2-passthrough")
+        || value["schema"] == edge_core::x2::POLICY_CONFIG_SCHEMA
+        || value["model_contract"] == edge_core::x2::CONTRACT;
+    if is_x2_passthrough {
+        crate::adapters::x2_passthrough::run(
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            socket,
+            shutdown,
+        )
+    } else if value["schema"] == crate::config::SCHEMA_V2 {
         let cfg = crate::config::RunnerConfigV2::from_bytes(&bytes)?;
         crate::runtime::run_v2(cfg, socket, shutdown)
     } else if value["model_contract"] == edge_core::bumi::CONTRACT {

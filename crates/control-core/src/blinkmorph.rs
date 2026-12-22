@@ -151,7 +151,7 @@ fn secure(mut r: Response) -> Response {
     let h = r.headers_mut();
     h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
-    h.insert("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
+    h.insert("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
     r
 }
 impl ControlService {
@@ -205,6 +205,10 @@ impl ControlService {
             .route("/blinkmorph", get(page))
             .route("/console", get(page))
             .route("/console.js", get(console_script))
+            .route("/console/control.js", get(script))
+            .route("/console/control.css", get(style))
+            .route("/console/agent_workbench.js", get(agent_workbench_script))
+            .route("/console/agent_workbench.css", get(agent_workbench_style))
             .route("/v1/control/state", get(state))
             .route("/health", get(health))
             .route("/v1/control/commands", post(command))
@@ -309,6 +313,28 @@ async fn style(State(s): State<ControlService>, h: HeaderMap) -> Response {
         "text/css; charset=utf-8",
     )
 }
+async fn agent_workbench_script(State(s): State<ControlService>, h: HeaderMap) -> Response {
+    asset(
+        s,
+        h,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../console-web/src/components/agent_workbench.js"
+        )),
+        "text/javascript; charset=utf-8",
+    )
+}
+async fn agent_workbench_style(State(s): State<ControlService>, h: HeaderMap) -> Response {
+    asset(
+        s,
+        h,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../console-web/src/styles/agent_workbench.css"
+        )),
+        "text/css; charset=utf-8",
+    )
+}
 fn asset(s: ControlService, h: HeaderMap, text: &'static str, mime: &'static str) -> Response {
     if !s.host_ok(&h) {
         return error(StatusCode::FORBIDDEN, "forbidden");
@@ -317,6 +343,18 @@ fn asset(s: ControlService, h: HeaderMap, text: &'static str, mime: &'static str
 }
 async fn health(State(s):State<ControlService>)->Response {
     let b=s.telemetry_snapshot();let info=&b.metrics["inference_service"];
+    if s.robot_id == "x2" {
+        return secure(Json(json!({
+            "robot_id": s.robot_id,
+            "ready": b.connected && info["connected"] == true,
+            "policy_connected": info["connected"] == true,
+            "policy_mode": "passthrough",
+            "model_loaded": false,
+            "published": b.metrics["published"],
+            "runtime_read_only": b.runtime_read_only,
+            "phase": b.phase,
+        })).into_response());
+    }
     secure(Json(json!({"robot_id":s.robot_id,"ready":b.connected&&info["warmup_completed"]==true,
         "inference_count":b.metrics["inference_count"],"published":b.metrics["published"],"runtime_read_only":b.runtime_read_only})).into_response())
 }
@@ -567,7 +605,7 @@ fn run_joint_stop(mode: JointStopMode) -> Result<Value, String> {
         return Err("release_invalid".into());
     }
     let process = |action: &str| -> Result<(), String> {
-        let output = managed_command(action)?
+        let output = managed_command("q1", action)?
             .output()
             .map_err(|e| e.to_string())?;
         if output.status.success() {
@@ -793,8 +831,9 @@ async fn recovery_action(State(s): State<ControlService>, r: Request<Body>) -> R
     if !valid_id(&v.client_id) || !valid_id(&v.request_id) {
         return error(StatusCode::BAD_REQUEST, "invalid_request_id");
     }
+    let robot_id = s.robot_id.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let output = managed_command("recover")?
+        let output = managed_command(&robot_id, "recover")?
             .args(["--request-id", &v.request_id])
             .output()
             .map_err(|e| e.to_string())?;
@@ -829,7 +868,39 @@ struct ManagedRequest {
     role: ManagedRole,
     action: ProcessAction,
 }
-fn managed_command(action: &str) -> Result<std::process::Command, String> {
+fn managed_command(robot_id: &str, action: &str) -> Result<std::process::Command, String> {
+    if robot_id == "x2" {
+        let active_str = std::env::var("EMBODIED_EDGE_X2_ACTIVE")
+            .unwrap_or_else(|_| "/home/agi/embodied_edge/config/x2-active.json".into());
+        let active = std::path::Path::new(&active_str);
+        let value: Value = serde_json::from_slice(&std::fs::read(active).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let release = value["release"].as_str().ok_or("release_missing")?;
+        let rel_path = std::path::Path::new(release);
+        let name = rel_path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or("release_invalid")?;
+        let parent_name = rel_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|v| v.to_str());
+        if !rel_path.is_absolute()
+            || parent_name != Some("releases")
+            || name.len() != 64
+            || !name.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err("release_invalid".into());
+        }
+        let mut command = std::process::Command::new("/usr/bin/python3");
+        command.args([
+            format!("{release}/tools/manage.py"),
+            "--active".into(),
+            active.display().to_string(),
+            action.into(),
+        ]);
+        return Ok(command);
+    }
     let active = std::path::Path::new("/home/user/embodied_edge/config/onboard-active.json");
     let value: Value = serde_json::from_slice(&std::fs::read(active).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -858,8 +929,9 @@ async fn managed_state(State(s): State<ControlService>, h: HeaderMap) -> Respons
     if !s.authorized(&h) {
         return error(StatusCode::FORBIDDEN, "forbidden");
     }
-    let result = tokio::task::spawn_blocking(|| -> Result<Value, String> {
-        let output = managed_command("status")?
+    let robot_id = s.robot_id.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let output = managed_command(&robot_id, "status")?
             .output()
             .map_err(|e| e.to_string())?;
         if !output.status.success() && output.status.code() != Some(3) {
@@ -870,15 +942,23 @@ async fn managed_state(State(s): State<ControlService>, h: HeaderMap) -> Respons
     .await;
     match result {
         Ok(Ok(mut value)) => {
-            if value.get("roles").is_none() && value["runtime"]["running"].is_boolean() {
-                let mut roles=serde_json::Map::new();
-                for (role,key) in [("sdk","runtime"),("policy","policy"),("console","console")] {
-                    roles.insert(role.into(),json!({"running":value[key]["running"],"process":value[key]["identity"]}));
+            let src = if value.get("processes").is_some() {
+                value["processes"].clone()
+            } else {
+                value.clone()
+            };
+            if value.get("roles").is_none() && src["runtime"]["running"].is_boolean() {
+                let mut roles = serde_json::Map::new();
+                for (role, key) in [("sdk", "runtime"), ("policy", "policy"), ("console", "console")] {
+                    roles.insert(
+                        role.into(),
+                        json!({"running": src[key]["running"], "process": src[key]["identity"]}),
+                    );
                 }
-                value=json!({"roles":roles});
+                value = json!({"roles": roles});
             }
             secure(Json(value).into_response())
-        },
+        }
         _ => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "project_process_status_unavailable",
@@ -928,36 +1008,64 @@ async fn managed_action(State(s): State<ControlService>, r: Request<Body>) -> Re
     }
     if v.action == ProcessAction::Stop {
         let b = i.backend.snapshot();
-        let read_only_disarmed = b.runtime_read_only
-            && b.metrics["armed"] == false
-            && (b.phase == "disarmed" || !b.connected)
-            && matches!(
-                b.runtime_diagnostics
-                    .as_ref()
-                    .and_then(|d| d["runtime_state"].as_str()),
-                None | Some("disarmed") | Some("feedback_connected") | Some("waiting_feedback")
-            );
-        if !read_only_disarmed
-            && (!b.connected
-                || b.phase != "disarmed"
-                || b.runtime_diagnostics
-                    .as_ref()
-                    .and_then(|d| d["runtime_state"].as_str())
-                    != Some("disarmed"))
-        {
-            return error(
-                StatusCode::CONFLICT,
-                "disable_and_confirm_sdk_disarmed_before_stopping_service",
-            );
+        if s.robot_id == "x2" {
+            let x2_safe = b.runtime_read_only
+                || !b.connected
+                || matches!(
+                    b.phase.as_str(),
+                    "idle_stand" | "read_only" | "disarmed" | "idle" | "fault" | "unavailable"
+                );
+            if !x2_safe {
+                return error(
+                    StatusCode::CONFLICT,
+                    "stop_active_motion_before_stopping_service",
+                );
+            }
+        } else {
+            let read_only_disarmed = b.runtime_read_only
+                && b.metrics["armed"] == false
+                && (b.phase == "disarmed" || !b.connected)
+                && matches!(
+                    b.runtime_diagnostics
+                        .as_ref()
+                        .and_then(|d| d["runtime_state"].as_str()),
+                    None | Some("disarmed") | Some("feedback_connected") | Some("waiting_feedback")
+                );
+            if !read_only_disarmed
+                && (!b.connected
+                    || b.phase != "disarmed"
+                    || b.runtime_diagnostics
+                        .as_ref()
+                        .and_then(|d| d["runtime_state"].as_str())
+                        != Some("disarmed"))
+            {
+                return error(
+                    StatusCode::CONFLICT,
+                    "disable_and_confirm_sdk_disarmed_before_stopping_service",
+                );
+            }
         }
     }
     let result = (|| -> Result<Value, String> {
         use std::os::unix::process::CommandExt;
-        let mut command = managed_command(&action)?;
+        let mut command = managed_command(&s.robot_id, &action)?;
+        let log_path = if s.robot_id == "x2" {
+            let active_str = std::env::var("EMBODIED_EDGE_X2_ACTIVE")
+                .unwrap_or_else(|_| "/home/agi/embodied_edge/config/x2-active.json".into());
+            let dir = std::fs::read(&active_str)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .and_then(|v| v["log_dir"].as_str().map(std::path::PathBuf::from))
+                .unwrap_or_else(|| std::path::PathBuf::from("/home/agi/embodied_edge/logs"));
+            let _ = std::fs::create_dir_all(&dir);
+            dir.join("service-actions.log")
+        } else {
+            std::path::PathBuf::from("/home/user/embodied_edge/state/service-actions.log")
+        };
         let log = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
-            .open("/home/user/embodied_edge/state/service-actions.log")
+            .open(log_path)
             .map_err(|e| e.to_string())?;
         command
             .stdin(std::process::Stdio::null())

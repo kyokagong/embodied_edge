@@ -1,0 +1,9 @@
+# Example depth camera intrinsics (Orbbec Gemini 335 424x240 nominal fallback)
+width: 424
+height: 240
+fx: 227.2
+fy: 227.2
+cx: 212.0
+cy: 120.0
+distortion_model: "plumb_bob"
+d: [0.0, 0.0, 0.0, 0.0, 0.0]

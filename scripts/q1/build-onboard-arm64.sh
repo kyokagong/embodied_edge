@@ -2,7 +2,7 @@
 # One control-core and one policy-runner, independent of compatible model version.
 set -euo pipefail
 q1_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-q1_model="$q1_root/resources/policies/q1/mimic/q1-mimic-25000-ad3c8d7d8917139d"
+q1_model="$q1_root/resources/policies/q1/mimic/q1-mimic-26000-3ffa58cc561228b1"
 q1_split=""
 while (($#)); do
     case "$1" in

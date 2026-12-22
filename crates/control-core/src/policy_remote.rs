@@ -113,8 +113,83 @@ impl RpentPolicyClient {
 struct Cached {
     snapshot: BackendSnapshot,
     rpent: RpentSnapshot,
+    x2: Option<edge_core::x2::X2PolicySnapshot>,
     service: Option<ServiceInfo>,
     observed: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub struct X2PolicyClient {
+    cache: Arc<Mutex<Cached>>,
+    commands: mpsc::SyncSender<Pending>,
+}
+
+impl X2PolicyClient {
+    pub fn cached_snapshot(&self) -> (bool, Option<edge_core::x2::X2PolicySnapshot>) {
+        let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let connected = c.observed.is_some_and(|t| t.elapsed() <= STALE);
+        (connected, c.x2.clone())
+    }
+
+    pub fn send_command(
+        &self,
+        command: edge_core::x2::X2Command,
+        request_id: String,
+        urgent: bool,
+    ) -> Result<edge_core::x2::X2PolicySnapshot, String> {
+        let (instance, generation) = {
+            let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if c.observed.is_none_or(|t| t.elapsed() > STALE) {
+                return Err("policy_service_unavailable".into());
+            }
+            let inst = c
+                .service
+                .as_ref()
+                .ok_or("policy_service_unavailable")?
+                .instance_id
+                .clone();
+            let gen = if urgent {
+                0
+            } else {
+                c.x2.as_ref().map(|s| s.generation).unwrap_or(0)
+            };
+            (inst, gen)
+        };
+        let cmd_json = serde_json::to_value(command).map_err(|e| e.to_string())?;
+        let issued = clock_ns()?;
+        let mut req = request(
+            RequestKind::Command {
+                generation,
+                received_at_ns: issued,
+                command: cmd_json,
+            },
+            Some(instance),
+        )?;
+        if !request_id.is_empty() && request_id.len() <= 128 {
+            req.request_id = request_id;
+        }
+        req.issued_at_ns = issued;
+        req.expires_at_ns = issued
+            .checked_add(MAX_REQUEST_AGE_NS)
+            .ok_or("clock_overflow")?;
+        req.validate(clock_ns()?)?;
+        let remaining = req
+            .expires_at_ns
+            .checked_sub(clock_ns()?)
+            .ok_or("command_expired")?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.commands
+            .try_send(Pending { request: req, reply })
+            .map_err(|_| "policy_command_queue_unavailable")?;
+        rx.recv_timeout(Duration::from_nanos(remaining))
+            .map_err(|_| "policy_command_response_timeout")??;
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .x2
+            .clone()
+            .ok_or_else(|| "x2_policy_snapshot_missing".into())
+    }
 }
 struct Pending {
     request: Request,
@@ -535,7 +610,92 @@ fn exchange(
 fn apply(cache: &Arc<Mutex<Cached>>, response: Response) -> Result<BackendReceipt, String> {
     if let Some(error)=response.error {return Err(error);}
     let value=response.snapshot.ok_or("policy_snapshot_missing")?;
-    let (snapshot, rpent_state, rpent_task, model_artifacts, clips, selected_clip) = if value["schema"]=="embodied.policy.backend/v1" {
+    let mut x2_snap: Option<edge_core::x2::X2PolicySnapshot> = None;
+    let (snapshot, rpent_state, rpent_task, model_artifacts, clips, selected_clip) = if value["schema"] == edge_core::x2::POLICY_SNAPSHOT_SCHEMA {
+        let parsed: edge_core::x2::X2PolicySnapshot = serde_json::from_value(value)
+            .map_err(|e| format!("invalid_x2_policy_snapshot: {e}"))?;
+        let mut svc_info = service_info(Some(&response.service), true);
+        svc_info["mode"] = json!("passthrough");
+        svc_info["sdk_binding_validated"] = json!(true);
+        let rt_ref = parsed.runtime.as_ref();
+        let sn = rt_ref.map(|r| r.robot_sn.as_str()).unwrap_or("unknown");
+        let rt_state = rt_ref
+            .map(|r| serde_json::to_value(r.state).unwrap_or(json!("unknown")))
+            .unwrap_or(json!("disconnected"));
+        let exec_epoch = rt_ref.map(|r| r.execution_epoch).unwrap_or(0);
+        let published = rt_ref
+            .map(|r| r.published_velocity_count + r.published_upper_body_count)
+            .unwrap_or(0);
+        let x2_json = serde_json::to_value(&parsed).unwrap_or(Value::Null);
+        let backend = BackendSnapshot {
+            latest_inference: None,
+            log_status: parsed.log_status.clone(),
+            metrics: json!({
+                "robot": { "id": "x2", "label": format!("灵犀 X2 ({sn})"), "sn": sn, "joint_count": 33 },
+                "policy_mode": "passthrough",
+                "active_adapter": "x2_passthrough",
+                "inference_service": svc_info,
+                "published": published,
+                "capabilities": {
+                    "actuation": true,
+                    "service_management": true,
+                    "pico": false,
+                    "recovery": false,
+                    "motion": false,
+                    "preview_tasks": false,
+                    "q1_joint_stop": false,
+                    "offline_tools": false,
+                    "x2_sensors": true,
+                    "x2_highlevel": true,
+                    "agent": true
+                },
+                "x2": x2_json,
+            }),
+            standing: json!({
+                "available": parsed.runtime_connected,
+                "stage": rt_ref
+                    .map(|r| serde_json::to_value(r.stop_state).unwrap_or(json!("idle")))
+                    .unwrap_or(json!("unavailable")),
+                "measured_neutral": rt_ref.is_some_and(|r| r.stop_state == edge_core::x2::StopState::StoodStable),
+                "reason": rt_ref.and_then(|r| r.stop_error.clone()),
+            }),
+            connected: parsed.runtime_connected,
+            runtime_read_only: parsed.runtime_read_only,
+            runtime_diagnostics: Some(json!({
+                "execution_scope": { "kind": "operational_sdk" },
+                "authority": { "model_writable": !parsed.runtime_read_only },
+                "robot_id": "x2",
+                "runtime_state": rt_state,
+                "execution_identity": {
+                    "runtime_session": rt_ref.map(|r| r.runtime_session.as_str()).unwrap_or("—"),
+                    "highest_control_epoch": exec_epoch,
+                    "active_control_epoch": if parsed.runtime_read_only { Value::Null } else { json!(exec_epoch) }
+                },
+                "blockers": parsed.blockers,
+            })),
+            execution_available: parsed.execution_available,
+            phase: parsed.phase.clone(),
+            generation: parsed.generation,
+            models: vec![],
+            motion_clips: vec![],
+            verified_configs: vec![],
+            selected_model: None,
+            mode: None,
+            config_id: None,
+            task: parsed.active_task.as_ref().map(|t| t.task_id.clone()),
+            source: SourceDiagnostics {
+                kind: "hardware".into(),
+                connected: rt_ref.is_some_and(|r| r.ros2_connected),
+                device_id: rt_ref.map(|r| r.robot_sn.clone()),
+                stream_id: rt_ref.map(|r| r.runtime_session.clone()),
+                receive_age_ms: rt_ref.and_then(|r| r.mc.age_ms),
+                reasons: vec![],
+            },
+            blockers: parsed.blockers.clone(),
+        };
+        x2_snap = Some(parsed);
+        (backend, None, None, Value::Null, vec![], None)
+    } else if value["schema"]=="embodied.policy.backend/v1" {
         let mut backend: BackendSnapshot=serde_json::from_value(value["backend"].clone()).map_err(|_|"invalid_policy_backend_snapshot")?;
         backend.metrics["inference_service"]=service_info(Some(&response.service),true);
         let clips = backend.motion_clips.iter().map(|c| c.id.clone()).collect();
@@ -575,6 +735,9 @@ fn apply(cache: &Arc<Mutex<Cached>>, response: Response) -> Result<BackendReceip
         rpent_state,
         rpent_task,
     };
+    if let Some(xs) = x2_snap {
+        c.x2 = Some(xs);
+    }
     c.snapshot = snapshot;
     c.service = Some(response.service);
     c.observed = Some(Instant::now());
@@ -583,6 +746,13 @@ fn apply(cache: &Arc<Mutex<Cached>>, response: Response) -> Result<BackendReceip
 impl RemotePolicyBackend {
     pub fn rpent_client(&self) -> RpentPolicyClient {
         RpentPolicyClient {
+            cache: self.cache.clone(),
+            commands: self.commands.clone(),
+        }
+    }
+
+    pub fn x2_client(&self) -> X2PolicyClient {
+        X2PolicyClient {
             cache: self.cache.clone(),
             commands: self.commands.clone(),
         }
@@ -601,6 +771,7 @@ impl RemotePolicyBackend {
         let cache = Arc::new(Mutex::new(Cached {
             snapshot: offline(unavailable.snapshot(), None),
             rpent: RpentSnapshot::default(),
+            x2: None,
             service: None,
             observed: None,
         }));
@@ -773,7 +944,7 @@ mod cache_order_tests {
     #[test]
     fn delayed_poll_cannot_undo_receipt_but_new_process_can_reset_generation(){
         let mut unavailable=UnavailableBackend;
-        let cache=Arc::new(Mutex::new(Cached {snapshot:unavailable.snapshot(),rpent:RpentSnapshot::default(),service:None,observed:None}));
+        let cache=Arc::new(Mutex::new(Cached {snapshot:unavailable.snapshot(),rpent:RpentSnapshot::default(),x2:None,service:None,observed:None}));
         apply(&cache,reply("first",11)).unwrap();
         assert_eq!(apply(&cache,reply("first",9)).unwrap().generation,11);
         assert_eq!(cache.lock().unwrap().snapshot.generation,11);

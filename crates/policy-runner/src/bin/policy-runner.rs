@@ -11,6 +11,8 @@ struct Args {
     config: PathBuf,
     #[arg(long)]
     socket: PathBuf,
+    #[arg(long)]
+    adapter: Option<String>,
 }
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: libc::c_int) {
@@ -34,5 +36,5 @@ fn run() -> Result<(), String> {
             }
         }
     }
-    service_rpc::run_file(&args.config, &args.socket, &SHUTDOWN)
+    service_rpc::run_file_with_adapter(&args.config, &args.socket, args.adapter.as_deref(), &SHUTDOWN)
 }

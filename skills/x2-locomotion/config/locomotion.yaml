@@ -1,0 +1,12 @@
+control_core:
+  base_url: "http://127.0.0.1:8772"
+  timeout_s: 3.0
+
+defaults:
+  vx_m_s: 0.25
+  vy_m_s: 0.25
+  wz_rad_s: 0.30
+  ttl_ms: 300
+  renew_interval_s: 0.12
+  max_duration_s: 8.0
+  min_front_obstacle_m: 0.35

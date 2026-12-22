@@ -4,6 +4,9 @@
 
 | 设计 | 范围 | 状态 |
 | --- | --- | --- |
+| [Agent 具体实现、控制台测试台与 X2 视觉-IK 抓取 Skill 设计（HTML）](2026-12-18-system2-implementation-and-ik-skill.html) | Rust crate `crates/agent` 完整目录与异步代码、参考 `unitree_robotskills` 的 `skills/` 规范、`x2-ik-manipulation`（视觉 3D 定位 → 14-DOF IK → `control-core` 执行）以及 Console 控制台下方对话/语音与工具/手部/移动动作可视化测试台设计 | 详细实现设计稿；未实施 |
+| [灵犀 X2 商超导购第一阶段：高级控制、全传感接入与控制台集成](2026-12-17-lingxi-x2-highlevel-retail-phase1.md) | 灵犀 X2 `Business` 模式高级接口（平地移动、上肢与 OmniPicker 夹爪、一键停止恢复站立）、5×RGB/Depth/LiDAR 全传感接入、`control-core` → `policy-runner`（`x2-passthrough` 直通模式，无 ONNX）→ `robot-runtime` 三进程链路与控制台集成 | 设计稿；未实施 |
+| [Agent System 2 层架构设计（HTML）](2026-12-15-system2-agent-architecture.html) | 事件驱动异步 Agent Loop、Flash 快模型、Task Judger 与双队列、分层记忆与 SLAM 上下文、声明式 Skills SOP 及 `post-bemimic`（灵犀 X2）能力驱动 HTTP 接口 | 设计稿；未实施 |
 | [Policy-Runner 多模型与多算法适配架构升级](2026-12-05-policy-runner-model-adapter-architecture.md) | 终端推理后端升级、统一算法适配层（BFM/SuperMimic/MorphMimic）、可复用 I/O 积木与配置驱动装配 | Phase 1-3 及 BFM/SuperMimic/MorphMimic 软件适配与单测已落地；真机模型包 golden、终端板基准与真机动作待验收 |
 | [浏览器命令与机器人自主执行](browser-independent-control.md) | 移除浏览器独占操作权、心跳与生命周期停止 | 已部署，未使能推理与页面检查通过；真实动作待验收 |
 | [BlinkMorph 7000 与连续站立控制](blinkmorph-7000-controller.md) | 新权重、半蹲起身、最终站姿和运行中切换参考 | 已实现并正常部署；未使能推理验证通过，真实动作待验收 |

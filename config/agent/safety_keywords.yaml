@@ -1,0 +1,14 @@
+# L0 Deterministic Emergency Stop Keywords (<10ms fast path -> POST /v1/stop)
+keywords:
+  - "停下"
+  - "停止"
+  - "别动"
+  - "急停"
+  - "快停"
+  - "小心"
+  - "住手"
+  - "stop"
+  - "halt"
+  - "freeze"
+  - "abort"
+  - "emergency"

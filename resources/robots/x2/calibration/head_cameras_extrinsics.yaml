@@ -1,0 +1,17 @@
+# Residual hand-eye calibration corrections (left-multiplied in base_link frame: T_base_cam_eff = T_base_corr @ T_base_cam_nominal).
+# Persisted overrides live in /home/agi/embodied_edge/config/calibration/head_cameras_extrinsics.yaml on X2.
+calibrated: false
+method: "nominal_urdf"
+cameras:
+  front_center:
+    translation_m: [0.0, 0.0, 0.0]
+    rpy_rad: [0.0, 0.0, 0.0]
+  stereo_left:
+    translation_m: [0.0, 0.0, 0.0]
+    rpy_rad: [0.0, 0.0, 0.0]
+  rgbd_head_front:
+    translation_m: [0.0, 0.0, 0.0]
+    rpy_rad: [0.0, 0.0, 0.0]
+tcp_offsets_m:
+  left: [0.0, 0.0, -0.14]
+  right: [0.0, 0.0, -0.14]

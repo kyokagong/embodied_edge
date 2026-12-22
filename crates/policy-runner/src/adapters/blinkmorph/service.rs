@@ -922,6 +922,7 @@ impl Controller {
                     episode: None,
                     binding: None,
                     clip_frame: 0,
+                    walk_hold: None,
                     pico: None,
                     pico_teleop: None,
                     pico_receiver,
@@ -1327,6 +1328,7 @@ struct Worker {
     episode: Option<Episode>,
     binding: Option<Binding>,
     clip_frame: usize,
+    walk_hold: Option<WalkHoldState>,
     pico: Option<HumanSample>,
     pico_teleop: Option<PicoTeleop>,
     pico_receiver: Option<PicoReceiver>,
@@ -1870,6 +1872,7 @@ impl Worker {
         self.standing_task = None;
         self.standing_kind = None;
         self.standing_entry = None;
+        self.walk_hold = None;
         self.standing_wait_started = None;
         self.hoisted_limits_cache = None;
         self.lift_guard.reset();
@@ -2227,6 +2230,7 @@ impl Worker {
         // attenuating live policy balance output for 25 frames causes immediate falls.
         self.standing_entry = None;
         self.clip_frame = 0;
+        self.walk_hold = None;
         Ok(())
     }
     fn request_standing(&mut self, kind: EntryKind) -> Result<(), String> {
@@ -2725,6 +2729,19 @@ impl Worker {
                         };
                     }
                 } else {
+                    if self.snap.phase == "running"
+                        && self.snap.mode == Mode::Motion
+                        && self.standing_task.is_none()
+                    {
+                        if let Some(wh) = &mut self.walk_hold {
+                            // Release during hold-to-walk: finish the current gait cycle
+                            // and glide smoothly through [loop_end..frames] into neutral.
+                            wh.held = false;
+                            wh.exiting = true;
+                            self.snap.generation += 1;
+                            return Ok(());
+                        }
+                    }
                     self.request_standing(EntryKind::Neutral)?
                 }
             }
@@ -2790,10 +2807,32 @@ impl Worker {
                     self.snap.generation += 1;
                     return Ok(());
                 }
-                if !self.clips.iter().any(|c| c.name == id) {
-                    return Err("unknown_motion_candidate".into());
-                }
+                let selected_walk = self
+                    .clips
+                    .iter()
+                    .find(|c| c.name == id)
+                    .ok_or("unknown_motion_candidate")?
+                    .walk_window
+                    .clone();
                 if self.snap.phase == "running" && self.snap.mode == Mode::Motion {
+                    if let Some(ww) = &selected_walk {
+                        if self
+                            .walk_hold
+                            .as_ref()
+                            .is_some_and(|w| w.clip_name == id)
+                            && self.standing_task.is_none()
+                            && self.clip_frame < ww.loop_end
+                        {
+                            // Already walking in this direction (e.g. re-held before exit
+                            // crossed loop_end): keep looping with zero discontinuity.
+                            if let Some(w) = &mut self.walk_hold {
+                                w.held = true;
+                                w.exiting = false;
+                            }
+                            self.snap.generation += 1;
+                            return Ok(());
+                        }
+                    }
                     self.transition_task(&id)?;
                     self.clear_pico_teleop();
                     self.standing_task = None;
@@ -2804,8 +2843,20 @@ impl Worker {
                         stage: "idle".into(),
                         ..StandingStatus::default()
                     };
-                    self.snap.selected_clip = Some(id);
-                    self.clip_frame = 0;
+                    self.snap.selected_clip = Some(id.clone());
+                    if let Some(ww) = selected_walk {
+                        self.clip_frame = ww.entry_start;
+                        self.walk_hold = Some(WalkHoldState {
+                            clip_name: id,
+                            held: true,
+                            exiting: false,
+                            acc_pos_xy: [0., 0.],
+                            acc_yaw: [1., 0., 0., 0.],
+                        });
+                    } else {
+                        self.clip_frame = 0;
+                        self.walk_hold = None;
+                    }
                     self.snap.generation += 1;
                     return Ok(());
                 }
@@ -2815,6 +2866,7 @@ impl Worker {
                 }
                 self.snap.selected_clip = Some(id);
                 self.clip_frame = 0;
+                self.walk_hold = None;
             }
             Command::Prepare { mode } => {
                 if self.active_adapter == ActiveAdapter::BfmZeroV18 {
@@ -3204,7 +3256,22 @@ impl Worker {
                     task.feedback_window()
                 } else {
                     let clip = self.clips.iter().find(|c| Some(&c.name) == self.snap.selected_clip.as_ref()).ok_or("motion_not_selected")?;
-                    compact_clip_window(clip, self.clip_frame)?
+                    if let (Some(wh), Some(ww)) = (&self.walk_hold, &clip.walk_window) {
+                        let start = if self.clip_frame > ww.entry_start {
+                            self.clip_frame - 1
+                        } else {
+                            self.clip_frame
+                        };
+                        let w = walk_lookahead_frames(clip, ww, start, wh, 4)?;
+                        let rem = if wh.held && !wh.exiting {
+                            3
+                        } else {
+                            clip.frames.len().saturating_sub(1).saturating_sub(start).min(3)
+                        };
+                        (std::array::from_fn(|i| w[i].clone()), rem)
+                    } else {
+                        compact_clip_window(clip, self.clip_frame)?
+                    }
                 };
                 Some(feedback.build(&fb_key, &self.profile, &o.q, o.pelvis_quaternion, o.world_odometry.as_ref(), &frames, remaining)?)
             } else {
@@ -3252,6 +3319,9 @@ impl Worker {
                     reference_frame = clip.frames.len() - 1;
                     last.qd = [0.; 29];
                     motion_goal(std::slice::from_ref(&last), 0, anchor)?.to_vec()
+                } else if let (Some(wh), Some(ww)) = (&self.walk_hold, &clip.walk_window) {
+                    let lookahead = walk_lookahead_frames(clip, ww, self.clip_frame, wh, 10)?;
+                    motion_goal(&lookahead, 0, anchor)?.to_vec()
                 } else {
                     motion_goal(&clip.frames, self.clip_frame, anchor)?.to_vec()
                 }
@@ -3658,17 +3728,48 @@ impl Worker {
             && self.snap.mode == Mode::Motion
             && self.h1_hold_reference.is_none()
         {
-            let clip = self
+            let clip_idx = self
                 .clips
                 .iter()
-                .find(|c| Some(&c.name) == self.snap.selected_clip.as_ref())
+                .position(|c| Some(&c.name) == self.snap.selected_clip.as_ref())
                 .unwrap();
-            self.clip_frame = self.clip_frame.saturating_add(1).min(clip.frames.len());
-            if self.clip_frame == clip.frames.len() && self.standing_plan.is_some() {
-                // The final clip target already has an SDK receipt. Reuse its
-                // observation for the neutral reference, retaining the epoch and history.
-                let kind = self.snap.standing_entry(EntryKind::Neutral)?;
-                self.transition_to_standing(kind, &o)?;
+            let clip_len = self.clips[clip_idx].frames.len();
+            let ww = self.clips[clip_idx].walk_window.clone();
+            let mut wrapped = false;
+            if let (Some(wh), Some(ww)) = (&mut self.walk_hold, ww) {
+                if ww.loopable && wh.held && !wh.exiting && self.clip_frame + 1 == ww.loop_end {
+                    let (nx, ny) = walk_advance_wrap(
+                        wh.acc_pos_xy,
+                        wh.acc_yaw,
+                        &self.clips[clip_idx].frames[ww.loop_start],
+                        &self.clips[clip_idx].frames[ww.loop_end],
+                    )?;
+                    wh.acc_pos_xy = nx;
+                    wh.acc_yaw = ny;
+                    self.clip_frame = ww.loop_start;
+                    wrapped = true;
+                } else if !ww.loopable && wh.held && !wh.exiting && self.clip_frame + 1 >= clip_len {
+                    let (nx, ny) = walk_advance_wrap(
+                        wh.acc_pos_xy,
+                        wh.acc_yaw,
+                        &self.clips[clip_idx].frames[ww.entry_start],
+                        self.clips[clip_idx].frames.last().ok_or("motion_reference_empty")?,
+                    )?;
+                    wh.acc_pos_xy = nx;
+                    wh.acc_yaw = ny;
+                    self.clip_frame = ww.entry_start;
+                    wrapped = true;
+                }
+            }
+            if !wrapped {
+                self.clip_frame = self.clip_frame.saturating_add(1).min(clip_len);
+                if self.clip_frame == clip_len && self.standing_plan.is_some() {
+                    // The final clip target already has an SDK receipt. Reuse its
+                    // observation for the neutral reference, retaining the epoch and history.
+                    self.walk_hold = None;
+                    let kind = self.snap.standing_entry(EntryKind::Neutral)?;
+                    self.transition_to_standing(kind, &o)?;
+                }
             }
         }
         Ok(())
@@ -3949,6 +4050,7 @@ impl Worker {
         self.standing_task = None;
         self.standing_kind = None;
         self.standing_entry = None;
+        self.walk_hold = None;
         self.standing_wait_started = None;
         self.hoisted_limits_cache = None;
         self.lift_guard.reset();
@@ -5562,4 +5664,159 @@ fn record_compact_feedback(snap:&mut Snapshot,feedback:&[f32;160],provenance:&se
  record["ref_feedback_source"]=provenance.clone();
  record["input_contract"]="mimic-compact-ref-feedback/v1".into();
  record["normalization_and_masks"]="frozen_in_graph".into();Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct WalkHoldState {
+    clip_name: String,
+    held: bool,
+    exiting: bool,
+    acc_pos_xy: [f32; 2],
+    acc_yaw: [f32; 4],
+}
+
+fn walk_transform_frame(
+    f: &super::features::MotionFrame,
+    acc_xy: [f32; 2],
+    acc_yaw: [f32; 4],
+) -> Result<super::features::MotionFrame, String> {
+    use super::features::{mul, rotate, unit};
+    let rp = rotate(acc_yaw, f.pelvis_position);
+    let ra = rotate(acc_yaw, f.anchor_position);
+    Ok(super::features::MotionFrame {
+        q: f.q,
+        qd: f.qd,
+        pelvis_position: [acc_xy[0] + rp[0], acc_xy[1] + rp[1], f.pelvis_position[2]],
+        pelvis_quaternion: unit(mul(acc_yaw, f.pelvis_quaternion))?,
+        anchor_position: [acc_xy[0] + ra[0], acc_xy[1] + ra[1], f.anchor_position[2]],
+        anchor_quaternion: unit(mul(acc_yaw, f.anchor_quaternion))?,
+    })
+}
+
+fn walk_advance_wrap(
+    acc_xy: [f32; 2],
+    acc_yaw: [f32; 4],
+    f_start: &super::features::MotionFrame,
+    f_end: &super::features::MotionFrame,
+) -> Result<([f32; 2], [f32; 4]), String> {
+    use super::features::{inv, mul, rotate, unit, yaw};
+    let q_cycle = unit(mul(
+        yaw(f_end.pelvis_quaternion)?,
+        inv(yaw(f_start.pelvis_quaternion)?),
+    ))?;
+    let end_rot = rotate(acc_yaw, f_end.pelvis_position);
+    let end_world_x = acc_xy[0] + end_rot[0];
+    let end_world_y = acc_xy[1] + end_rot[1];
+    let new_yaw = unit(mul(acc_yaw, q_cycle))?;
+    let start_rot = rotate(new_yaw, f_start.pelvis_position);
+    Ok(([end_world_x - start_rot[0], end_world_y - start_rot[1]], new_yaw))
+}
+
+fn walk_lookahead_frames(
+    clip: &Clip,
+    ww: &super::reference::WalkWindow,
+    start_frame: usize,
+    state: &WalkHoldState,
+    count: usize,
+) -> Result<Vec<super::features::MotionFrame>, String> {
+    if clip.frames.is_empty() {
+        return Err("motion_reference_empty".into());
+    }
+    let last_idx = clip.frames.len() - 1;
+    let mut idx = start_frame.min(last_idx);
+    let mut xy = state.acc_pos_xy;
+    let mut yq = state.acc_yaw;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(walk_transform_frame(&clip.frames[idx], xy, yq)?);
+        if ww.loopable && state.held && !state.exiting && idx + 1 == ww.loop_end {
+            let (nx, ny) = walk_advance_wrap(
+                xy,
+                yq,
+                &clip.frames[ww.loop_start],
+                &clip.frames[ww.loop_end],
+            )?;
+            xy = nx;
+            yq = ny;
+            idx = ww.loop_start;
+        } else if !ww.loopable && state.held && !state.exiting && idx == last_idx {
+            let (nx, ny) = walk_advance_wrap(
+                xy,
+                yq,
+                &clip.frames[ww.entry_start],
+                &clip.frames[last_idx],
+            )?;
+            xy = nx;
+            yq = ny;
+            idx = ww.entry_start;
+        } else if idx < last_idx {
+            idx += 1;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod walk_hold_tests {
+    use super::*;
+    use super::super::features::MotionFrame;
+    use super::super::reference::WalkWindow;
+
+    #[test]
+    fn walk_loop_wrap_accumulates_planar_pose_with_zero_seam_jump() {
+        let mut frames = Vec::new();
+        // 10 frames: linear forward walk +0.05 m/frame, slight yaw +0.02 rad/frame
+        // Loop [2..6]: frame 2 and frame 6 share identical q/qd and z, differ by (0.20 m, +0.08 rad).
+        for i in 0..10 {
+            let x = i as f32 * 0.05;
+            let yaw_rad = i as f32 * 0.02;
+            let q = [(0.5 * yaw_rad).cos(), 0.0, 0.0, (0.5 * yaw_rad).sin()];
+            let mut j = [0.0f32; 29];
+            j[0] = ((i - 2) as f32 * std::f32::consts::PI * 0.5).sin();
+            frames.push(MotionFrame {
+                q: j,
+                qd: [0.0; 29],
+                pelvis_position: [x, 0.0, 0.42],
+                pelvis_quaternion: q,
+                anchor_position: [x, 0.0, 0.55],
+                anchor_quaternion: q,
+            });
+        }
+        let clip = Clip {
+            name: "walk_forward".into(),
+            frames,
+            walk_window: Some(WalkWindow {
+                entry_start: 1,
+                loop_start: 2,
+                loop_end: 6,
+                loopable: true,
+            }),
+        };
+        let ww = clip.walk_window.as_ref().unwrap();
+        let st = WalkHoldState {
+            clip_name: "walk_forward".into(),
+            held: true,
+            exiting: false,
+            acc_pos_xy: [0.0, 0.0],
+            acc_yaw: [1.0, 0.0, 0.0, 0.0],
+        };
+        // Starting at frame 4 (2 frames before loop_end=6):
+        // step 0 -> frame 4, step 1 -> frame 5, step 2 -> wraps to frame 2 (must match frame 6 pos/quat!)
+        let win = walk_lookahead_frames(&clip, ww, 4, &st, 6).unwrap();
+        let ref_end = &clip.frames[6];
+        assert!((win[2].pelvis_position[0] - ref_end.pelvis_position[0]).abs() < 1e-5);
+        assert!((win[2].pelvis_position[1] - ref_end.pelvis_position[1]).abs() < 1e-5);
+        assert!((win[2].pelvis_position[2] - ref_end.pelvis_position[2]).abs() < 1e-5);
+        for k in 0..4 {
+            assert!((win[2].pelvis_quaternion[k] - ref_end.pelvis_quaternion[k]).abs() < 1e-5);
+        }
+        // When exiting=true, it must NOT wrap and must continue cleanly to frame 9.
+        let exiting = WalkHoldState {
+            held: false,
+            exiting: true,
+            ..st
+        };
+        let exit_win = walk_lookahead_frames(&clip, ww, 4, &exiting, 6).unwrap();
+        assert!((exit_win[5].pelvis_position[0] - clip.frames[9].pelvis_position[0]).abs() < 1e-5);
+    }
 }

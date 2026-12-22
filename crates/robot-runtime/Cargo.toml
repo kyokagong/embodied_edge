@@ -16,6 +16,7 @@ default = []
 execution-v3=["dep:libc","dep:sha2","edge-core/execution-v3"]
 supermimic=["dep:libc","dep:bincode","dep:hmac","dep:sha2"]
 ros2=["dep:r2r","dep:futures"]
+x2-ros2=["dep:r2r","dep:futures"]
 scheduler-probe=["dep:libc"]
 [dependencies]
 tokio={version="1",features=["rt-multi-thread","macros","signal"]}
@@ -66,4 +67,9 @@ required-features=["ros2","execution-v3"]
 [[bin]]
 name="bumi-sdk-server"
 path="src/bin/bumi-sdk-server.rs"
+required-features=["execution-v3"]
+
+[[bin]]
+name="x2-sdk-server"
+path="src/bin/x2-sdk-server.rs"
 required-features=["execution-v3"]

@@ -33,3 +33,5 @@ pub mod rpent_api;
 pub mod trial_http;
 
 pub mod bumi;
+
+pub mod x2;

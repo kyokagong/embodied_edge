@@ -1,22 +1,868 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="blinkmorph-token" content="__CONTROL_TOKEN__"><meta name="console-robot" content="__CONSOLE_ROBOT__"><title>本体控制台</title><link rel="stylesheet" href="/blinkmorph/control.css"><script src="/console.js" defer></script><script src="/blinkmorph/control.js" defer></script><link rel="stylesheet" href="/telemetry.css"></head><body><main>
-<header><div><p class="eyebrow">EMBODIED EDGE · CONTROL CONSOLE</p><h1 id="console-title">本体控制台</h1><p class="intro">独立 policy-runner 推理服务、模型与任务状态。遥操输入、运行时观测与任务状态分开显示；回放和合成输入不授予真机权限。</p></div><a data-console-capability="pico" href="/pico/setup" class="button secondary">PICO 接入与标定</a></header>
-<nav class="actions" aria-label="现场接入与诊断"><a data-console-capability="pico" href="/pico/setup">四点接入、标定、原始预览与录制 →</a><a id="feedback-link" href="/v1/q1/feedback">SDK 实测 JSON →</a></nav>
-<p id="message" class="notice" role="status" aria-live="polite">正在读取控制服务状态…</p>
-<section class="card" data-console-capability="recovery" aria-label="故障恢复"><div class="actions"><button id="recover-control" type="button" disabled>一键恢复</button></div><p>恢复会停止当前控制并重启项目SDK、策略与页面服务，当前控制会被停止，请先确认机器人已可靠支撑。完成后控制服务就绪，不会继续旧动作或自动站起。</p><p id="recovery-status" class="control-cell" role="status" aria-live="polite">正在检查恢复状态</p></section>
-<section class="control-data-section"><div class="control-data-scroll"><table class="control-data-table" aria-label="调度器与任务"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody><tr><th scope="row">控制服务 HTTP</th><td><div class="control-cell" id="http-status">尚未读取</div></td></tr><tr><th scope="row">SDK 连接</th><td><div class="control-cell" id="sdk-status">未知</div></td></tr><tr><th scope="row">SDK 运行状态</th><td><div class="control-cell" id="sdk-state">未知</div></td></tr><tr><th scope="row">SDK 写入配置</th><td><div class="control-cell" id="sdk-write">未知</div></td></tr><tr><th scope="row">SDK 启动校验</th><td><div class="control-cell" id="startup-check">等待校验</div></td></tr><tr><th scope="row">控制台访问</th><td><div class="control-cell" id="session-status">未知</div></td></tr><tr><th scope="row">最近成功读取（本机时间）</th><td><div class="control-cell" id="last-state-read">尚未成功读取</div></td></tr><tr><th scope="row">动作任务</th><td><div class="control-cell" id="phase">未知</div></td></tr><tr><th scope="row">操作请求代际</th><td><div class="control-cell" id="generation">—</div></td></tr><tr><th scope="row">SDK 运行会话</th><td><div class="control-cell" id="execution-session">—</div></td></tr><tr><th scope="row">SDK 最高已分配执行代际</th><td><div class="control-cell" id="execution-highest">—</div></td></tr><tr><th scope="row">SDK 当前绑定执行代际</th><td><div class="control-cell" id="execution-active">—</div></td></tr><tr><th scope="row">任务</th><td><div class="control-cell" id="task">—</div></td></tr><tr><th scope="row">策略执行环境</th><td><div class="control-cell" id="source">未知</div></td></tr><tr><th scope="row">运行时观测延迟</th><td><div class="control-cell" id="age">—</div></td></tr><tr><th scope="row">已发布目标（软件计数）</th><td><div class="control-cell" id="published">—</div></td></tr><tr><th scope="row">持续推理预览</th><td><div class="control-cell" id="preview-status">等待预览</div></td></tr><tr><th scope="row">策略推理</th><td><div class="control-cell" id="inference">尚未运行</div></td></tr></tbody></table></div></section>
-<section class="card" aria-labelledby="fault-title"><h2 id="fault-title">故障与执行阻塞 · <span id="fault-count">—</span> 项</h2><p>分别展示接口、策略调度、SDK与控制请求的实际报告。连接恢复不等于调度故障已清除；错误解释不能代替根因定位。</p><div class="control-data-scroll fault-panel"><table class="control-data-table fault-table" aria-label="故障与阻塞原因"><thead><tr><th>来源</th><th>具体原因</th><th>原始错误 / 状态码</th><th>排查方向</th></tr></thead><tbody id="fault-list"></tbody></table></div></section>
-<section class="card"><h2>项目服务管理</h2><p data-console-capability="service_management">先停止动作并失能，再关闭策略服务。关闭控制台后需从 PC 启动；操作接受后请看实际进程状态。</p><div class="control-data-scroll"><table class="control-data-table" aria-label="项目服务状态"><thead><tr><th>服务</th><th>进程 / 就绪状态</th><th>操作</th></tr></thead><tbody><tr><th>robot-runtime / SDK</th><td><div class="control-cell" id="service-sdk">未知</div></td><td><button id="service-start-sdk" disabled>启动</button> <button id="service-stop-sdk" disabled>关闭服务</button></td></tr><tr><th>policy-runner</th><td><div class="control-cell" id="service-policy">未知</div></td><td><button id="service-start-policy" disabled>启动</button> <button id="service-stop-policy" disabled>关闭服务</button></td></tr><tr><th>control-core / 页面</th><td><div class="control-cell" id="service-console">未知</div></td><td><button id="service-start-console" disabled>启动</button> <button id="service-stop-console" disabled>关闭服务</button></td></tr></tbody></table></div><p id="service-message" class="control-cell">正在读取项目进程状态</p></section>
-<section class="card" aria-labelledby="policy-title"><h2 id="policy-title">统一推理服务</h2><div class="control-data-scroll"><table class="control-data-table" aria-label="实时状态"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody><tr><th scope="row">服务进程</th><td><div class="control-cell" id="policy-service">未知</div></td></tr><tr><th scope="row">实例 / PID</th><td><div class="control-cell" id="policy-instance">—</div></td></tr><tr><th scope="row">推理引擎 / 模型契约</th><td><div class="control-cell" id="policy-engine">未知</div></td></tr><tr><th scope="row">模型 / 预热</th><td><div class="control-cell" id="policy-model">未知</div></td></tr><tr><th scope="row">任务执行条件</th><td><div class="control-cell" id="policy-execution">未知</div></td></tr></tbody></table></div><p>policy-runner 独立加载兼容模型包与配置；同契约模型版本共用一个服务进程。模型加载、实际推理、机器人执行权限分别确认。</p></section>
-<section class="card"><h2>Controller · 本体控制</h2><div class="control-data-scroll"><table class="control-data-table" aria-label="任务执行条件"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody><tr><th scope="row">任务执行条件</th><td><div class="control-cell" id="blockers">等待后端条件。</div></td></tr></tbody></table></div><div class="form-grid"><label>模型<select id="model"></select></label><label>模式<select id="mode"><option value="motion">模式1 · 动作跟随（指定动作）</option><option value="human_h1">模式2 · PICO 遥操</option></select></label><label>动作片段<select id="clip"></select></label><label>已验证配置<select id="config"></select></label></div><div class="control-data-scroll"><table class="control-data-table" aria-label="后端当前选择"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody><tr><th scope="row">后端当前选择</th><td><div class="control-cell" id="selection-state">后端当前选择未知。</div></td></tr></tbody></table></div><div class="control-data-scroll"><table class="control-data-table" aria-label="配置状态"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody><tr><th scope="row">配置状态</th><td><div class="control-cell" id="config-status">浏览器草稿不会进入已验证配置列表。</div></td></tr></tbody></table></div><p data-console-capability="motion" id="mode-description">动作模型：指定动作、训练起身与站立参考。</p><p data-console-capability="pico" id="collection-status" role="status">尚未采集</p><div class="actions"><button data-console-capability="pico" id="pico-reconnect" type="button" class="secondary">PICO 重连</button></div><p data-console-capability="pico" id="pico-reconnect-status" role="status">连接恢复后自动更新 H1 绑定。</p>
-<div class="actions"><label><input id="debug-enabled" type="checkbox" disabled> 详细 Debug 日志</label></div>
-<p id="debug-status" role="status">正在检查诊断服务</p>
-<div class="actions"><button id="debug-copy-trace" type="button" class="secondary" disabled>复制 Trace ID</button>
-<button id="debug-copy-path" type="button" class="secondary" disabled>复制日志目录</button></div><div class="actions" data-console-capability="preview_tasks" hidden><button id="prepare-task" disabled>准备任务（不使能）</button><button id="preview-task" disabled>推理预览（不使能）</button><button id="cancel-task" disabled>取消任务</button></div><p id="reference-progress" role="status"></p><div class="actions"><button id="enable-control" disabled>使能（准备）</button><button id="stand-up" disabled>站起来</button><button id="start" disabled>播放动作</button><button id="stop-and-stand" disabled>停止并回中立</button><button id="stop" disabled class="secondary">无阻尼失能</button><button id="damped-stop" disabled class="secondary">阻尼停止</button></div><div id="bfm-drive-panel" hidden><p id="bfm-drive-status" role="status">行走方向控制（站立运行中可用 · 快捷键 W/A/S/D/Q/E/Space 或方向键）</p><div class="actions"><label id="bfm-speed-wrap">前进速度<select id="bfm-speed"><option value="250">0.25 m/s（推荐起步）</option><option value="350">0.35 m/s（中速）</option></select></label><button id="bfm-rot-left" type="button" disabled>↺ 左旋</button><button id="bfm-fwd" type="button" disabled>↑ 前进</button><button id="bfm-rot-right" type="button" disabled>↻ 右旋</button></div><div class="actions"><button id="bfm-left" type="button" disabled>← 左移</button><button id="bfm-halt" type="button" class="secondary" disabled>■ 停步站立</button><button id="bfm-right" type="button" disabled>→ 右移</button><button id="bfm-back" type="button" class="secondary" disabled>↓ 后退</button></div></div><p id="temperature-blockers" role="status" hidden></p><div class="control-data-scroll"><table class="control-data-table" aria-label="站姿状态"><tbody><tr><th>策略控制状态</th><td><div class="control-cell" id="standing-status" role="status">等待数据</div></td></tr></tbody></table></div><p id="motor-power-status" role="status">尚无全关节停止记录；停止保持驱动与关节反馈运行。</p><div class="control-data-scroll"><table class="control-data-table" aria-label="最近操作结果"><tbody><tr><th scope="row">最近操作结果</th><td><div class="control-cell" id="operation-message" role="status">尚未发起操作</div></td></tr></tbody></table></div><p data-console-capability="q1_joint_stop">使能（准备）只建立控制准备状态。站起来会检查当前姿态，匹配后执行起身并持续保持站立，也可以从未使能状态一键开始。站立保持后可以播放动作，或选择 PICO 模式并点击“启动 PICO 遥操”。停止并回中立只切换到动作库的垂手站姿参考，策略持续推理和输出，不失能；无阻尼失能会停止policy并发送全22轴零刚度、零阻尼命令；阻尼停止的 damping=5。两者保持驱动和关节反馈，执行前须确认可靠支撑已承重。页面失焦、关闭或断网不影响机器人当前任务；通过停止或失能按钮结束控制。实际结果以关节反馈和现场观测为准。</p></section>
-<section class="card"><h2>运行时诊断</h2><div class="control-data-scroll"><table class="control-data-table" aria-label="运行时诊断"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody><tr><th scope="row">运行时诊断</th><td><div class="control-cell" id="diagnostics">等待数据。</div></td></tr></tbody></table></div><p>上方执行环境描述机器人运行通道。模拟 SDK 的计数只证明软件发布，不表示真实机器人动作；PICO 输入来源在下方单独显示。</p></section>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="blinkmorph-token" content="__CONTROL_TOKEN__">
+  <meta name="console-robot" content="__CONSOLE_ROBOT__">
+  <title>Console 控制台</title>
+  <link rel="stylesheet" href="/telemetry.css">
+  <link rel="stylesheet" href="/console/control.css">
+  <link rel="stylesheet" href="/console/agent_workbench.css">
+  <script src="/console.js" defer></script>
+  <script src="/console/control.js" defer></script>
+  <script src="/console/agent_workbench.js" defer></script>
+</head>
+<body class="console-shell">
+  <header class="console-hud">
+    <div class="hud-left">
+      <div class="hud-brand-row">
+        <span class="hud-beacon" id="hud-beacon" aria-hidden="true"></span>
+        <span class="eyebrow">EMBODIED EDGE // UNIFIED CONSOLE</span>
+        <span class="hud-robot-meta" id="hud-robot-meta">READY</span>
+      </div>
+      <div class="hud-title-row">
+        <h1 id="console-title">Console 控制台</h1>
+        <div class="hud-pills" id="hud-pills" aria-label="实时状态摘要"></div>
+      </div>
+    </div>
+    <div class="hud-right">
+      <button type="button" id="hud-estop" class="x2-estop-btn hud-estop-btn" data-console-capability="x2_highlevel" hidden disabled>■ 急停并恢复站立 (Esc / Space)</button>
+      <a data-console-capability="pico" href="/pico/setup" class="button secondary">PICO 接入与标定</a>
+      <a id="feedback-link" href="/v1/q1/feedback" class="button ghost">遥测 JSON →</a>
+    </div>
+  </header>
 
-<section class="card" data-console-capability="pico"><h2>PICO v2 五点预览</h2><p><strong>五点示意，非完整骨架。</strong>显示骨盆、左右脚踝与左右手腕。四点配置中的骨盆使用 PICO SDK 解算，并明确标为估算；不补造头显位置或其他关节。合成、回放与模拟 SDK 执行是不同状态。</p><div class="control-data-scroll"><table class="control-data-table" aria-label="实时状态"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody><tr><th scope="row">PICO 输入来源</th><td><div class="control-cell" id="pico-source">未知</div></td></tr><tr><th scope="row">验证后经过时间</th><td><div class="control-cell" id="pico-age">—</div></td></tr><tr><th scope="row">输入配置</th><td><div class="control-cell" id="pico-input-profile">未知</div></td></tr><tr><th scope="row">标定状态</th><td><div class="control-cell" id="pico-calibration">未知</div></td></tr></tbody></table></div><div class="control-data-scroll"><table class="control-data-table" aria-label="PICO 诊断"><thead><tr><th>字段</th><th>值</th></tr></thead><tbody><tr><th scope="row">PICO 诊断</th><td><div class="control-cell" id="pico-diagnostics">PICO v2 状态未检查。</div></td></tr></tbody></table></div><canvas id="pico-preview" width="680" height="340" aria-label="PICO 接收端五点 X/Y 投影，过期或无效时清空">需要支持 Canvas 的浏览器查看五点示意。</canvas><p><a id="pico-status" href="/v2/mocap/state">PICO v2 状态 JSON</a> · <a href="/mocap">旧版 v1 原始骨架预览（独立接收端）</a></p></section>
-<section class="card" data-console-capability="offline_tools"><h2>离线接收、录制与回放工具</h2><p>这些按钮仅管理预置的离线接收、合成录制或回放进程。工具未开放不表示推理服务未部署；推理服务状态见上方。现场原生采集与原始录制通过 PICO 接入页的固定服务管理。</p><div id="processes"></div></section>
+  <main class="console-main">
+    <div class="console-bar">
+      <nav class="console-tabs" role="tablist" aria-label="控制台功能分类">
+        <button type="button" class="console-tab is-active" role="tab" aria-selected="true" data-tab-target="cockpit">
+          <span class="tab-dot"></span>总控工作台
+        </button>
+        <button type="button" class="console-tab" role="tab" aria-selected="false" data-tab-target="telemetry">
+          <span class="tab-dot"></span>关节与传感遥测
+        </button>
+        <button type="button" class="console-tab" role="tab" aria-selected="false" data-tab-target="diagnostics">
+          <span class="tab-dot"></span>系统状态与故障
+          <span class="tab-badge" id="tab-fault-badge">0</span>
+        </button>
+        <button type="button" class="console-tab" role="tab" aria-selected="false" data-tab-target="services">
+          <span class="tab-dot"></span>服务与工具
+        </button>
+        <button type="button" class="console-tab" role="tab" aria-selected="false" data-tab-target="agent-config" data-console-capability="agent" hidden>
+          <span class="tab-dot"></span>Agent 配置
+        </button>
+        <button type="button" class="console-tab" role="tab" aria-selected="false" data-tab-target="agent-logs" data-console-capability="agent" hidden>
+          <span class="tab-dot"></span>Agent 日志
+          <span class="tab-badge" id="agent-log-err-badge">0</span>
+        </button>
+      </nav>
+      <p id="message" class="notice console-notice" role="status" aria-live="polite">正在读取控制服务状态…</p>
+    </div>
 
-<section id="telemetry-panel" data-q1-telemetry aria-label="Q1 共享实测、推理与日志">遥测组件加载中；如果持续停留，请检查 /telemetry.js 是否加载成功。</section><script src="/telemetry.js" async></script>
-</main></body></html>
+    <!-- TAB 1: 总控工作台 -->
+    <div class="console-tab-panel" data-tab-panel="cockpit">
+      <div class="cockpit-grid">
+        <section class="card cyber-card x2-sensors-panel" id="x2-sensors-card" data-console-capability="x2_sensors" hidden aria-label="视觉与 3D 雷达传感器实时流">
+          <div class="section-heading">
+            <div>
+              <h2>多路视觉与 3D LiDAR 传感器阵</h2>
+              <p class="x2-sensor-note" id="x2-media-status">正在建立单连接多路复用视觉与雷达实时流…</p>
+            </div>
+            <label class="x2-fps-label">流帧率
+              <select id="x2-stream-fps">
+                <option value="5">5 FPS</option>
+                <option value="8" selected>8 FPS</option>
+                <option value="10">10 FPS</option>
+              </select>
+            </label>
+          </div>
+          <div class="x2-vision-grid" id="x2-vision-grid">
+            <article class="x2-cam-card" data-x2-stream="rgbd_rgb"><header class="x2-cam-head"><span>1. 前视 RGB-D 彩色（避障/地面）</span><span class="x2-cam-meta" id="x2-meta-rgbd_rgb">—</span></header><div class="x2-cam-box"><img id="x2-img-rgbd_rgb" alt="前视 RGB-D 彩色" data-x2-zoom="rgbd_rgb"><canvas id="x2-vision-overlay-rgbd_rgb" class="x2-vision-overlay"></canvas></div></article>
+            <article class="x2-cam-card" data-x2-stream="front_center"><header class="x2-cam-head"><span>2. 头部前视居中 RGB（主识别眼）</span><span class="x2-cam-meta" id="x2-meta-front_center">—</span></header><div class="x2-cam-box"><img id="x2-img-front_center" alt="头部前视居中 RGB" data-x2-zoom="front_center"><canvas id="x2-vision-overlay-front_center" class="x2-vision-overlay"></canvas></div></article>
+            <article class="x2-cam-card" data-x2-stream="rear"><header class="x2-cam-head"><span>3. 头部后视 RGB</span><span class="x2-cam-meta" id="x2-meta-rear">—</span></header><div class="x2-cam-box"><img id="x2-img-rear" alt="头部后视 RGB" data-x2-zoom="rear"></div></article>
+            <article class="x2-cam-card" data-x2-stream="stereo_left"><header class="x2-cam-head"><span>4. 前视双目左 RGB（双目测距）</span><span class="x2-cam-meta" id="x2-meta-stereo_left">—</span></header><div class="x2-cam-box"><img id="x2-img-stereo_left" alt="前视双目左 RGB" data-x2-zoom="stereo_left"><canvas id="x2-vision-overlay-stereo_left" class="x2-vision-overlay"></canvas></div></article>
+            <article class="x2-cam-card" data-x2-stream="stereo_right"><header class="x2-cam-head"><span>5. 前视双目右 RGB（双目测距）</span><span class="x2-cam-meta" id="x2-meta-stereo_right">—</span></header><div class="x2-cam-box"><img id="x2-img-stereo_right" alt="前视双目右 RGB" data-x2-zoom="stereo_right"><canvas id="x2-vision-overlay-stereo_right" class="x2-vision-overlay"></canvas></div></article>
+            <article class="x2-cam-card" data-x2-stream="wrist_left_rgb"><header class="x2-cam-head"><span>6. 左夹爪 D405 RGB</span><span class="x2-cam-meta" id="x2-meta-wrist_left_rgb">—</span></header><div class="x2-cam-box"><img id="x2-img-wrist_left_rgb" alt="左夹爪 D405 RGB" data-x2-zoom="wrist_left_rgb"></div></article>
+            <article class="x2-cam-card" data-x2-stream="wrist_right_rgb"><header class="x2-cam-head"><span>7. 右夹爪 D405 RGB</span><span class="x2-cam-meta" id="x2-meta-wrist_right_rgb">—</span></header><div class="x2-cam-box"><img id="x2-img-wrist_right_rgb" alt="右夹爪 D405 RGB" data-x2-zoom="wrist_right_rgb"></div></article>
+            <article class="x2-cam-card" data-x2-stream="rgbd_depth_color"><header class="x2-cam-head"><span>8. RGB-D 深度伪彩</span><span class="x2-cam-meta" id="x2-meta-rgbd_depth_color">—</span></header><div class="x2-cam-box"><img id="x2-img-rgbd_depth_color" alt="RGB-D 深度伪彩" data-x2-zoom="rgbd_depth_color"></div><footer class="x2-cam-foot" id="x2-depth-stats">中心: — m · 最近: — m · 有效率: —</footer></article>
+          </div>
+          <article class="x2-lidar-card">
+            <header class="x2-cam-head"><span>9. 胸部 3D LiDAR 实时俯视 BEV</span><span class="x2-cam-meta" id="x2-meta-lidar">—</span></header>
+            <div class="x2-lidar-body">
+              <canvas id="x2-lidar-canvas" width="640" height="220" aria-label="胸部 3D LiDAR 实时俯视 BEV"></canvas>
+              <div class="x2-lidar-sectors">
+                <div><span>前 (+X)</span><strong id="x2-lid-front">— m</strong></div>
+                <div><span>后 (-X)</span><strong id="x2-lid-rear">— m</strong></div>
+                <div><span>左 (+Y)</span><strong id="x2-lid-left">— m</strong></div>
+                <div><span>右 (-Y)</span><strong id="x2-lid-right">— m</strong></div>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <section class="card cyber-card controller-panel" id="controller-card">
+          <div class="section-heading">
+            <h2>Controller · 本体控制</h2>
+            <span class="cyber-chip">LIVE COMMAND DECK</span>
+          </div>
+
+          <div class="control-data-scroll compact-kv">
+            <table class="control-data-table" aria-label="任务执行条件与操作回执">
+              <tbody>
+                <tr><th scope="row">任务执行条件</th><td><div class="control-cell" id="blockers">等待后端条件。</div></td></tr>
+                <tr><th>策略控制状态</th><td><div class="control-cell" id="standing-status" role="status">等待数据</div></td></tr>
+                <tr><th scope="row">最近操作结果</th><td><div class="control-cell" id="operation-message" role="status">尚未发起操作</div></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="form-grid" data-console-capability="motion">
+            <label>模型<select id="model"></select></label>
+            <label>模式<select id="mode"><option value="motion">模式1 · 动作跟随（指定动作）</option><option value="human_h1">模式2 · PICO 遥操</option></select></label>
+            <label>动作片段<select id="clip"></select></label>
+            <label>已验证配置<select id="config"></select></label>
+          </div>
+          <div class="control-data-scroll compact-kv" data-console-capability="motion">
+            <table class="control-data-table" aria-label="后端当前选择">
+              <tbody><tr><th scope="row">后端当前选择</th><td><div class="control-cell" id="selection-state">后端当前选择未知。</div></td></tr></tbody>
+            </table>
+          </div>
+          <div class="control-data-scroll compact-kv" data-console-capability="motion">
+            <table class="control-data-table" aria-label="配置状态">
+              <tbody><tr><th scope="row">配置状态</th><td><div class="control-cell" id="config-status">浏览器草稿不会进入已验证配置列表。</div></td></tr></tbody>
+            </table>
+          </div>
+          <p data-console-capability="motion" id="mode-description">动作模型：指定动作、训练起身与站立参考。</p>
+          <p data-console-capability="pico" id="collection-status" role="status">尚未采集</p>
+          <div class="actions" data-console-capability="pico"><button id="pico-reconnect" type="button" class="secondary">PICO 重连</button></div>
+          <p data-console-capability="pico" id="pico-reconnect-status" role="status">连接恢复后自动更新 H1 绑定。</p>
+
+          <div class="actions" data-console-capability="motion"><label><input id="debug-enabled" type="checkbox" disabled> 详细 Debug 日志</label></div>
+          <p id="debug-status" data-console-capability="motion" role="status">正在检查诊断服务</p>
+          <div class="actions" data-console-capability="motion">
+            <button id="debug-copy-trace" type="button" class="secondary" disabled>复制 Trace ID</button>
+            <button id="debug-copy-path" type="button" class="secondary" disabled>复制日志目录</button>
+          </div>
+          <div class="actions" data-console-capability="preview_tasks" hidden>
+            <button id="prepare-task" disabled>准备任务（不使能）</button>
+            <button id="preview-task" disabled>推理预览（不使能）</button>
+            <button id="cancel-task" disabled>取消任务</button>
+          </div>
+          <p id="reference-progress" data-console-capability="motion" role="status"></p>
+
+          <div class="actions primary-cmd-row">
+            <button data-console-capability="motion" id="enable-control" disabled>使能（准备）</button>
+            <button data-console-capability="motion" id="stand-up" disabled>站起来</button>
+            <button data-console-capability="motion" id="start" disabled>播放动作</button>
+            <button id="stop-and-stand" disabled>停止并回中立</button>
+            <button type="button" id="x2-neutral-stand-btn" class="secondary" data-console-capability="x2_highlevel">↺ 恢复中位站姿（含手部/头部）</button>
+            <button data-console-capability="motion" id="stop" disabled class="secondary">无阻尼失能</button>
+            <button data-console-capability="motion" id="damped-stop" disabled class="secondary">阻尼停止</button>
+          </div>
+
+          <div id="bfm-drive-panel" class="x2-subpanel" hidden>
+            <h3>1. 平地移动（STAND_DEFAULT · 死人开关保护）</h3>
+            <p id="bfm-drive-status" class="subpanel-hint" role="status">行走方向控制（快捷键 W/A/S/D/Q/E/Space 或方向键）</p>
+            <div class="actions speed-select-wrap" id="bfm-speed-wrap">
+              <label>前进速度<select id="bfm-speed"><option value="250">0.25 m/s（推荐起步）</option><option value="350">0.35 m/s（中速）</option></select></label>
+            </div>
+            <div class="drive-keypad">
+              <button id="bfm-rot-left" type="button" class="drive-btn" disabled>↺ 左转</button>
+              <button id="bfm-fwd" type="button" class="drive-btn" disabled>↑ 前进</button>
+              <button id="bfm-rot-right" type="button" class="drive-btn" disabled>↻ 右转</button>
+              <button id="bfm-left" type="button" class="drive-btn" disabled>← 左移</button>
+              <button id="bfm-halt" type="button" class="drive-btn drive-halt secondary" disabled>■ 零速停步</button>
+              <button id="bfm-right" type="button" class="drive-btn" disabled>→ 右移</button>
+              <span class="drive-spacer" aria-hidden="true"></span>
+              <button id="bfm-back" type="button" class="drive-btn secondary" disabled>↓ 后退</button>
+              <span class="drive-spacer" aria-hidden="true"></span>
+            </div>
+            <div id="x2-speed-controls" data-console-capability="x2_highlevel" hidden>
+              <div class="x2-speed-grid">
+                <label><span>前/后速度 (m/s) <strong id="x2-val-vx">0.25</strong></span><input type="range" id="x2-cfg-vx" min="0.15" max="0.40" step="0.05" value="0.25"></label>
+                <label><span>左/右速度 (m/s) <strong id="x2-val-vy">0.50</strong></span><input type="range" id="x2-cfg-vy" min="0.20" max="0.60" step="0.05" value="0.50"></label>
+                <label><span>转向速度 (rad/s) <strong id="x2-val-wz">0.30</strong></span><input type="range" id="x2-cfg-wz" min="0.10" max="0.50" step="0.05" value="0.30"></label>
+              </div>
+              <p class="x2-vel-readout" id="x2-vel-readout">请求: (0.00, 0.00, 0.00) · 发布: (0.00, 0.00, 0.00) · 计数: 0</p>
+            </div>
+          </div>
+
+          <div id="x2-upper-panel" class="x2-subpanel" data-console-capability="x2_highlevel" hidden>
+            <h3>2. 上身与夹爪（UPPERBODY_REMOTE_SPLIT）</h3>
+            <p class="x2-warn-banner" id="x2-preempt-banner" hidden></p>
+            <div class="x2-btn-group">
+              <button type="button" id="x2-btn-mode-upper" disabled>进入上肢控制</button>
+              <button type="button" id="x2-btn-mode-stand" class="secondary" disabled>切回站立模式</button>
+            </div>
+            <div class="x2-btn-group x2-preset-group">
+              <button type="button" id="x2-btn-preset-hold" class="secondary" disabled>保持当前</button>
+              <button type="button" id="x2-btn-preset-stow" class="secondary" disabled>安全收臂</button>
+              <button type="button" id="x2-btn-preset-ready" class="secondary" disabled>抓取准备</button>
+            </div>
+            <div class="x2-claw-grid">
+              <div class="x2-claw-card">
+                <div class="x2-claw-head"><span>左夹爪 (OmniPicker)</span><strong id="x2-val-left-claw">0%</strong></div>
+                <div class="actions">
+                  <button type="button" class="secondary x2-claw-btn" data-x2-claw="left" data-x2-val="1.0" disabled>100%</button>
+                  <button type="button" class="secondary x2-claw-btn" data-x2-claw="left" data-x2-val="0.5" disabled>50%</button>
+                  <button type="button" class="secondary x2-claw-btn" data-x2-claw="left" data-x2-val="0.0" disabled>0%</button>
+                </div>
+                <input type="range" id="x2-slider-left-claw" min="0" max="1" step="0.05" value="0" disabled>
+              </div>
+              <div class="x2-claw-card">
+                <div class="x2-claw-head"><span>右夹爪 (OmniPicker)</span><strong id="x2-val-right-claw">0%</strong></div>
+                <div class="actions">
+                  <button type="button" class="secondary x2-claw-btn" data-x2-claw="right" data-x2-val="1.0" disabled>100%</button>
+                  <button type="button" class="secondary x2-claw-btn" data-x2-claw="right" data-x2-val="0.5" disabled>50%</button>
+                  <button type="button" class="secondary x2-claw-btn" data-x2-claw="right" data-x2-val="0.0" disabled>0%</button>
+                </div>
+                <input type="range" id="x2-slider-right-claw" min="0" max="1" step="0.05" value="0" disabled>
+              </div>
+            </div>
+            <details class="x2-arm-details">
+              <summary>双臂 14 轴关节微调（严格 URDF 限位）</summary>
+              <div class="x2-arm-sliders" id="x2-arm-sliders"></div>
+              <div class="actions">
+                <button type="button" id="x2-btn-sync-arm" class="secondary">从实机反馈同步滑块</button>
+                <button type="button" id="x2-btn-send-arm" disabled>下发双臂目标</button>
+              </div>
+            </details>
+          </div>
+
+          <p id="temperature-blockers" role="status" hidden></p>
+          <p id="motor-power-status" data-console-capability="q1_joint_stop" role="status">尚无全关节停止记录；停止保持驱动与关节反馈运行。</p>
+          <p class="subpanel-hint" data-console-capability="q1_joint_stop">使能（准备）只建立控制准备状态。站起来会检查当前姿态，匹配后执行起身并持续保持站立。停止并回中立切换到垂手站姿参考；无阻尼失能与阻尼停止均保持驱动和关节反馈运行，执行前须确认可靠支撑已承重。</p>
+        </section>
+      </div>
+
+      <!-- System 2 Agent 对话与工具/动作可视化测试台 -->
+      <section class="card cyber-card agent-workbench" id="agent-workbench-card" data-console-capability="agent" hidden aria-label="Agent 对话与工具动作可视化测试台">
+        <div class="agent-wb-topbar">
+          <div class="agent-wb-title-row">
+            <h2>Agent · 对话与工具/动作可视化测试台</h2>
+            <span class="agent-chip" id="agent-conn-chip">Agent: 连接中…</span>
+            <span class="agent-chip" id="agent-asr-chip">ASR: —</span>
+            <span class="agent-chip" id="agent-queue-chip">Task Queue: 0 排队</span>
+            <span class="agent-chip ok" id="agent-mode-chip">意图自主决策 · 调用工具精简文本</span>
+            <label class="agent-dryrun-label"><input type="checkbox" id="agent-dryrun-toggle"><span id="agent-dryrun-text">跟随后端权限</span></label>
+          </div>
+          <div class="agent-wb-actions">
+            <span class="agent-chip" id="agent-active-task-chip">active_task: 空闲</span>
+            <span class="agent-chip warn" id="agent-cal-status-chip" title="点击右侧按钮打开手眼与物理参数标定向导">标定状态: 检测中…</span>
+            <button type="button" id="agent-open-cal-modal-btn" class="secondary">📐 标定配置</button>
+            <button type="button" id="agent-open-config-btn" class="secondary">⚙ 模型配置</button>
+            <button type="button" id="agent-reset-session-btn" class="secondary">清空会话</button>
+            <button type="button" id="agent-neutral-stand-btn" class="secondary">↺ 恢复中位站姿（含手部）</button>
+            <button type="button" id="agent-interrupt-btn" class="x2-estop-btn">■ 打断当前任务 (Preempt)</button>
+          </div>
+        </div>
+
+        <div class="agent-wb-grid">
+          <!-- Col 1: 对话交流 & 模型/CoT 选择 -->
+          <div class="agent-col">
+            <div class="agent-col-head">
+              <span>1. 对话交流 &amp; 语音测试</span>
+              <span class="agent-chip">自主意图识别 · Tool-First</span>
+            </div>
+            <div class="agent-turn-bar is-idle" id="agent-turn-status-bar" role="status" aria-live="polite">
+              <span class="agent-turn-dot" id="agent-turn-dot" aria-hidden="true"></span>
+              <span class="agent-turn-text" id="agent-turn-text">空闲 · 等待输入</span>
+              <span class="agent-turn-meta" id="agent-turn-meta">0 / 100 步</span>
+            </div>
+            <div class="agent-scroll-feed" id="agent-chat-feed">
+              <div class="agent-empty">支持普通自然语言对话与实体动作指令：日常聊天直接回复文本不动作；明确下达手部/移动任务（如“抬起右手”“张开右夹爪”）时直接派发动作工具。</div>
+            </div>
+            <div class="agent-input-bar">
+              <div class="agent-model-bar">
+                <label class="agent-inline-select"><span>模型</span><select id="agent-chat-model"></select></label>
+                <label class="agent-inline-select"><span>CoT 思考</span>
+                  <select id="agent-chat-thinking">
+                    <option value="off">Off (关闭思考)</option>
+                    <option value="minimal">Minimal (极简)</option>
+                    <option value="low" selected>Low (低)</option>
+                    <option value="medium">Medium (中)</option>
+                    <option value="high">High (高)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="agent-quick-row">
+                <button type="button" class="agent-quick-btn" data-quick-text="抬起右手">抬起右手</button>
+                <button type="button" class="agent-quick-btn" data-quick-text="右手挥挥手打招呼">挥右手</button>
+                <button type="button" class="agent-quick-btn" data-quick-text="双手进入抓取准备姿">抓取准备</button>
+                <button type="button" class="agent-quick-btn" data-quick-text="张开右夹爪">张开右爪</button>
+                <button type="button" class="agent-quick-btn" data-quick-text="合上右夹爪">合上右爪</button>
+                <button type="button" class="agent-quick-btn" data-quick-text="右手往前伸10厘米">右手前伸10cm</button>
+                <button type="button" class="agent-quick-btn" data-quick-text="安全收回双臂">安全收臂</button>
+                <button type="button" class="agent-quick-btn stop" data-quick-text="停下">停下 (L0急停)</button>
+              </div>
+              <div class="agent-send-row">
+                <input type="text" id="agent-chat-input" placeholder="输入对话或操作指令，回车发送…">
+                <button type="button" id="agent-mic-btn" class="secondary agent-mic-btn">🎙 语音输入</button>
+                <button type="button" id="agent-send-btn">发送</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Col 2: 工具调用与结果时间线 -->
+          <div class="agent-col">
+            <div class="agent-col-head">
+              <span>2. 工具调用与结果时间线</span>
+              <span class="agent-chip" id="agent-tool-count">0 Calls</span>
+            </div>
+            <div class="agent-scroll-feed" id="agent-tool-feed">
+              <div class="agent-empty">等待 Agent 输出动作工具调用…</div>
+            </div>
+          </div>
+
+          <!-- Col 3: 本体动作落地映射 -->
+          <div class="agent-col">
+            <div class="agent-col-head">
+              <span>3. 本体动作落地映射</span>
+              <span class="agent-chip ok">区分受理与硬件反馈</span>
+            </div>
+            <div class="agent-scroll-feed">
+              <div class="agent-op-box">
+                <div class="agent-op-title">
+                  <span>🦾 手部与夹爪操作（Hand &amp; Arm Ops）</span>
+                  <span class="agent-chip" id="agent-op-hand-status">待命</span>
+                </div>
+                <div class="agent-stages">
+                  <span class="agent-stage" id="agent-stg-mode">切 upper_body</span>
+                  <span class="agent-stage" id="agent-stg-plan">IK 求解/规划</span>
+                  <span class="agent-stage" id="agent-stg-move">轨迹执行</span>
+                  <span class="agent-stage" id="agent-stg-claw">夹爪动作</span>
+                  <span class="agent-stage" id="agent-stg-done">反馈收敛</span>
+                </div>
+                <div class="agent-kv-row"><span>API 通道</span><span id="agent-hand-api">—</span></div>
+                <div class="agent-kv-row"><span>活跃臂 / 序列</span><span id="agent-hand-seq">—</span></div>
+                <div class="agent-kv-row"><span>目标 vs 硬件反馈</span><span id="agent-hand-joints">—</span></div>
+                <div style="margin-top:6px;">
+                  <div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;">
+                    <span id="agent-hand-claw-text">OmniPicker 夹爪：—</span>
+                  </div>
+                  <div class="agent-bar-track"><div class="agent-bar-fill" id="agent-hand-claw-bar" style="width:0%;"></div></div>
+                </div>
+              </div>
+
+              <div class="agent-op-box">
+                <div class="agent-op-title">
+                  <span>🚶 移动操作（Locomotion Ops）</span>
+                  <span class="agent-chip" id="agent-op-loco-status">已停稳</span>
+                </div>
+                <div class="agent-kv-row"><span>最近原语</span><span id="agent-loco-prim">—</span></div>
+                <div class="agent-kv-row"><span>API 通道</span><span id="agent-loco-api">—</span></div>
+                <div class="agent-kv-row"><span>请求速度 / TTL</span><span id="agent-loco-vel">—</span></div>
+                <div class="agent-kv-row"><span>执行状态</span><span id="agent-loco-elapsed">—</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card cyber-card" data-console-capability="pico">
+        <h2>PICO v2 五点预览</h2>
+        <p><strong>五点示意，非完整骨架。</strong>显示骨盆、左右脚踝与左右手腕。四点配置中的骨盆使用 PICO SDK 解算，并明确标为估算。</p>
+        <div class="control-data-scroll">
+          <table class="control-data-table" aria-label="PICO 实时状态">
+            <thead><tr><th>字段</th><th>值</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">PICO 输入来源</th><td><div class="control-cell" id="pico-source">未知</div></td></tr>
+              <tr><th scope="row">验证后经过时间</th><td><div class="control-cell" id="pico-age">—</div></td></tr>
+              <tr><th scope="row">输入配置</th><td><div class="control-cell" id="pico-input-profile">未知</div></td></tr>
+              <tr><th scope="row">标定状态</th><td><div class="control-cell" id="pico-calibration">未知</div></td></tr>
+              <tr><th scope="row">PICO 诊断</th><td><div class="control-cell" id="pico-diagnostics">PICO v2 状态未检查。</div></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <canvas id="pico-preview" width="680" height="340" aria-label="PICO 接收端五点 X/Y 投影，过期或无效时清空">需要支持 Canvas 的浏览器查看五点示意。</canvas>
+        <p><a id="pico-status" href="/v2/mocap/state">PICO v2 状态 JSON</a> · <a href="/mocap">旧版 v1 原始骨架预览（独立接收端）</a></p>
+      </section>
+    </div>
+
+    <!-- TAB 2: 关节与传感遥测 -->
+    <div class="console-tab-panel" data-tab-panel="telemetry" hidden>
+      <section id="telemetry-panel" class="cyber-card" data-q1-telemetry aria-label="本体实时遥测">遥测组件加载中；如果持续停留，请检查 /telemetry.js 是否加载成功。</section>
+    </div>
+
+    <!-- TAB 3: 系统状态与故障 -->
+    <div class="console-tab-panel" data-tab-panel="diagnostics" hidden>
+      <div class="diag-grid">
+        <section class="card cyber-card">
+          <h2>调度器与执行链路</h2>
+          <div class="control-data-scroll">
+            <table class="control-data-table" aria-label="调度器与任务">
+              <thead><tr><th>字段</th><th>值</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">控制服务 HTTP</th><td><div class="control-cell" id="http-status">尚未读取</div></td></tr>
+                <tr><th scope="row">SDK 连接</th><td><div class="control-cell" id="sdk-status">未知</div></td></tr>
+                <tr><th scope="row">SDK 运行状态</th><td><div class="control-cell" id="sdk-state">未知</div></td></tr>
+                <tr><th scope="row">SDK 写入配置</th><td><div class="control-cell" id="sdk-write">未知</div></td></tr>
+                <tr><th scope="row">SDK 启动校验</th><td><div class="control-cell" id="startup-check">等待校验</div></td></tr>
+                <tr><th scope="row">控制台访问</th><td><div class="control-cell" id="session-status">未知</div></td></tr>
+                <tr><th scope="row">最近成功读取</th><td><div class="control-cell" id="last-state-read">尚未成功读取</div></td></tr>
+                <tr><th scope="row">动作任务</th><td><div class="control-cell" id="phase">未知</div></td></tr>
+                <tr><th scope="row">操作请求代际</th><td><div class="control-cell" id="generation">—</div></td></tr>
+                <tr><th scope="row">SDK 运行会话</th><td><div class="control-cell" id="execution-session">—</div></td></tr>
+                <tr><th scope="row">最高已分配执行代际</th><td><div class="control-cell" id="execution-highest">—</div></td></tr>
+                <tr><th scope="row">当前绑定执行代际</th><td><div class="control-cell" id="execution-active">—</div></td></tr>
+                <tr><th scope="row">任务</th><td><div class="control-cell" id="task">—</div></td></tr>
+                <tr><th scope="row">策略执行环境</th><td><div class="control-cell" id="source">未知</div></td></tr>
+                <tr><th scope="row">运行时观测延迟</th><td><div class="control-cell" id="age">—</div></td></tr>
+                <tr><th scope="row">已发布目标（软件计数）</th><td><div class="control-cell" id="published">—</div></td></tr>
+                <tr><th scope="row">持续推理预览</th><td><div class="control-cell" id="preview-status">等待预览</div></td></tr>
+                <tr><th scope="row">策略推理</th><td><div class="control-cell" id="inference">尚未运行</div></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <div class="diag-right-col">
+          <section class="card cyber-card" aria-labelledby="policy-title">
+            <h2 id="policy-title">统一推理服务（policy-runner）</h2>
+            <div class="control-data-scroll">
+              <table class="control-data-table" aria-label="实时状态">
+                <thead><tr><th>字段</th><th>值</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">服务进程</th><td><div class="control-cell" id="policy-service">未知</div></td></tr>
+                  <tr><th scope="row">实例 / PID</th><td><div class="control-cell" id="policy-instance">—</div></td></tr>
+                  <tr><th scope="row">推理引擎 / 契约</th><td><div class="control-cell" id="policy-engine">未知</div></td></tr>
+                  <tr><th scope="row">模型 / 预热</th><td><div class="control-cell" id="policy-model">未知</div></td></tr>
+                  <tr><th scope="row">任务执行条件</th><td><div class="control-cell" id="policy-execution">未知</div></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="subpanel-hint">独立 policy-runner 进程管理策略与直通调度；模型加载、推理状态与机器人写权限严格分离。</p>
+          </section>
+
+          <section class="card cyber-card">
+            <h2>运行时诊断原始快照</h2>
+            <div class="control-data-scroll">
+              <table class="control-data-table" aria-label="运行时诊断">
+                <tbody><tr><th scope="row">运行时诊断</th><td><div class="control-cell" id="diagnostics">等待数据。</div></td></tr></tbody>
+              </table>
+            </div>
+            <p class="subpanel-hint">软件发布计数不代表机械动作已完成；以实机关节反馈和现场观测为准。</p>
+          </section>
+        </div>
+      </div>
+
+      <section class="card cyber-card" aria-labelledby="fault-title">
+        <h2 id="fault-title">故障与执行阻塞 · <span id="fault-count">—</span> 项</h2>
+        <p class="subpanel-hint">分别展示接口、策略调度、SDK 与控制请求的实际报告；连接恢复不等于故障已清除。</p>
+        <div class="control-data-scroll fault-panel">
+          <table class="control-data-table fault-table" aria-label="故障与阻塞原因">
+            <thead><tr><th>来源</th><th>具体原因</th><th>原始错误 / 状态码</th><th>排查方向</th></tr></thead>
+            <tbody id="fault-list"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 4: 服务与工具 -->
+    <div class="console-tab-panel" data-tab-panel="services" hidden>
+      <section class="card cyber-card">
+        <h2>项目服务管理</h2>
+        <p data-console-capability="service_management">先停止动作并失能，再关闭策略服务。关闭控制台后需从 PC 启动；操作接受后请看实际进程状态。</p>
+        <div class="control-data-scroll">
+          <table class="control-data-table" aria-label="项目服务状态">
+            <thead><tr><th>服务</th><th>进程 / 就绪状态</th><th>操作</th></tr></thead>
+            <tbody>
+              <tr><th>robot-runtime / SDK</th><td><div class="control-cell" id="service-sdk">未知</div></td><td><button id="service-start-sdk" disabled>启动</button> <button id="service-stop-sdk" class="secondary" disabled>关闭服务</button></td></tr>
+              <tr><th>policy-runner</th><td><div class="control-cell" id="service-policy">未知</div></td><td><button id="service-start-policy" disabled>启动</button> <button id="service-stop-policy" class="secondary" disabled>关闭服务</button></td></tr>
+              <tr><th>control-core / 页面</th><td><div class="control-cell" id="service-console">未知</div></td><td><button id="service-start-console" disabled>启动</button> <button id="service-stop-console" class="secondary" disabled>关闭服务</button></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p id="service-message" class="control-cell">正在读取项目进程状态</p>
+      </section>
+
+      <section class="card cyber-card" data-console-capability="recovery" aria-label="故障恢复">
+        <h2>一键故障恢复</h2>
+        <div class="actions"><button id="recover-control" type="button" disabled>一键恢复</button></div>
+        <p>恢复会停止当前控制并重启项目 SDK、策略与页面服务，请先确认机器人已可靠支撑。完成后保持未使能，不会继续旧动作或自动站起。</p>
+        <p id="recovery-status" class="control-cell" role="status" aria-live="polite">正在检查恢复状态</p>
+      </section>
+
+      <section class="card cyber-card" data-console-capability="offline_tools">
+        <h2>离线接收、录制与回放工具</h2>
+        <p>管理预置的离线接收、合成录制或回放进程；工具未开放不代表推理服务未部署。</p>
+        <div id="processes"></div>
+      </section>
+
+      <nav class="card cyber-card actions" data-console-capability="pico" aria-label="现场接入与诊断">
+        <a href="/pico/setup">四点接入、标定、原始预览与录制 →</a>
+      </nav>
+    </div>
+
+    <!-- TAB 5: Agent 模型与策略配置 -->
+    <div class="console-tab-panel" data-tab-panel="agent-config" hidden>
+      <div class="agent-cfg-grid">
+        <section class="card cyber-card">
+          <div class="section-heading">
+            <h2>已配置模型列表</h2>
+            <button type="button" id="agent-m-new-btn" class="secondary">+ 新建模型</button>
+          </div>
+          <p class="subpanel-hint">配置好的模型会实时持久化至本机受保护配置文件（0600），并立即出现在总控台对话框的模型下拉列表中；API Key 返回时自动脱敏。</p>
+          <div class="control-data-scroll">
+            <table class="agent-model-table" aria-label="Agent 模型列表">
+              <thead>
+                <tr><th>模型 ID</th><th>名称 / Model</th><th>协议</th><th>默认 CoT</th><th>Key 状态</th><th>操作</th></tr>
+              </thead>
+              <tbody id="agent-cfg-models-body"></tbody>
+            </table>
+          </div>
+
+          <h3 style="margin-top:16px;">新增 / 编辑模型配置</h3>
+          <div class="agent-cfg-form">
+            <label>模型 ID（唯一标识）<input type="text" id="agent-m-id" placeholder="如 gemini-flash / qwen-plus"></label>
+            <label>显示名称<input type="text" id="agent-m-name" placeholder="如 Gemini 2.5 Flash"></label>
+            <label>API 协议类型
+              <select id="agent-m-provider">
+                <option value="openai_compat">OpenAI 兼容 (/chat/completions)</option>
+                <option value="gemini_native">Google Gemini 原生 (generateContent)</option>
+              </select>
+            </label>
+            <label>模型名 (model)<input type="text" id="agent-m-model" placeholder="如 gemini-2.5-flash / gpt-4o-mini / qwen-plus"></label>
+            <label class="span-2">API Base URL（百炼 OpenAI 兼容填 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code>，切勿填控制台网页地址）<input type="text" id="agent-m-base-url" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"></label>
+            <label>API Key（保存时加密权限 0600，编辑留空保留旧值）<input type="password" id="agent-m-api-key" autocomplete="off" placeholder="sk-... / AIza..."></label>
+            <label>或环境变量名 (可选)<input type="text" id="agent-m-api-key-env" placeholder="如 GEMINI_API_KEY / OPENAI_API_KEY"></label>
+            <label>默认 CoT 思考等级
+              <select id="agent-m-thinking">
+                <option value="off">Off (关闭思考)</option>
+                <option value="minimal">Minimal (极简)</option>
+                <option value="low" selected>Low (低)</option>
+                <option value="medium">Medium (中)</option>
+                <option value="high">High (高)</option>
+              </select>
+            </label>
+            <label>最大输出 Token<input type="number" id="agent-m-max-tokens" value="512" min="64" max="4096"></label>
+            <label>温度 (Temperature)<input type="number" id="agent-m-temp" value="0.1" step="0.05" min="0" max="2"></label>
+            <label class="agent-cfg-check"><input type="checkbox" id="agent-m-vision" checked> 支持视觉输入（用于 x2_ik_locate_target 2D 定位）</label>
+          </div>
+          <div class="actions" style="margin-top:12px;">
+            <button type="button" id="agent-m-save-btn">保存模型配置</button>
+          </div>
+          <p id="agent-cfg-status" class="control-cell" role="status">等待配置操作</p>
+        </section>
+
+        <section class="card cyber-card">
+          <div class="section-heading">
+            <h2>Agent 策略与 System Prompt</h2>
+            <button type="button" id="agent-prompt-reset-btn" class="secondary">恢复默认 Prompt</button>
+          </div>
+          <div class="agent-cfg-form">
+            <label class="agent-cfg-check span-2"><input type="checkbox" id="agent-cfg-action-only" checked> <strong>调用工具时精简文本输出（Tool-First · 普通对话自由交流，执行工具减少冗余播报）</strong></label>
+            <label class="agent-cfg-check span-2"><input type="checkbox" id="agent-cfg-dryrun-default"> 默认开启 Dry-Run 演练（不下发硬件动作）</label>
+            <label>默认对话模型<select id="agent-cfg-default-model"></select></label>
+            <label>默认 CoT 思考等级
+              <select id="agent-cfg-default-thinking">
+                <option value="off">Off (关闭思考)</option>
+                <option value="minimal">Minimal (极简)</option>
+                <option value="low" selected>Low (低)</option>
+                <option value="medium">Medium (中)</option>
+                <option value="high">High (高)</option>
+              </select>
+            </label>
+            <label>Task Judger 仲裁模式
+              <select id="agent-cfg-judger-mode">
+                <option value="fast_rule">L0 确定性快路径 + 轻量规则路由（低延迟推荐）</option>
+                <option value="llm_flash">L0 确定性快路径 + Flash 语义仲裁</option>
+              </select>
+            </label>
+            <label>单轮最大步数上限 (1~500)
+              <input type="number" id="agent-cfg-max-steps" value="100" min="1" max="500">
+            </label>
+            <label>同一工具连续失败熔断上限 (1~50)
+              <input type="number" id="agent-cfg-max-tool-fails" value="8" min="1" max="50">
+            </label>
+            <label class="agent-cfg-check span-2"><input type="checkbox" id="agent-cfg-vision-enabled" checked> <strong>每轮对话/决策自动注入最新实时视觉画面（原生多模态持续视觉闭环）</strong></label>
+            <label class="agent-cfg-check"><input type="checkbox" id="agent-cfg-vision-wrist" checked> 操作期自动叠加手腕夹爪微距相机</label>
+            <label class="agent-cfg-check"><input type="checkbox" id="agent-cfg-vision-grid" checked> 主识别眼（<code>front_center</code> / <code>stereo_left</code>）叠加 0..1000 坐标网格</label>
+            <label>滑动视觉窗口帧数 K (1~6)
+              <input type="number" id="agent-cfg-vision-window" value="2" min="1" max="6">
+            </label>
+            <label>视觉帧最大宽度 px (240~1280)
+              <input type="number" id="agent-cfg-vision-maxw" value="640" min="240" max="1280" step="32">
+            </label>
+            <label class="span-2">常驻相机列表（逗号分隔，默认 <code>front_center, stereo_left, stereo_right</code>）
+              <input type="text" id="agent-cfg-vision-cameras" value="front_center, stereo_left, stereo_right" placeholder="front_center, stereo_left, stereo_right">
+            </label>
+            <label class="span-2">L0 急停关键词（逗号分隔，命中立即触发 POST /v1/stop）
+              <input type="text" id="agent-cfg-safety-keywords" placeholder="停下, 停止, 别动, 急停, stop, halt">
+            </label>
+            <label class="span-2">System Prompt
+              <textarea id="agent-cfg-system-prompt" rows="12"></textarea>
+            </label>
+          </div>
+          <div class="actions" style="margin-top:12px;">
+            <button type="button" id="agent-policy-save-btn">保存策略与 Prompt</button>
+          </div>
+          <p id="agent-policy-status" class="control-cell" role="status">当前生效：Action-Only 动作控制模式</p>
+
+          <h3 style="margin-top:16px;">在线手眼与物理参数标定（头眼 8 点 + 腕部 D405 5 姿 + 实测 TCP/瓶心补偿）</h3>
+          <div class="agent-cfg-form">
+            <label>主标定手臂
+              <select id="agent-cal-arm">
+                <option value="right" selected>右臂 (right)</option>
+                <option value="left">左臂 (left)</option>
+              </select>
+            </label>
+            <label>标定码黑框实测边长 mm（卷尺量纯黑外框，不含白边）
+              <input type="number" id="agent-cal-tag-mm" placeholder="如 130 或 80" step="0.5" min="15" max="400">
+            </label>
+            <label>右臂 TCP 长度 mm（wrist_roll 轴心→指垫合拢中心）
+              <input type="number" id="agent-cal-tcp-right-mm" value="140" step="1" min="50" max="260">
+            </label>
+            <label>左臂 TCP 长度 mm（wrist_roll 轴心→指垫合拢中心）
+              <input type="number" id="agent-cal-tcp-left-mm" value="140" step="1" min="50" max="260">
+            </label>
+            <label>表面→瓶心前向补偿 mm（500ml 水瓶建议 28~30）
+              <input type="number" id="agent-cal-surface-mm" value="28" step="1" min="0" max="80">
+            </label>
+            <label>保存前重投影门禁 px（默认 4.0）
+              <input type="number" id="agent-cal-reproj-px" value="4.0" step="0.5" min="1.0" max="15.0">
+            </label>
+            <label class="agent-cfg-check"><input type="checkbox" id="agent-cal-dryrun" checked> 先走 Dry-Run 零动作预检（确认可达与识码正常后取消勾选实跑）</label>
+          </div>
+          <div class="actions" style="margin-top:10px;">
+            <button type="button" class="secondary" id="agent-cal-open-wizard-btn">📐 打开分步标定向导（含测量图解）</button>
+            <button type="button" class="secondary" id="agent-cal-save-params-btn">💾 保存物理测量参数</button>
+            <button type="button" class="secondary" id="agent-cal-inspect-btn">只读检测 (Inspect)</button>
+            <button type="button" id="agent-cal-auto8-btn">8 点自动头眼标定</button>
+            <button type="button" id="agent-cal-auto5-wrist-btn">5 姿自动腕部 D405 标定</button>
+          </div>
+          <pre id="agent-cal-output" class="control-cell" style="margin-top:8px;max-height:180px;overflow:auto;white-space:pre-wrap;">尚未运行标定检测；建议点击「打开分步标定向导」按步骤填写实测尺寸并执行标定。</pre>
+
+          <h3 style="margin-top:16px;">已发现技能（<code>skills/*/SKILL.md</code>）</h3>
+          <div class="control-data-scroll">
+            <table class="agent-model-table" aria-label="已发现技能">
+              <thead><tr><th>Skill</th><th>能力校验</th><th>工具</th><th>说明</th></tr></thead>
+              <tbody id="agent-cfg-skills-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- TAB 6: Agent 实时运行与诊断日志 -->
+    <div class="console-tab-panel" data-tab-panel="agent-logs" hidden>
+      <section class="card cyber-card agent-logs-panel" aria-label="Agent 诊断与分析日志">
+        <div class="agent-wb-topbar">
+          <div class="agent-wb-title-row">
+            <h2>Agent · 实时运行与分析日志</h2>
+            <span class="agent-chip ok" id="agent-log-live-chip">实时持续刷新中</span>
+            <span class="agent-chip" id="agent-log-stats-chip">0 条 · 0 错误</span>
+          </div>
+          <div class="agent-wb-actions">
+            <label class="agent-dryrun-label"><input type="checkbox" id="agent-log-autorefresh" checked><span>持续自动刷新</span></label>
+            <label class="agent-dryrun-label"><input type="checkbox" id="agent-log-autoscroll" checked><span>自动置顶最新日志（倒序）</span></label>
+            <button type="button" id="agent-log-refresh-btn" class="secondary">立即刷新</button>
+            <button type="button" id="agent-log-clear-btn" class="secondary">清空当前视图</button>
+          </div>
+        </div>
+
+        <div class="agent-log-filters">
+          <label class="agent-inline-select"><span>级别</span>
+            <select id="agent-log-level">
+              <option value="all">全部级别</option>
+              <option value="INFO">INFO</option>
+              <option value="WARN">WARN</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+          </label>
+          <label class="agent-inline-select"><span>模块</span>
+            <select id="agent-log-category">
+              <option value="all">全部模块</option>
+              <option value="llm">llm (模型调用/连通)</option>
+              <option value="judger">judger (路由/L0急停)</option>
+              <option value="tool">tool (技能/工具执行)</option>
+              <option value="control">control (控制/停止)</option>
+              <option value="config">config (配置变更)</option>
+              <option value="system">system (启停/任务)</option>
+              <option value="memory">memory (记忆提取)</option>
+            </select>
+          </label>
+          <input type="text" id="agent-log-search" placeholder="按关键字、task_id、URL、错误码实时过滤…">
+          <span class="agent-log-filepath" id="agent-log-filepath">磁盘日志：—</span>
+        </div>
+
+        <div class="agent-log-scroll" id="agent-log-scroll">
+          <table class="agent-log-table" aria-label="Agent 结构化日志">
+            <thead>
+              <tr>
+                <th class="col-seq">#</th>
+                <th class="col-time">时间</th>
+                <th class="col-lvl">级别</th>
+                <th class="col-cat">模块</th>
+                <th class="col-ev">事件 / Task</th>
+                <th class="col-msg">摘要与结构化详情（点击展开）</th>
+              </tr>
+            </thead>
+            <tbody id="agent-log-tbody">
+              <tr><td colspan="6" class="agent-empty">正在加载 Agent 实时日志…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <div class="x2-modal-backdrop" id="x2-zoom-modal" hidden>
+      <div class="x2-modal-box">
+        <div class="x2-modal-head">
+          <strong id="x2-zoom-title">放大预览</strong>
+          <button type="button" id="x2-zoom-close" class="secondary">关闭</button>
+        </div>
+        <div class="x2-modal-body"><img id="x2-zoom-img" alt="放大实时画面"></div>
+      </div>
+    </div>
+
+    <!-- Mandatory Pre-Chat Calibration Wizard Modal -->
+    <div class="cal-modal-backdrop" id="agent-cal-modal" hidden role="dialog" aria-modal="true" aria-labelledby="cal-wiz-title">
+      <div class="cal-modal-box">
+        <div class="cal-modal-head">
+          <div>
+            <strong id="cal-wiz-title">📐 灵犀 X2 视觉与手眼标定配置（对话操作前必检）</strong>
+            <p class="cal-modal-sub">为避免双目定位偏移、瓶壁抓偏或腕部微距伺服未生效，请在开始抓取对话前核对实机测量参数并完成头眼/腕部标定。</p>
+          </div>
+          <button type="button" id="cal-wiz-close-btn" class="secondary" title="关闭窗口">✕</button>
+        </div>
+
+        <div class="cal-wiz-status-strip">
+          <span class="agent-chip warn" id="cal-wiz-badge-params">① 物理参数：未确认</span>
+          <span class="agent-chip danger" id="cal-wiz-badge-head">② 头部 6-DOF 手眼：未标定</span>
+          <span class="agent-chip danger" id="cal-wiz-badge-wrist">③ 腕部 D405 伺服：未标定</span>
+        </div>
+
+        <div class="cal-wiz-pending" id="cal-wiz-pending-banner" hidden></div>
+
+        <div class="cal-modal-body">
+          <!-- Step 1: Physical measurements -->
+          <section class="cal-step-card">
+            <div class="cal-step-head">
+              <strong>步骤 1 · 卷尺实测物理尺寸并持久化保存（零动作，可随时修改）</strong>
+              <span class="cal-step-tag">URDF 已预填参考值</span>
+            </div>
+
+            <!-- Interactive 3D Measurement Guide (synced live with inputs below) -->
+            <div class="cal-3d-wrap">
+              <div class="cal-3d-bar">
+                <div class="cal-3d-tabs" role="tablist" aria-label="3D 测量示意图切换">
+                  <button type="button" class="cal-3d-tab is-active" data-cal3d-mode="tcp">① 夹爪 TCP 长度</button>
+                  <button type="button" class="cal-3d-tab" data-cal3d-mode="tag">② 标定码黑框边长</button>
+                  <button type="button" class="cal-3d-tab" data-cal3d-mode="bottle">③ 水瓶表面→瓶心</button>
+                </div>
+                <div class="cal-3d-tools">
+                  <span class="cal-3d-hint">鼠标拖拽旋转 3D · 点击下方输入框自动联动</span>
+                  <button type="button" class="secondary cal-3d-reset" id="cal-3d-reset-btn">重置视角</button>
+                </div>
+              </div>
+              <div class="cal-3d-stage">
+                <canvas id="cal-3d-canvas" aria-label="3D 标定测量示意图"></canvas>
+                <div class="cal-3d-badge" id="cal-3d-badge">URDF wrist_roll_link(0,0,0) → 指垫中心 = 140 mm</div>
+              </div>
+              <div class="cal-3d-note" id="cal-3d-note"></div>
+            </div>
+
+            <div class="cal-measure-grid">
+              <label class="cal-field">
+                <span>1) AprilTag / ArUco 标定码黑框边长 <code>tag_size_mm</code> (mm)</span>
+                <input type="number" id="cal-wiz-tag-mm" placeholder="例如 130" step="0.5" min="15" max="400">
+                <small class="cal-guide">📏 <strong>怎么测量：</strong>用卷尺/直尺紧贴纸面，只量<strong>最外圈纯黑色方框</strong>的边长（单位毫米 mm，<strong>不要</strong>把外围白边算进去；例如 A4 纸打印常见为 129.5~130 mm）。</small>
+              </label>
+              <label class="cal-field">
+                <span>2) 右臂夹爪 TCP 长度 <code>tcp_offset_right_mm</code> (mm)</span>
+                <input type="number" id="cal-wiz-tcp-right-mm" value="140" step="1" min="50" max="260">
+                <small class="cal-guide">📏 <strong>怎么测量：</strong>从右手腕最末端旋转关节轴心（<code>right_wrist_roll_link</code> 金属法兰安装面/转轴中心）沿夹爪朝向，直线量到 OmniPicker 两指垫<strong>合拢夹持中心点</strong>的长度（默认估算 140 mm）。</small>
+              </label>
+              <label class="cal-field">
+                <span>3) 左臂夹爪 TCP 长度 <code>tcp_offset_left_mm</code> (mm)</span>
+                <input type="number" id="cal-wiz-tcp-left-mm" value="140" step="1" min="50" max="260">
+                <small class="cal-guide">📏 <strong>怎么测量：</strong>同右臂，从左手腕 <code>left_wrist_roll_link</code> 法兰中心沿夹爪朝向量到左 OmniPicker 两指垫合拢夹持中心点（默认估算 140 mm）。</small>
+              </label>
+              <label class="cal-field">
+                <span>4) 视觉前表面 → 物体抓取中心补偿 <code>surface_to_center_mm</code> (mm)</span>
+                <input type="number" id="cal-wiz-surface-mm" value="28" step="1" min="0" max="80">
+                <small class="cal-guide">📏 <strong>怎么测量：</strong>双目视觉测到的是物体最前方表面，需沿水平视线向内推进约<strong>半个直径</strong>到抓取中心（普通 500ml 矿泉水瓶直径 ~60 mm 建议填 <code>28~30</code>；扁平物体填 <code>0</code>）。</small>
+              </label>
+            </div>
+            <div class="cal-step-actions">
+              <button type="button" id="cal-wiz-save-params-btn">💾 保存步骤 1 物理测量参数</button>
+              <span class="cal-inline-msg" id="cal-wiz-params-msg">保存后立即写入持久化配置并对 IK 与双目定位生效</span>
+            </div>
+          </section>
+
+          <!-- Step 2: 8-Point Auto Head-Eye Calibration -->
+          <section class="cal-step-card">
+            <div class="cal-step-head">
+              <strong>步骤 2 · 头部三眼-手臂 6-DOF 自动 8 点手眼标定（<code>auto_8pt_hand_eye</code>）</strong>
+              <span class="cal-step-tag">消除头眼外参误差</span>
+            </div>
+            <ol class="cal-checklist">
+              <li>用硬纸板/硬卡纸将 AprilTag 标定码垫平，防止弯曲；</li>
+              <li><strong>必须把标定码夹在机器人手上！</strong>先点下方 <strong>「🖐 抬手并张开选定夹爪」</strong>，将标定码放进选定手臂两指间（<strong>码面朝向机器人头部三眼</strong>，码中心尽量贴近指尖合拢点），再点 <strong>「✊ 合拢夹紧标定码」</strong>；</li>
+              <li>点 <strong>Dry-Run 预检</strong>确认 8 个空中位姿可达且三眼识别到夹爪里的码，再点 <strong>真机执行 8 点自动头眼标定</strong>（约 60~120 秒，全程保持夹紧不松手；重投影 RMS ≤ 门禁后自动保存）。</li>
+            </ol>
+            <div class="cal-inline-controls">
+              <label>标定手臂
+                <select id="cal-wiz-arm">
+                  <option value="right" selected>右臂 (right)</option>
+                  <option value="left">左臂 (left)</option>
+                </select>
+              </label>
+              <label>重投影门禁 (px)
+                <input type="number" id="cal-wiz-reproj-px" value="4.0" step="0.5" min="1.0" max="15.0">
+              </label>
+            </div>
+            <div class="cal-step-actions cal-claw-helper-row">
+              <span class="cal-helper-label">夹码辅助：</span>
+              <button type="button" class="secondary" id="cal-wiz-prep-open-btn">🖐 抬手并张开选定夹爪</button>
+              <button type="button" class="secondary" id="cal-wiz-clamp-close-btn">✊ 合拢夹紧标定码</button>
+              <button type="button" class="secondary" id="cal-wiz-claw-open-btn">🔓 仅松开选定夹爪</button>
+            </div>
+            <div class="cal-step-actions">
+              <button type="button" class="secondary" id="cal-wiz-inspect-btn">🔍 只读检测识码 (Inspect)</button>
+              <button type="button" class="secondary" id="cal-wiz-auto8-dry-btn">▶ Dry-Run 预检 8 点（零动作）</button>
+              <button type="button" id="cal-wiz-auto8-run-btn">🦾 真机执行 8 点自动头眼标定</button>
+            </div>
+            <div class="cal-step-feedback" id="cal-wiz-step2-msg" hidden></div>
+          </section>
+
+          <!-- Step 3: 5-Pose Auto Wrist D405 Eye-in-Hand Calibration -->
+          <section class="cal-step-card">
+            <div class="cal-step-head">
+              <strong>步骤 3 · 腕部 D405 自动 5 姿眼在手上标定（<code>auto_5pt_wrist_eye_in_hand</code>）</strong>
+              <span class="cal-step-tag">激活腕部微距伺服</span>
+            </div>
+            <ol class="cal-checklist">
+              <li>点击上方「松开选定夹爪」取下标定码，将其<strong>立放或 45°~90° 斜靠</strong>在机器人前方桌面/纸箱上（<strong>码面正对机器人</strong>，距胸前约 <strong>55~70 cm</strong>，位于选定手臂正前方）；</li>
+              <li>腕部 D405 相机沿夹爪朝前看，先点 <strong>Dry-Run 预检 5 姿</strong>确认手臂可在码前 ~25 cm 安全停靠，再点 <strong>真机执行 5 姿自动腕部标定</strong>；</li>
+              <li>机器人将自动变换 5 个位置与腕部倾角拍摄腕部 D405 图像并求解 <code>cv2.calibrateHandEye</code>，完成后自动激活腕部闭环微距伺服。</li>
+            </ol>
+            <div class="cal-step-actions">
+              <button type="button" class="secondary" id="cal-wiz-wrist5-dry-btn">▶ Dry-Run 预检 5 姿（零动作）</button>
+              <button type="button" id="cal-wiz-wrist5-run-btn">📷 真机执行 5 姿自动腕部标定</button>
+            </div>
+            <div class="cal-step-feedback" id="cal-wiz-step3-msg" hidden></div>
+          </section>
+
+          <!-- Output Console -->
+          <div class="cal-output-wrap">
+            <div class="cal-output-head">标定执行回执与诊断详情</div>
+            <pre id="cal-wiz-output">正在读取当前标定持久化状态…</pre>
+          </div>
+        </div>
+
+        <div class="cal-modal-foot">
+          <button type="button" class="secondary" id="cal-wiz-refresh-btn">🔄 刷新标定状态</button>
+          <div class="cal-foot-right">
+            <button type="button" class="secondary" id="cal-wiz-bypass-btn">暂时跳过标定，仅继续当前会话</button>
+            <button type="button" id="cal-wiz-continue-btn" disabled>完成标定后开始对话</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+  <script src="/telemetry.js" async></script>
+</body>
+</html>

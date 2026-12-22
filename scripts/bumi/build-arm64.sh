@@ -25,7 +25,7 @@ cp deploy/bumi/{install,processes,materialize}.py "$bumi_stage/tools/"
 cp scripts/bumi/onboard-services.sh "$bumi_stage/tools/"
 cp scripts/bumi/verify-onboard.py "$bumi_stage/tools/"
 cp config/runtime/bumi-dds.example.xml "$bumi_stage/config/dds.xml"
-bumi_model_dir="${BUMI_MODEL_DIR:-artifacts/bumi/models/bumi-v8-25000-deploy-20261212}"
+bumi_model_dir="${BUMI_MODEL_DIR:-artifacts/bumi/models/bumi-v9-26000-deploy-20261214}"
 cp "$bumi_model_dir/model/motion.onnx" "$bumi_model_dir/model/metadata.json" "$bumi_stage/model/"
 cp "$bumi_model_dir/motions/catalog.json" "$bumi_model_dir/motions/recovery_windows.json" "$bumi_model_dir/motions/"*.npz "$bumi_stage/motions/"
 if [[ -f "$bumi_model_dir/motions/walk_windows.json" ]]; then

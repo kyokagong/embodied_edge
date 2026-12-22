@@ -9,7 +9,7 @@ use control_core::{
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 #[derive(Parser)]
 struct Args {
-    #[arg(long, default_value = "q1", value_parser = ["q1", "bumi"])]
+    #[arg(long, default_value = "q1", value_parser = ["q1", "bumi", "x2"])]
     robot: String,
     #[arg(long)]
     policy_socket: PathBuf,
@@ -32,6 +32,12 @@ struct Args {
     rpent_listen: Option<SocketAddr>,
     #[arg(long)]
     camera_url: Option<String>,
+    #[arg(long, default_value = "http://127.0.0.1:9741")]
+    x2_media_url: String,
+    #[arg(long, default_value = "http://127.0.0.1:8780")]
+    x2_agent_url: String,
+    #[arg(long)]
+    x2_log_dir: Option<PathBuf>,
 }
 async fn pico_state(address: SocketAddr) -> Result<serde_json::Value, String> {
     use axum::body::Body;
@@ -106,7 +112,7 @@ fn router(
         .merge(control_core::q1_feedback::router_with_remote(
             authority, feedback, remote,
         )?)
-        .route("/", get(|| async { Redirect::temporary("/blinkmorph") }))
+        .route("/", get(|| async { Redirect::temporary("/console") }))
         .route(
             "/v2/mocap/state",
             get(move || async move {
@@ -128,6 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let backend = RemotePolicyBackend::connect(a.policy_socket)?;
     let rpent_client = backend.rpent_client();
+    let x2_client = backend.x2_client();
     let listener = tokio::net::TcpListener::bind(a.listen).await?;
     let address = listener.local_addr()?;
     let authority = if address.ip().is_unspecified() && a.allow_loopback_forwarding {format!("127.0.0.1:{}",address.port())}else{address.to_string()};
@@ -143,7 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     service=service.with_robot(&a.robot);
     if a.allow_loopback_forwarding {service=service.with_loopback_forwarding();}
     if address.ip().is_unspecified() && a.allow_remote {service=service.with_any_host();}
-    let app = router(
+    let base = router(
         service.clone(),
         &access,
         authority,
@@ -153,7 +160,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         a.pico_control_receiver.unwrap_or(a.pico_preview_receiver),
         a.allow_remote,
     )?;
-    let app = if a.robot=="bumi" {app.merge(control_core::bumi::router(service.clone()))} else {app};
+    let app = if a.robot == "bumi" {
+        base.merge(control_core::bumi::router(service.clone()))
+    } else if a.robot == "x2" {
+        base.merge(
+            control_core::x2::X2ApiState::new(
+                service.clone(),
+                x2_client,
+                a.x2_media_url,
+                a.x2_log_dir,
+            )
+            .with_agent_base(a.x2_agent_url)
+            .router(),
+        )
+    } else {
+        base
+    };
     let maintain = service.clone();
     let job = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
@@ -181,7 +203,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    println!("Control core: http://{address}/blinkmorph (independent policy-runner; runtime owns qualification)");
+    println!("Control core: http://{address}/console (independent policy-runner; runtime owns qualification)");
     let result = axum::serve(listener, access.protect(app))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -229,6 +251,7 @@ mod tests {
             .unwrap(),
         );
         for path in [
+            "/console",
             "/blinkmorph",
             "/telemetry",
             "/trial",

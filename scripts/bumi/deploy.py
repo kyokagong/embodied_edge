@@ -67,7 +67,7 @@ if __name__ == '__main__':
     p.add_argument('--port',type=int,default=2222)
     p.add_argument('--user',default='noetix')
     p.add_argument('--sdk',default='/home/noetix/jetson-deploy/sdk')
-    p.add_argument('--model-id',default='bumi-v8-25000-20261212')
+    p.add_argument('--model-id',default='bumi-v9-26000-20261214')
     p.add_argument('--stage-only',action='store_true')
     p.add_argument('--sudo-password-stdin',action='store_true')
     deploy(p.parse_args())

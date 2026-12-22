@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/edge-core", "crates/edge-deploy", "crates/control-core", "crates/policy-runner", "crates/robot-runtime", "crates/q1-legacy", "crates/mocap-service"]
+members = ["crates/edge-core", "crates/edge-deploy", "crates/control-core", "crates/policy-runner", "crates/robot-runtime", "crates/q1-legacy", "crates/mocap-service", "crates/agent"]
 resolver = "2"
 
 [workspace.package]

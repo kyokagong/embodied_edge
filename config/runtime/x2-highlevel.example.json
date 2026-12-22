@@ -1,0 +1,21 @@
+{
+  "schema": "embodied.x2.deployment/v1",
+  "robot_family": "x2",
+  "robot_sn": "X220026C3Z0041",
+  "sku": "X2 Ultra",
+  "firmware_version": "v1.1.4",
+  "writable": false,
+  "policy_mode": "x2-passthrough",
+  "listen": "0.0.0.0:8772",
+  "media_listen": "127.0.0.1:9741",
+  "lidar_topic": "/aima/hal/sensor/lidar_chest_front/lidar_pointcloud_down_sampling",
+  "speed_bounds": {
+    "forward": { "min": -0.4, "max": 0.4 },
+    "lateral": { "min": -0.6, "max": 0.6 },
+    "angular": { "min": -0.5, "max": 0.5 }
+  },
+  "default_max_arm_vel_rad_s": 0.5,
+  "default_max_claw_vel_per_s": 1.5,
+  "dds_profile": "/agibot/data/home/agi/.aima/env/ros_dds_configuration.xml",
+  "base_dir": "/home/agi/embodied_edge"
+}

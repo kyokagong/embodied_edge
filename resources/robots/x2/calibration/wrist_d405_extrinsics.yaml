@@ -1,0 +1,20 @@
+# Eye-in-hand wrist D405 camera extrinsics relative to {left,right}_wrist_roll_link.
+# Verified live image orientation on X2 (upright_rectified streams, 640x480):
+#   In wrist_left_rgb / wrist_right_rgb, OmniPicker body enters from BOTTOM center (y > 0.58)
+#   and fingers extend UPWARD toward the grasp mouth in the upper-center region (y in [0.06, 0.58]).
+#   +u (image right) maps to camera +X; +v (image down) maps to camera +Y; depth forward along fingers is +Z.
+#   Nominal aim pixel for centered OmniPicker grasp mouth (normalized 0..1): [0.50, 0.45].
+calibrated: false
+method: "nominal_d405_mount"
+left:
+  parent_frame: "left_wrist_roll_link"
+  translation_m: [0.045, 0.0, -0.055]
+  rpy_rad: [0.0, 0.0, -1.5707963267948966]
+  aim_uv_norm: [0.50, 0.45]
+  fov_deg_h: 84.0
+right:
+  parent_frame: "right_wrist_roll_link"
+  translation_m: [0.045, 0.0, -0.055]
+  rpy_rad: [0.0, 0.0, -1.5707963267948966]
+  aim_uv_norm: [0.50, 0.45]
+  fov_deg_h: 84.0

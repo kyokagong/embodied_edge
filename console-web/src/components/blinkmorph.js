@@ -21,6 +21,7 @@ function faultExplanation(code){
  if(raw==='policy_model_not_loaded'||raw==='policy_model_not_warmed')return {reason:raw==='policy_model_not_loaded'?'策略模型尚未加载成功':'策略模型预热尚未完成',next:'检查 policy-runner 的模型路径、摘要与加载/预热日志。'};
  if(/timeout|timed out|deadline|expired/i.test(raw))return {reason:'请求或数据未在有效期限内完成',next:'按原始错误检索对应服务日志，确认是请求超时还是数据过期。'};
  if(raw==='fault_reason_not_reported')return {reason:'调度器报告故障，但接口未提供具体原因',next:'查看 policy-runner 与 SDK 日志；页面不会编造故障原因。'};
+ if(/stop_and_stand_mc_busy|stop_and_stand_convergence_timeout/.test(raw))return {reason:'本机任务与指令流已全部停止，但 AimDK 运控拒绝切换到 STAND_DEFAULT（MC 返回忙碌/动作占用）',next:'请核对机器人是否处于吊装/零力矩或存在厂商侧动作状态；确认安全后可重切站立或使用遥控器复位 MC。'};
  if(raw==='audit_records_dropped')return {reason:'日志队列拥塞，部分普通记录已丢弃；控制继续运行',next:'检查日志 dropped 与 critical_dropped 计数，故障和停止事件使用独立优先队列。'};
  if(/audit_writer|audit_write_failed|audit_queue_full/.test(raw))return {reason:'日志写入降级；运行日志不撤销机器人控制',next:'检查磁盘和日志状态；实际传感、机械限位与停止检查仍然有效。'};
  return {reason:'后端报告此原因（暂无对应中文解释）',next:'使用原始错误检索对应服务日志。'};
@@ -42,7 +43,7 @@ function statusView(backend,failure,sessionFailure){
   return {summary:'控制服务状态不可用 · '+code,level:'fault',http:'不可用',policy:'未知 · 控制服务状态不可用',sdk:'未知 · 控制服务状态不可用',sdkState:'未知',write:'未知',session:'未知',faults:rows};
  }
  const d=b.runtime_diagnostics||{},authority=d.authority||{},service=(b.metrics||{}).inference_service;
- const known=service&&typeof service.connected==='boolean',fault=/fault|error/i.test(String(b.phase||''));
+ const known=service&&typeof service.connected==='boolean',passthrough=known&&(service.mode==='passthrough'||service.engine==='passthrough'),fault=/fault|error/i.test(String(b.phase||''));
  const info=new Set(['standing_prepared_hold_to_run','standing_prepared_ready']);
  (Array.isArray(b.blockers)?b.blockers:[]).filter(value=>fault||!info.has(value)).forEach(value=>add('策略调度',value));
  add('SDK 执行条件',d.blockers);add('SDK 写入权限',authority.model_blockers);add('SDK 故障',authority.fault);
@@ -51,7 +52,7 @@ function statusView(backend,failure,sessionFailure){
  if(b.connected===true&&b.runtime_read_only===true)add('SDK 写入配置','runtime_read_only');
  if(known&&!service.connected)add('策略服务连接','policy_service_unavailable');
  if(b.connected!==true)add('SDK 连接','sdk_not_connected');
- if(known&&service.connected){
+ if(known&&service.connected&&!passthrough){
   if(service.model_loaded===false)add('模型加载','policy_model_not_loaded');
   else if(service.warmup_completed===false)add('模型预热','policy_model_not_warmed');
  }
@@ -60,26 +61,29 @@ function statusView(backend,failure,sessionFailure){
  if(fault&&rows.length===0)add('策略调度','fault_reason_not_reported');
  if(!fault&&b.execution_available===false&&rows.length===0)add('SDK 执行条件','execution_available=false');
  const executionRows=rows.filter(row=>row.source.split(' / ').some(source=>!['SDK 日志写入','策略日志写入'].includes(source)));
- const summary=known&&!service.connected?'后端已连接 · 策略服务未连接':b.connected!==true?'后端已连接 · SDK 未连接':fault?'后端已连接 · 调度器故障（原因见下表）':executionRows.length?'服务已连接 · 动作执行条件待满足（原因见下表）':rows.length?'后端已连接 · 日志记录降级（控制继续运行）':!known?'后端已连接 · 策略服务状态未报告':'后端已连接 · '+({disarmed:'待命',idle:'待命',ready:'任务已准备，等待开始',running:'任务运行中',stopping:'正在停止'}[b.phase]||String(b.phase||'状态未报告'));
- return {summary,level:fault?'fault':rows.length?'warning':'connected',http:'control-core · 已连接',policy:!known?'未报告':service.connected?'policy-runner · 已连接':'policy-runner · 未连接',sdk:b.connected===true?'SDK · 已连接':'SDK · 未连接',sdkState:d.runtime_state||'未报告',write:b.connected!==true?'未知 · SDK 未连接':b.runtime_read_only===true?'只读':b.runtime_read_only===false?'写入配置已启用（执行条件另行检查）':'未报告',session:'共享控制台 · 无需申请操作权',faults:rows};
+ const mcDesc=b.metrics?.x2?.runtime?.mc?.action_desc;
+ const x2IdleText=mcDesc==='UPPERBODY_REMOTE_SPLIT'?'上肢模式就绪（UPPERBODY_REMOTE_SPLIT · 直通模式）':mcDesc==='PASSIVE_DEFAULT'?'零力矩安全态（PASSIVE_DEFAULT · 直通模式）':mcDesc==='DAMPING_DEFAULT'?'阻尼安全态（DAMPING_DEFAULT · 直通模式）':mcDesc&&mcDesc!=='STAND_DEFAULT'?`MC: ${mcDesc}（直通模式）`:'站立待命（STAND_DEFAULT · 直通模式）';
+ const summary=known&&!service.connected?'后端已连接 · 策略服务未连接':b.connected!==true?'后端已连接 · SDK 未连接':fault?'后端已连接 · 调度器故障（原因见下表）':executionRows.length?'服务已连接 · 动作执行条件待满足（原因见下表）':rows.length?'后端已连接 · 日志记录降级（控制继续运行）':!known?'后端已连接 · 策略服务状态未报告':'后端已连接 · '+({disarmed:'待命',idle:'待命',idle_stand:x2IdleText,locomotion:'平地移动中',upper_body:'上肢与夹爪控制中',read_only:'只读观测中',ready:'任务已准备，等待开始',running:'任务运行中',stopping:'正在停止'}[b.phase]||String(b.phase||'状态未报告'));
+ return {summary,level:fault?'fault':rows.length?'warning':'connected',http:'control-core · 已连接',policy:!known?'未报告':service.connected?(passthrough?'policy-runner · 已连接（直通模式·无模型）':'policy-runner · 已连接'):'policy-runner · 未连接',sdk:b.connected===true?'SDK · 已连接':'SDK · 未连接',sdkState:d.runtime_state||'未报告',write:b.connected!==true?'未知 · SDK 未连接':b.runtime_read_only===true?'只读':b.runtime_read_only===false?'写入配置已启用（执行条件另行检查）':'未报告',session:'共享控制台 · 无需申请操作权',faults:rows};
 }
 function policyView(backend){
  const b=backend||{},metrics=b.metrics||{},service=metrics.inference_service;
  const known=service&&typeof service==='object'&&!Array.isArray(service),online=known&&service.connected===true;
+ const passthrough=known&&(service.mode==='passthrough'||service.engine==='passthrough');
  const loaded=online&&service.model_loaded===true,warm=loaded&&service.warmup_completed===true;
  const reasons=(b.blockers||[]).join('；'),fault=/fault|error/i.test(String(b.phase||''));
  let execution;
  if(known&&!online)execution='不可用 · 服务未部署或已断开';
- else if(known&&(!loaded||!warm))execution='受限 · 模型未就绪';
+ else if(known&&!passthrough&&(!loaded||!warm))execution='受限 · 模型未就绪';
  else if(!fault&&known&&service.sdk_binding_validated===false)execution='受限 · SDK 启动绑定校验尚未通过';
  else if(fault)execution='故障 · '+(reasons||String(b.phase));
  else if(b.runtime_read_only===true)execution='执行受限 · runtime_read_only'+(reasons?' · '+reasons:'');
  else if(!b.connected||b.execution_available===false)execution='执行受限 · '+(reasons||'运行时未满足执行条件');
- else execution=/running|executing/i.test(String(b.phase||''))?'任务运行中':'空闲 · 等待任务';
+ else execution=/running|executing|locomotion|upper_body/i.test(String(b.phase||''))?'任务运行中':'空闲 · 等待任务';
  const latest=b.latest_inference,record=latest&&typeof latest==='object'&&!Array.isArray(latest)&&(typeof latest.started_at_ns==='string'||typeof (latest.trace||{}).inference_sequence==='string'||typeof latest.inference_ms==='number');
  const duration=record&&typeof latest.inference_ms==='number'&&Number.isFinite(latest.inference_ms)&&latest.inference_ms>=0?latest.inference_ms:null;
  const preview=metrics.preview||{};
- return {preview:preview.status==='running'?(preview.input_source==='export_validation_replay'?'验证样本预览（非实时反馈） · 序列 ':'持续预览推理 · 序列 ')+String(preview.sequence)+' · '+String(preview.inference_ms)+' ms · '+Number(preview.observed_hz||0).toFixed(2)+' Hz · P99 '+Number(preview.p99_ms||0).toFixed(2)+' ms · 超20ms '+String(preview.over_20ms??0)+'/'+String(preview.window_samples??0)+' · 未发布':preview.status==='blocked'?'预览暂停 · '+String(preview.error):'等待预览数据',available:!known||(online&&loaded&&warm&&service.sdk_binding_validated!==false),service:!known?'policy-runner · 未知 · 旧版状态未报告服务':online?'policy-runner · 已连接':'policy-runner · 离线 · 不可用（未部署或已断开）',instance:online?String(service.instance_id||'未知')+' · PID '+String(service.pid??'未知'):'—',engine:online?String(service.engine||'未知')+' · '+String(service.model_contract||'未知')+(service.active_adapter?' · adapter='+String(service.active_adapter):''):'未知',model:!known?'未知 · 未报告模型加载状态':!online?'不可用 · 服务离线':(loaded?'已加载':'未加载')+' · '+String(service.model_id||'未报告模型')+' · '+(warm?'预热完成':'预热未完成'),execution,inference:known&&!online?'不可用 · 服务离线':!record?(/fault|error/i.test(String(b.phase||''))?'尚未推理 · 调度器故障':'尚未运行'):latest.status==='error'?'推理失败 · '+String(latest.error||'原因未报告'):duration===null?'最近一次结果 · 耗时未知':duration.toFixed(2)+' ms · '+(latest.preview_mode?'预览推理 · 未发布':'最近一次结果')};
+ return {preview:passthrough?'直通模式（不运行 ONNX 推理）':preview.status==='running'?(preview.input_source==='export_validation_replay'?'验证样本预览（非实时反馈） · 序列 ':'持续预览推理 · 序列 ')+String(preview.sequence)+' · '+String(preview.inference_ms)+' ms · '+Number(preview.observed_hz||0).toFixed(2)+' Hz · P99 '+Number(preview.p99_ms||0).toFixed(2)+' ms · 超20ms '+String(preview.over_20ms??0)+'/'+String(preview.window_samples??0)+' · 未发布':preview.status==='blocked'?'预览暂停 · '+String(preview.error):'等待预览数据',available:!known||(online&&(passthrough||(loaded&&warm))&&service.sdk_binding_validated!==false),service:!known?'policy-runner · 未知 · 旧版状态未报告服务':online?(passthrough?'policy-runner · 已连接（直通模式·无模型）':'policy-runner · 已连接'):'policy-runner · 离线 · 不可用（未部署或已断开）',instance:online?String(service.instance_id||'未知')+' · PID '+String(service.pid??'未知'):'—',engine:online?String(service.engine||'未知')+' · '+String(service.model_contract||'未知')+(service.active_adapter?' · adapter='+String(service.active_adapter):''):'未知',model:!known?'未知 · 未报告模型加载状态':!online?'不可用 · 服务离线':passthrough?'未加载 · 直通模式（Phase 1 无模型）':(loaded?'已加载':'未加载')+' · '+String(service.model_id||'未报告模型')+' · '+(warm?'预热完成':'预热未完成'),execution,inference:known&&!online?'不可用 · 服务离线':passthrough?'直通模式（未执行模型推理）':!record?(/fault|error/i.test(String(b.phase||''))?'尚未推理 · 调度器故障':'尚未运行'):latest.status==='error'?'推理失败 · '+String(latest.error||'原因未报告'):duration===null?'最近一次结果 · 耗时未知':duration.toFixed(2)+' ms · '+(latest.preview_mode?'预览推理 · 未发布':'最近一次结果')};
 }
 function runtimeScope(backend){
  const b=backend||{},raw=b.runtime_diagnostics&&b.runtime_diagnostics.execution_scope,kind=raw&&raw.kind;
@@ -234,11 +238,12 @@ function picoStartBlocker(){
 function controls(){renderExecutionRestrictions();renderPicoReconnect();const enabled=Boolean(session&&current&&current.ready&&!busy&&!flowBusy&&!recoveryBusy),execution=enabled&&current.executionAvailable;
  const browsing=Boolean(session&&current&&current.policy.available&&!busy&&!flowBusy&&!recoveryBusy);
  const preview=current?.metrics.preview_tasks===true;
- const isBfm=current?.metrics?.active_adapter==='bfm_zero_v18'||$('model').value==='q1-bfm-zero-v18';
+ const isX2=current?.metrics?.robot?.id==='x2'||current?.metrics?.active_adapter==='x2_passthrough';
+ const isBfm=!isX2&&(current?.metrics?.active_adapter==='bfm_zero_v18'||$('model').value==='q1-bfm-zero-v18');
  if(isBfm&&$('mode').value==='human_h1')$('mode').value='motion';
- const human=!isBfm&&$('mode').value==='human_h1';
+ const human=!isX2&&!isBfm&&$('mode').value==='human_h1';
  const hasClip=id=>Boolean(current?.clips?.some(c=>c.id===id));
- const isMimicDrive=!isBfm&&!human&&['walk_forward','walk_backward','walk_left','walk_right','turn_left','turn_right'].some(hasClip);
+ const isMimicDrive=!isX2&&!isBfm&&!human&&['walk_forward','walk_backward','walk_left','walk_right','turn_left','turn_right'].some(hasClip);
  $('clip').disabled=!browsing||human;
  const picoBlocker=human?picoStartBlocker():'';
  const triggerState=current?.metrics.pico_trigger_state;
@@ -255,14 +260,35 @@ function controls(){renderExecutionRestrictions();renderPicoReconnect();const en
  $('collection-status').textContent=capture&&capture.status?'采集 '+capture.collection_id+' · '+capture.status+(capture.error?' · '+capture.error:'')+' · 数据完整性待核对':'尚未采集';
  $('enable-control').disabled=!(execution&&current.standing.available&&current.scope.genericMotion&&['disarmed','idle'].includes(current.phase));
  $('stand-up').disabled=!(execution&&current.standing.available&&current.scope.genericMotion);
- $('stop-and-stand').disabled=!(execution&&current.standing.available&&current.scope.neutralPrepare);
+ if(isX2){
+  $('stop-and-stand').textContent='■ 停止所有任务并恢复站立 (Esc / Space)';
+  $('stop-and-stand').className='x2-estop-btn';
+  $('stop-and-stand').disabled=!(session&&current&&current.ready&&!current.readOnly);
+ }else{
+  $('stop-and-stand').textContent='停止并回中立';
+  $('stop-and-stand').className='';
+  $('stop-and-stand').disabled=!(execution&&current.standing.available&&current.scope.neutralPrepare);
+ }
+ if($('hud-estop'))$('hud-estop').disabled=$('stop-and-stand').disabled;
  $('start').disabled=!(execution&&current.scope.genericMotion&&(isBfm?current.phase==='running':standingHoldReady())&&!picoBlocker&&!(human&&triggerState));
  const drivePanel=$('bfm-drive-panel');
  if(drivePanel){
-  drivePanel.hidden=!(isBfm||isMimicDrive);
+  drivePanel.hidden=!(isX2||isBfm||isMimicDrive);
   if($('bfm-speed-wrap'))$('bfm-speed-wrap').hidden=!isBfm;
   if($('bfm-speed'))$('bfm-speed').disabled=!isBfm||!browsing;
-  if(isBfm){
+  if(isX2){
+   if($('bfm-drive-status'))$('bfm-drive-status').textContent='平地移动（STAND_DEFAULT · 按住点动 100ms 续期，松开/失焦即发零速；后端 300ms 死人开关兜底）';
+   if($('bfm-rot-left'))$('bfm-rot-left').textContent='↺ 左转';
+   if($('bfm-rot-right'))$('bfm-rot-right').textContent='↻ 右转';
+   if($('bfm-left'))$('bfm-left').textContent='← 左移';
+   if($('bfm-right'))$('bfm-right').textContent='→ 右移';
+   if($('bfm-back'))$('bfm-back').textContent='↓ 后退';
+   if($('bfm-halt'))$('bfm-halt').textContent='■ 零速停步';
+   const canX2Drive=Boolean(session&&current&&current.ready&&!current.readOnly&&current.executionAvailable);
+   for(const id of ['bfm-rot-left','bfm-fwd','bfm-rot-right','bfm-left','bfm-halt','bfm-right','bfm-back']){
+    if($(id))$(id).disabled=!canX2Drive;
+   }
+  }else if(isBfm){
    if($('bfm-rot-left'))$('bfm-rot-left').textContent='↺ 左旋';
    if($('bfm-rot-right'))$('bfm-rot-right').textContent='↻ 右旋';
    if($('bfm-left'))$('bfm-left').textContent='← 左前转';
@@ -370,10 +396,100 @@ async function controllerAction(kind){
  }catch(e){$('operation-message').textContent=e.message;}
  finally{flowBusy=false;controls();}
 }
+let x2JogTimer=null,x2JogDir=null;
+function isX2Active(){return current?.metrics?.robot?.id==='x2'||current?.metrics?.active_adapter==='x2_passthrough';}
+function x2VelFor(dir){
+ const vx=Number($('x2-cfg-vx')?.value||0.25),vy=Number($('x2-cfg-vy')?.value||0.50),wz=Number($('x2-cfg-wz')?.value||0.30);
+ if(dir==='walk_forward')return [vx,0,0];
+ if(dir==='walk_backward')return [-vx,0,0];
+ if(dir==='walk_left')return [0,vy,0];
+ if(dir==='walk_right')return [0,-vy,0];
+ if(dir==='turn_left')return [0,0,wz];
+ if(dir==='turn_right')return [0,0,-wz];
+ return [0,0,0];
+}
+async function sendX2Locomotion(vx,vy,wz){
+ try{
+  const r=await root.fetch('/v1/skills/locomotion',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_id:randomId(root.crypto),vx_m_s:vx,vy_m_s:vy,wz_rad_s:wz,ttl_ms:300}),cache:'no-store'});
+  let v={};try{v=await r.json();}catch(_){}
+  if($('operation-message')){
+   const err=String(v.error||'unknown');
+   const hint=err.includes('locomotion_rejected_in_state')?'当前处于上肢控制模式，请先点击「切回站立模式」后再移动':err;
+   $('operation-message').textContent=r.ok?`✓ X2 移动下发 (${vx.toFixed(2)}, ${vy.toFixed(2)}, ${wz.toFixed(2)}) -> HTTP ${r.status}`:`✗ X2 移动被拒 (${r.status}): ${hint}`;
+   $('operation-message').className='control-cell '+(r.ok?'op-ok':'op-err');
+  }
+ }catch(e){if($('operation-message')){$('operation-message').textContent='✗ X2 移动请求失败: '+e.message;$('operation-message').className='control-cell op-err';}}
+}
+function stopX2Jog(sendZero=true){
+ if(x2JogTimer){root.clearInterval?.(x2JogTimer);x2JogTimer=null;}
+ const was=x2JogDir!==null;x2JogDir=null;
+ if(sendZero&&was&&isX2Active()&&!current?.readOnly)void sendX2Locomotion(0,0,0);
+}
+function startX2Jog(dir){
+ if(!isX2Active()||current?.readOnly)return;
+ stopX2Jog(false);x2JogDir=dir;
+ const [vx,vy,wz]=x2VelFor(dir);void sendX2Locomotion(vx,vy,wz);
+ x2JogTimer=root.setInterval(()=>{
+  if(x2JogDir!==dir||current?.readOnly){stopX2Jog(true);return;}
+  const [cvx,cvy,cwz]=x2VelFor(dir);void sendX2Locomotion(cvx,cvy,cwz);
+ },100);
+}
+async function sendX2Stop(reason){
+ stopX2Jog(false);
+ if($('operation-message'))$('operation-message').textContent='正在发送 X2 停止并恢复站立 (STAND_DEFAULT)…';
+ try{
+  const r=await root.fetch('/v1/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_id:randomId(root.crypto),reason}),cache:'no-store'});
+  let v={};try{v=await r.json();}catch(_){}
+  if($('operation-message'))$('operation-message').textContent=r.ok?'X2 停止并恢复站立已受理 (HTTP 202)，等待实机确认 STAND_DEFAULT':`X2 停止被拒 (${r.status}): ${v.error||'unknown'}`;
+ }catch(e){if($('operation-message'))$('operation-message').textContent='X2 停止请求失败: '+e.message;}
+}
 $('enable-control').addEventListener('click',()=>controllerAction('enable'));
 $('stand-up').addEventListener('click',()=>controllerAction('stand'));
-$('stop-and-stand').addEventListener('click',()=>controllerAction('neutral'));
+$('stop-and-stand').addEventListener('click',()=>{if(isX2Active())void sendX2Stop('console_button');else controllerAction('neutral');});
 $('start').addEventListener('click',()=>controllerAction('play'));
+let desiredWalkHold=null,activeWalkHold=null,walkHoldSyncing=false,activeWalkKey=null;
+async function syncWalkHold(){
+ if(walkHoldSyncing)return;
+ walkHoldSyncing=true;
+ try{
+  while(desiredWalkHold!==activeWalkHold){
+   const target=desiredWalkHold;
+   if(!current||current.phase!=='running'||current.metrics?.active_adapter==='bfm_zero_v18'||current.selectedMode!=='motion'){
+    activeWalkHold=null;desiredWalkHold=null;break;
+   }
+   while(busy){await new Promise(r=>root.setTimeout(r,20));}
+   if(desiredWalkHold!==target)continue;
+   if(target){
+    if(!current.clips?.some(c=>c.id===target.clip)){activeWalkHold=null;desiredWalkHold=null;break;}
+    if($('clip'))$('clip').value=target.clip;
+    const ok=await command({kind:'select_motion',clip_id:target.clip});
+    if(ok){
+     activeWalkHold=target;
+     if($('bfm-drive-status'))$('bfm-drive-status').textContent=`按住行走中：${target.label}（${target.clip}）· 松开平滑回站立`;
+    }else{
+     activeWalkHold=null;desiredWalkHold=null;
+     if($('bfm-drive-status'))$('bfm-drive-status').textContent=`方向指令未执行：${target.label} · ${$('operation-message')?.textContent||'请查看上方提示'}`;
+     break;
+    }
+   }else{
+    const ok=await command({kind:'stop_and_stand'});
+    activeWalkHold=null;
+    if($('bfm-drive-status'))$('bfm-drive-status').textContent=ok?'松开按键：正在平滑收步恢复站立…':`停步指令未执行：${$('operation-message')?.textContent||'请查看上方提示'}`;
+   }
+  }
+ }finally{walkHoldSyncing=false;}
+}
+function setWalkHold(clip,label){
+ if(!current||current.phase!=='running'||current.metrics?.active_adapter==='bfm_zero_v18'||current.selectedMode!=='motion')return;
+ if(clip){
+  if(desiredWalkHold&&desiredWalkHold.clip===clip)return;
+  desiredWalkHold={clip,label};
+ }else{
+  if(!desiredWalkHold&&!activeWalkHold)return;
+  desiredWalkHold=null;
+ }
+ syncWalkHold();
+}
 async function bfmDrive(vxMmS,wzMradS,label,mimicClip){
  if(!current||current.phase!=='running')return;
  if(current.metrics?.active_adapter==='bfm_zero_v18'){
@@ -383,37 +499,100 @@ async function bfmDrive(vxMmS,wzMradS,label,mimicClip){
  }
  if(current.selectedMode!=='motion')return;
  if(!mimicClip){
+  desiredWalkHold=null;activeWalkKey=null;
   const ok=await command({kind:'stop_and_stand'});
-  if($('bfm-drive-status'))$('bfm-drive-status').textContent=ok?'已触发停步站立（回中立保持）':`停步指令未执行：${$('operation-message')?.textContent||'请查看上方提示'}`;
+  activeWalkHold=null;
+  if($('bfm-drive-status'))$('bfm-drive-status').textContent=ok?'已触发平滑收步站立（回中立保持）':`停步指令未执行：${$('operation-message')?.textContent||'请查看上方提示'}`;
   return;
  }
- if(!current.clips?.some(c=>c.id===mimicClip))return;
- if($('clip'))$('clip').value=mimicClip;
- const ok=await command({kind:'select_motion',clip_id:mimicClip});
- if($('bfm-drive-status'))$('bfm-drive-status').textContent=ok?`BlinkMorph 方向指令已下发：${label}（${mimicClip}）`:`方向指令未执行：${label} · ${$('operation-message')?.textContent||'请查看上方提示'}`;
+ setWalkHold(mimicClip,label);
 }
 function bfmSpeedMm(){return Number($('bfm-speed')?.value||250);}
-if($('bfm-fwd'))$('bfm-fwd').addEventListener('click',()=>bfmDrive(bfmSpeedMm(),0,'前进','walk_forward'));
-if($('bfm-back'))$('bfm-back').addEventListener('click',()=>bfmDrive(0,0,current?.metrics?.active_adapter==='bfm_zero_v18'?'减速/原地站立':'后退','walk_backward'));
-if($('bfm-halt'))$('bfm-halt').addEventListener('click',()=>bfmDrive(0,0,'停步站立',null));
-if($('bfm-left'))$('bfm-left').addEventListener('click',()=>bfmDrive(bfmSpeedMm(),250,current?.metrics?.active_adapter==='bfm_zero_v18'?'左前转':'左移','walk_left'));
-if($('bfm-right'))$('bfm-right').addEventListener('click',()=>bfmDrive(bfmSpeedMm(),-250,current?.metrics?.active_adapter==='bfm_zero_v18'?'右前转':'右移','walk_right'));
-if($('bfm-rot-left'))$('bfm-rot-left').addEventListener('click',()=>bfmDrive(0,250,current?.metrics?.active_adapter==='bfm_zero_v18'?'原地左旋':'左转','turn_left'));
-if($('bfm-rot-right'))$('bfm-rot-right').addEventListener('click',()=>bfmDrive(0,-250,current?.metrics?.active_adapter==='bfm_zero_v18'?'原地右旋':'右转','turn_right'));
+function bindDriveButton(id,bfmArgs,mimicClip,mimicLabel){
+ const el=$(id);if(!el)return;
+ el.addEventListener('pointerdown',e=>{
+  if(el.disabled)return;
+  if(isX2Active()){
+   e.preventDefault();
+   try{el.setPointerCapture?.(e.pointerId);}catch{}
+   startX2Jog(mimicClip);return;
+  }
+  if(current?.metrics?.active_adapter==='bfm_zero_v18'){
+   bfmDrive(...bfmArgs(),mimicClip);return;
+  }
+  e.preventDefault();
+  try{el.setPointerCapture?.(e.pointerId);}catch{}
+  setWalkHold(mimicClip,mimicLabel);
+ });
+ const releaseBtn=()=>{
+  if(isX2Active()){stopX2Jog(true);return;}
+  if(current?.metrics?.active_adapter==='bfm_zero_v18')return;
+  setWalkHold(null,'松开回站立');
+ };
+ el.addEventListener('pointerup',releaseBtn);
+ el.addEventListener('pointercancel',releaseBtn);
+ el.addEventListener('pointerleave',()=>{if(isX2Active()&&x2JogDir===mimicClip)stopX2Jog(true);});
+ el.addEventListener('click',e=>{
+  // Keyboard-activated click fallback when pointerdown didn't fire
+  if(e.detail===0&&current?.metrics?.active_adapter==='bfm_zero_v18')bfmDrive(...bfmArgs(),mimicClip);
+ });
+}
+bindDriveButton('bfm-fwd',()=>[bfmSpeedMm(),0,'前进'],'walk_forward','前进');
+bindDriveButton('bfm-back',()=>[0,0,'减速/原地站立'],'walk_backward','后退');
+bindDriveButton('bfm-left',()=>[bfmSpeedMm(),250,'左前转'],'walk_left','左移');
+bindDriveButton('bfm-right',()=>[bfmSpeedMm(),-250,'右前转'],'walk_right','右移');
+bindDriveButton('bfm-rot-left',()=>[0,250,'原地左旋'],'turn_left','左转');
+bindDriveButton('bfm-rot-right',()=>[0,-250,'原地右旋'],'turn_right','右转');
+if($('bfm-halt'))$('bfm-halt').addEventListener('click',()=>{if(isX2Active()){stopX2Jog(false);void sendX2Locomotion(0,0,0);}else bfmDrive(0,0,'停步站立',null);});
+function keyToMimicDrive(k){
+ if(k==='ArrowUp'||k==='w'||k==='W')return {clip:'walk_forward',label:'前进',bfm:()=>[bfmSpeedMm(),0,'前进']};
+ if(k==='ArrowDown'||k==='s'||k==='S')return {clip:'walk_backward',label:'后退',bfm:()=>[0,0,'停步站立']};
+ if(k==='ArrowLeft'||k==='a'||k==='A')return {clip:'walk_left',label:'左移',bfm:()=>[bfmSpeedMm(),250,'左前转']};
+ if(k==='ArrowRight'||k==='d'||k==='D')return {clip:'walk_right',label:'右移',bfm:()=>[bfmSpeedMm(),-250,'右前转']};
+ if(k==='q'||k==='Q')return {clip:'turn_left',label:'左转',bfm:()=>[0,250,'原地左旋']};
+ if(k==='e'||k==='E')return {clip:'turn_right',label:'右转',bfm:()=>[0,-250,'原地右旋']};
+ return null;
+}
 root.addEventListener?.('keydown',e=>{
+ if(isX2Active()){
+  const tag=(e.target&&e.target.tagName||'').toUpperCase();
+  if(['INPUT','SELECT','TEXTAREA'].includes(tag))return;
+  if(e.key==='Escape'||(e.key===' '&&!e.repeat)){e.preventDefault();void sendX2Stop('hotkey_'+e.key);return;}
+  if(e.repeat)return;
+  const m=keyToMimicDrive(e.key);if(!m)return;
+  e.preventDefault();activeWalkKey=e.key.toLowerCase();startX2Jog(m.clip);return;
+ }
  if(e.repeat||!current||current.phase!=='running')return;
  if(current.metrics?.active_adapter!=='bfm_zero_v18'&&current.selectedMode!=='motion')return;
  const tag=(e.target&&e.target.tagName||'').toUpperCase();
  if(['INPUT','SELECT','TEXTAREA'].includes(tag))return;
  const k=e.key;
- if(k==='ArrowUp'||k==='w'||k==='W'){e.preventDefault();bfmDrive(bfmSpeedMm(),0,'前进','walk_forward');}
- else if(k==='ArrowDown'||k==='s'||k==='S'){e.preventDefault();bfmDrive(0,0,current?.metrics?.active_adapter==='bfm_zero_v18'?'停步站立':'后退','walk_backward');}
- else if(k===' '){e.preventDefault();bfmDrive(0,0,'停步站立',null);}
- else if(k==='ArrowLeft'||k==='a'||k==='A'){e.preventDefault();bfmDrive(bfmSpeedMm(),250,current?.metrics?.active_adapter==='bfm_zero_v18'?'左前转':'左移','walk_left');}
- else if(k==='ArrowRight'||k==='d'||k==='D'){e.preventDefault();bfmDrive(bfmSpeedMm(),-250,current?.metrics?.active_adapter==='bfm_zero_v18'?'右前转':'右移','walk_right');}
- else if(k==='q'||k==='Q'){e.preventDefault();bfmDrive(0,250,current?.metrics?.active_adapter==='bfm_zero_v18'?'原地左旋':'左转','turn_left');}
- else if(k==='e'||k==='E'){e.preventDefault();bfmDrive(0,-250,current?.metrics?.active_adapter==='bfm_zero_v18'?'原地右旋':'右转','turn_right');}
+ if(k===' '){e.preventDefault();bfmDrive(0,0,'停步站立',null);return;}
+ const m=keyToMimicDrive(k);if(!m)return;
+ e.preventDefault();
+ if(current.metrics?.active_adapter==='bfm_zero_v18'){
+  bfmDrive(...m.bfm(),m.clip);
+ }else{
+  activeWalkKey=k.toLowerCase();
+  setWalkHold(m.clip,m.label);
+ }
 });
+root.addEventListener?.('keyup',e=>{
+ if(!activeWalkKey)return;
+ if(e.key.toLowerCase()===activeWalkKey){
+  activeWalkKey=null;
+  if(isX2Active()){stopX2Jog(true);return;}
+  setWalkHold(null,'松开回站立');
+ }
+});
+root.addEventListener?.('blur',()=>{
+ if(x2JogDir){activeWalkKey=null;stopX2Jog(true);}
+ if(activeWalkKey||desiredWalkHold||activeWalkHold){
+  activeWalkKey=null;
+  setWalkHold(null,'失焦回站立');
+ }
+});
+root.document?.addEventListener?.('visibilitychange',()=>{if(root.document.hidden&&x2JogDir){activeWalkKey=null;stopX2Jog(true);}});
 function motorPowerText(result){
  if(result.success&&result.command_sent&&(result.axes===22||result.axes===21))return (result.mode==='damped'?'阻尼停止':'无阻尼失能')+'：全'+result.axes+'轴 stiffness=0、damping='+result.damping+' 命令已发布；关节反馈继续，机械效果需现场核对。';
  return '停止未确认：'+(result.error||'设备状态未知');
@@ -440,7 +619,7 @@ function renderStatus(backend,failure,sessionFailure){
  const sdkCheck=backend&&backend.metrics&&backend.metrics.inference_service&&backend.metrics.inference_service.sdk_binding_validated;
  const serviceMode=backend?.runtime_diagnostics?.execution_scope?.kind==='operational_sdk';
  $('startup-check').textContent=serviceMode&&sdkCheck===true?'服务就绪 · 动作条件在显式操作时检查（未发送动作）':sdkCheck===true?'已通过 · 任务绑定与停止校验（未发布动作目标）':sdkCheck===false?'未通过或正在校验 · 查看故障原因':'未报告';
- $('message').textContent=state.summary;$('message').className='notice status-'+state.level;
+ $('message').textContent=state.summary;$('message').className='notice console-notice status-'+state.level;
  for(const [id,value] of [['http-status',state.http],['sdk-status',state.sdk],['sdk-state',phaseText(state.sdkState)],['sdk-write',state.write],['session-status',state.session],['last-state-read',lastRead]])$(id).textContent=value;
  const rows=state.faults.length?state.faults:[{source:'—',reason:'当前未报告故障或执行阻塞',code:'—',next:'—'}];
  for(let i=0;i<rows.length;i++){
@@ -449,17 +628,21 @@ function renderStatus(backend,failure,sessionFailure){
  }
  for(let i=rows.length;i<faultRows.length;i++)faultRows[i].node.hidden=true;
  $('fault-count').textContent=String(state.faults.length);
+ if($('tab-fault-badge')){$('tab-fault-badge').textContent=String(state.faults.length);$('tab-fault-badge').className='tab-badge'+(state.faults.length?' has-faults':'');}
 }
-async function refresh(poll=true){try{const state=await api('/v1/blinkmorph/state');if(!state||!state.backend)throw Error('backend_state_missing');if(state.motor_power&&state.motor_power.operation==='joint_stop')$('motor-power-status').textContent='最近停止结果（非持续监测）：'+motorPowerText(state.motor_power);const next=view(state);if(current&&next.generation<current.generation&&next.policy.instance===current.policy.instance){if(poll)root.setTimeout(refresh,current?.metrics.preview_tasks?100:1500);return;}current=next;root.EdgeConsole?.render(state.backend);lastRead=new Date().toLocaleTimeString();configs=current.configs;renderPolicy(current.policy);$('phase').textContent=phaseText(current.phase)+(current.readOnly?' · 只读':!current.ready?' · SDK 未连接':'');$('generation').textContent=String(current.generation);const identity=state.backend.connected?((state.backend.runtime_diagnostics||{}).execution_identity||{}):{};for(const [id,key] of [['execution-session','runtime_session'],['execution-highest','highest_control_epoch'],['execution-active','active_control_epoch']])$(id).textContent=String(identity[key]??'—');const stand=current.standing;const stages={awaiting_pose:'已准备，等待起身请求',idle:'等待站立请求',unavailable:'当前模型无站立计划',waiting_for_measured_stop:current.scope.trial?'原动作已撤销，等待发布时间兼容停止观测（未确认采样时间）':'原动作已撤销，等待实测停止',holding_neutral_observed:'中立已观测 · 发布时间兼容观测 / 未确认采样时间',recovery:'起身参考',settling:'稳定姿态',returning_neutral:'平滑回中立',holding:'持续推理保持中立',fault:'站立任务故障'};$('standing-status').textContent=!current.ready?'运行时未连接':!current.executionAvailable?'站立未开放：'+current.reason:(stand.reason&&current.phase==='fault'?'调度故障：'+stand.reason:(current.metrics.pico_trigger_state==='following'?'PICO H1 跟随中':current.metrics.pico_trigger_state==='holding'?'PICO 定格保持':(({disabled:'策略未使能',enabled:'使能就绪',playing_motion:'播放动作',teleoperating:'PICO H1 遥操',standing:'站立参考',lying:'躺姿参考'})[current.metrics.control_state]||'')+' · '+(stages[stand.stage]||stand.stage)))+(stand.referenceFrame===null?'':' · 原始帧 '+stand.referenceFrame)+(stand.measuredNeutral&&!current.scope.trial?' · 中立关节姿态已确认':current.scope.trial?' · 未确认采样时间':'');$('task').textContent=current.task;$('selection-state').textContent=`后端当前：模型 ${current.selectedModel} · 模式 ${current.selectedMode} · 配置 ${current.selectedConfig}`+(current.metrics.model_artifacts?.manifest_sha256?' · '+(current.selectedMode==='human_h1'?'PICO H1图 ':'动作图 ')+String(current.metrics.model_artifacts[current.selectedMode==='human_h1'?'human_h1_sha256':'motion_sha256']).slice(0,12):'');$('source').textContent=({mock:'模拟 SDK 执行 · 非真机',hardware:'硬件执行配置 · 资格由运行时检查',synthetic:'合成运行时观测 · 非真机'}[current.source]||current.source+' · 执行环境待确认');$('published').textContent=String(current.metrics.published??current.metrics.published_count??'—');$('age').textContent=current.age==null?'—':current.age+' ms';$('blockers').textContent=current.scope.label+' · '+current.reason;$('diagnostics').textContent=JSON.stringify(current.diagnostics);options('model',current.models,m=>m.id);if(current.selectedModel&&current.models.some(m=>m.id===current.selectedModel))$('model').value=current.selectedModel;const clipTitles={walk_forward:'前进 · walk_forward',walk_backward:'后退 · walk_backward',walk_left:'左移 · walk_left',walk_right:'右移 · walk_right',turn_left:'左转 · turn_left',turn_right:'右转 · turn_right',dance1_subject1:'LAFAN1 Dance1-1 · dance1_subject1',dance1_subject2:'LAFAN1 Dance1-2 · dance1_subject2',dance1_subject3:'LAFAN1 Dance1-3 · dance1_subject3',motiondecode_dance_Pendulum_Shake_2_81574456:'Pendulum Shake 2 舞蹈 · motiondecode_dance_Pendulum_Shake_2_81574456'};
-options('clip',current.clips,c=>clipTitles[c.id]||c.label||c.id);configOptions();renderStatus(state.backend,null,null);try{await processes();}catch(e){$('processes').textContent='离线工具状态不可用 · '+e.message;}}catch(e){current=null;renderPolicy({service:'policy-runner · 不可用 · 控制台失联',instance:'—',engine:'未知',model:'未知 · 控制台失联',execution:'不可用 · 控制台失联',inference:'不可用 · 控制台失联'});$('phase').textContent='未知 · 控制服务状态不可用';$('standing-status').textContent='未知 · 控制服务状态不可用';for(const id of ['generation','execution-session','execution-highest','execution-active','task','source','published','age','selection-state','blockers','diagnostics'])$(id).textContent='— · 当前状态不可用';renderStatus(null,e.message);}controls();if(poll)root.setTimeout(refresh,current?.metrics.preview_tasks?100:1500);}
+async function refresh(poll=true){try{const state=await api('/v1/blinkmorph/state');if(!state||!state.backend)throw Error('backend_state_missing');if(state.motor_power&&state.motor_power.operation==='joint_stop')$('motor-power-status').textContent='最近停止结果（非持续监测）：'+motorPowerText(state.motor_power);const next=view(state);if(current&&next.generation<current.generation&&next.policy.instance===current.policy.instance){if(poll)root.setTimeout(refresh,current?.metrics.preview_tasks?100:1500);return;}current=next;root.EdgeConsole?.render(state.backend);lastRead=new Date().toLocaleTimeString();configs=current.configs;renderPolicy(current.policy);$('phase').textContent=phaseText(current.phase)+(current.readOnly?' · 只读':!current.ready?' · SDK 未连接':'');$('generation').textContent=String(current.generation);const identity=state.backend.connected?((state.backend.runtime_diagnostics||{}).execution_identity||{}):{};for(const [id,key] of [['execution-session','runtime_session'],['execution-highest','highest_control_epoch'],['execution-active','active_control_epoch']])$(id).textContent=String(identity[key]??'—');const stand=current.standing;const stages={awaiting_pose:'已准备，等待起身请求',idle:'空闲待命',read_only:'只读观测（不写硬件）',stopping:'等待恢复 STAND_DEFAULT…',stood_stable:'已确认稳定站立 (STAND_DEFAULT)',stop_failed:'停止恢复失败',unavailable:'当前模型无站立计划',waiting_for_measured_stop:current.scope.trial?'原动作已撤销，等待发布时间兼容停止观测（未确认采样时间）':'原动作已撤销，等待实测停止',holding_neutral_observed:'中立已观测 · 发布时间兼容观测 / 未确认采样时间',recovery:'起身参考',settling:'稳定姿态',returning_neutral:'平滑回中立',holding:'持续推理保持中立',fault:'站立任务故障'};$('standing-status').textContent=!current.ready?'运行时未连接':!current.executionAvailable?'站立未开放：'+current.reason:(stand.reason&&current.phase==='fault'?'调度故障：'+stand.reason:(current.metrics.pico_trigger_state==='following'?'PICO H1 跟随中':current.metrics.pico_trigger_state==='holding'?'PICO 定格保持':(({disabled:'策略未使能',enabled:'使能就绪',playing_motion:'播放动作',teleoperating:'PICO H1 遥操',standing:'站立参考',lying:'躺姿参考'})[current.metrics.control_state]||'')+' · '+(stages[stand.stage]||stand.stage)))+(stand.referenceFrame===null?'':' · 原始帧 '+stand.referenceFrame)+(stand.measuredNeutral&&!current.scope.trial?' · 中立关节姿态已确认':current.scope.trial?' · 未确认采样时间':'');$('task').textContent=current.task;$('selection-state').textContent=`后端当前：模型 ${current.selectedModel} · 模式 ${current.selectedMode} · 配置 ${current.selectedConfig}`+(current.metrics.model_artifacts?.manifest_sha256?' · '+(current.selectedMode==='human_h1'?'PICO H1图 ':'动作图 ')+String(current.metrics.model_artifacts[current.selectedMode==='human_h1'?'human_h1_sha256':'motion_sha256']).slice(0,12):'');$('source').textContent=({mock:'模拟 SDK 执行 · 非真机',hardware:'硬件执行配置 · 资格由运行时检查',synthetic:'合成运行时观测 · 非真机'}[current.source]||current.source+' · 执行环境待确认');$('published').textContent=String(current.metrics.published??current.metrics.published_count??'—');$('age').textContent=current.age==null?'—':current.age+' ms';$('blockers').textContent=current.scope.label+' · '+current.reason;$('diagnostics').textContent=JSON.stringify(current.diagnostics);options('model',current.models,m=>m.id);if(current.selectedModel&&current.models.some(m=>m.id===current.selectedModel))$('model').value=current.selectedModel;const clipTitles={walk_forward:'前进 · walk_forward',walk_backward:'后退 · walk_backward',walk_left:'左移 · walk_left',walk_right:'右移 · walk_right',turn_left:'左转 · turn_left',turn_right:'右转 · turn_right',dance1_subject1:'LAFAN1 Dance1-1 · dance1_subject1',dance1_subject2:'LAFAN1 Dance1-2 · dance1_subject2',dance1_subject3:'LAFAN1 Dance1-3 · dance1_subject3',motiondecode_dance_Pendulum_Shake_2_81574456:'Pendulum Shake 2 舞蹈 · motiondecode_dance_Pendulum_Shake_2_81574456',motiondecode_dance_30sexy_7b395bf5:'30sexy 舞蹈 · motiondecode_dance_30sexy_7b395bf5',motiondecode_dance_Bloom_And_Fall_Flower_Shake_88c97064:'Bloom And Fall Flower Shake 舞蹈 · motiondecode_dance_Bloom_And_Fall_Flower_Shake_88c97064',motiondecode_dance_Unintentional_d0a5e41f:'Unintentional 舞蹈 · motiondecode_dance_Unintentional_d0a5e41f'};
+options('clip',current.clips,c=>clipTitles[c.id]||c.label||c.id);configOptions();renderStatus(state.backend,null,null);try{await processes();}catch(e){$('processes').textContent='离线工具状态不可用 · '+e.message;}}catch(e){current=null;renderPolicy({service:'policy-runner · 不可用 · 控制台失联',instance:'—',engine:'未知',model:'未知 · 控制台失联',execution:'不可用 · 控制台失联',inference:'不可用 · 控制台失联'});$('phase').textContent='未知 · 控制服务状态不可用';$('standing-status').textContent='未知 · 控制服务状态不可用';for(const id of ['generation','execution-session','execution-highest','execution-active','task','source','published','age','selection-state','blockers','diagnostics'])$(id).textContent='— · 当前状态不可用';renderStatus(null,e.message);}controls();if(poll)root.setTimeout(refresh,current?.metrics.preview_tasks?100:isX2Active()?400:1500);}
 let managedRunning={};
 async function refreshServices(){
  try{const status=await api('/v1/blinkmorph/services');for(const role of ['sdk','policy','console']){
   const row=status.roles[role],running=row.running;managedRunning[role]=running;
-  let health=running?'进程运行':'进程已停止';
-  if(running&&role==='policy')health+=current&&current.phase==='fault'?' · 调度故障：'+current.reason:current&&current.policy.available?' · 模型/SDK就绪':' · 就绪状态未满足或未确认';
+  const passthrough=current?.metrics?.inference_service?.mode==='passthrough'||isX2Active();
+  let health=running?'● 运行中':'○ 已停止';
+  if(running&&role==='policy')health+=current&&current.phase==='fault'?' · 调度故障：'+current.reason:passthrough?(current&&current.policy.available?' · 直通模式（无模型）· 已连接':' · 直通服务未就绪'):(current&&current.policy.available?' · 模型/SDK就绪':' · 就绪状态未满足或未确认');
   if(running&&role==='sdk')health+=current&&current.ready?' · SDK已连接':' · SDK连接未确认';
+  if(running&&role==='console')health+=' · HTTP/页面在线';
   $('service-'+role).textContent=health+' · PID '+String(row.process&&row.process.pid||'—');
+  $('service-'+role).className='control-cell '+(running?'svc-up':'svc-down');
   $('service-start-'+role).disabled=current?.metrics.capabilities?.service_management===false||!session||running||recoveryBusy;$('service-stop-'+role).disabled=current?.metrics.capabilities?.service_management===false||!session||!running||recoveryBusy;
  }
  if($('service-message').textContent==='正在读取项目进程状态'||$('service-message').textContent.startsWith('服务状态读取失败：')||$('service-message').textContent.startsWith('已读取进程状态')){
@@ -470,7 +653,10 @@ async function refreshServices(){
 async function serviceAction(role,action){
  if(recoveryBusy)return;
  try{if(action==='stop'){
-  await release();if(current&&current.ready){if(!await command({kind:'stop'}))throw Error('停止动作未确认，请查看操作结果');}
+  await release();
+  if(isX2Active()){
+   if(current&&['locomotion','upper_body'].includes(current.phase))await sendX2Stop('service_stop');
+  }else if(current&&current.ready){if(!await command({kind:'stop'}))throw Error('停止动作未确认，请查看操作结果');}
  }
  const result=await api('/v1/blinkmorph/services',{client_id:client,session_id:session,request_id:randomId(root.crypto),role,action});
  $('service-message').textContent='已接受 '+role+' '+action+'；正在核对实际进程状态。'+(role==='console'&&action==='stop'?'页面即将断开，重新启动请使用 PC 项目脚本。':'');

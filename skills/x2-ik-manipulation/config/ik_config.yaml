@@ -1,0 +1,79 @@
+control_core:
+  base_url: "http://127.0.0.1:8772"
+  timeout_s: 5.0
+
+kinematics:
+  urdf_path: "resources/robots/x2/urdf/x2_ultra.urdf"
+  base_frame: "base_link"
+  head_camera_frame: "rgbd_head_front"
+  left_wrist_frame: "left_wrist_roll_link"
+  right_wrist_frame: "right_wrist_roll_link"
+  left_ee_frame: "left_gripper_tcp"
+  right_ee_frame: "right_gripper_tcp"
+  # OmniPicker TCP offset along wrist_roll_link local axes (m) — measured on X2 Ultra + D405 + OmniPicker
+  left_tcp_offset_m: [0.0, 0.0, -0.18]
+  right_tcp_offset_m: [0.0, 0.0, -0.18]
+  # Horizontal forward compensation from visible front surface to graspable object center (m)
+  # e.g. 0.028 m (~28 mm) for a ~56-62 mm diameter water bottle; overridable in Console calibration modal
+  surface_to_center_m: 0.028
+  extrinsics_file: "resources/robots/x2/calibration/head_rgbd_extrinsics.yaml"
+
+# Reachable workspace in base_link (pelvis origin in X2_URDF-v1.3.0/x2_ultra.urdf)
+# Upper arm (0.2042m) + forearm (0.2025m) + OmniPicker pad-center TCP (0.180m) = 0.5867m reach from shoulder
+workspace_bounds_base_m:
+  x: [0.10, 0.595]   # forward of pelvis (dynamically scaled by persisted tcp_offsets_m in vision_locate.py)
+  y: [-0.55, 0.55]   # left (+y) / right (-y)
+  z: [-0.12, 0.72]   # relative to pelvis
+  max_shoulder_reach_m: 0.595
+
+ik_solver:
+  method: "damped_least_squares"
+  urdf_limit_margin_rad: 0.03     # 0.03 rad inner margin from X2_URDF hard limits
+  damping: 1.0e-3
+  pos_weight: 1.0
+  rot_weight: 0.25
+  posture_reg_weight: 0.02        # natural elbow-bent nullspace regularization
+  max_iters: 140
+  pos_tol_m: 0.001                # 1 mm position convergence precision
+  rot_tol_rad: 0.05
+  max_waypoint_joint_jump_rad: 1.6
+
+trajectory:
+  fps: 25.0
+  default_max_vel_rad_s: 0.5      # aligned with edge_core::x2::DEFAULT_MAX_ARM_VEL_RAD_S
+  pre_grasp_backoff_m: 0.10       # 10 cm pre-grasp backoff along -X
+  lift_height_m: 0.08             # 8 cm vertical lift after grasp
+  grasp_hold_s: 0.6               # claw hold time after closing
+
+omnipicker_claw:
+  open_value: 1.0
+  close_value: 0.15
+  grasp_success_min_closure: 0.05
+
+collision_avoidance:
+  enabled: true
+  voxel_size_m: 0.025
+  safety_margin_m: 0.025          # 2.5cm preferred planning clearance between arm link capsules and obstacles
+  hard_collision_margin_m: 0.005  # 5mm true physical guard (5~25mm clearance executes cautiously at reduced speed)
+  target_exclusion_radius_m: 0.065 # carve out only the target bottle cylinder above box surface
+  surface_keep_offset_m: 0.020    # keep box/table surface strictly as obstacle
+  clearance_lift_above_surface_m: 0.11
+  use_lidar_3d: true
+  fail_closed_on_collision: true
+
+gravity_compensation:
+  enabled: true
+  tol_m: 0.008                    # trigger closed-loop trim if actual FK(q_fb) sag > 8 mm
+  gain: 0.85                      # integral feed-forward gain canceling steady-state PD sag
+  max_iters: 2
+  max_joint_offset_rad: 0.18      # hard per-joint clamp around nominal IK solution
+  settle_wait_s: 0.25
+  trim_duration_s: 0.55
+
+wrist_servo:
+  enabled: true
+  require_calibrated: true        # NEVER apply uncalibrated wrist shifts; enable after wrist_eye_in_hand
+  min_confidence: 0.65
+  max_shift_m: 0.035              # safety-bounded max 3.5 cm fine alignment at pre-grasp
+  min_apply_m: 0.006
+  standoff_m: 0.11

@@ -4,9 +4,18 @@ use crate::blinkmorph_features::{MotionFrame, RobotProfile};
 use ndarray::{Array0, Array2, Array3};
 use ndarray_npy::NpzReader;
 use std::{collections::HashSet, fs::File, io::Read, path::Path};
+#[derive(Clone, Debug)]
+pub struct WalkWindow {
+    pub entry_start: usize,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    pub loopable: bool,
+}
+
 pub struct Clip {
     pub name: String,
     pub frames: Vec<MotionFrame>,
+    pub walk_window: Option<WalkWindow>,
 }
 /// Source frame numbers are absolute indices into the complete verified clip.
 pub struct RecoveryWindow {
@@ -348,6 +357,7 @@ pub fn load_npz(
     Ok(Clip {
         name: name.into(),
         frames,
+        walk_window: None,
     })
 }
 fn validate_candidate_count(count: usize) -> Result<(), String> {
@@ -362,6 +372,11 @@ pub fn load(p: &Package) -> Result<Vec<Clip>, String> {
     )
     .map_err(|e| e.to_string())?;
     let profile = RobotProfile::from_json(&p.metadata)?;
+    let walk_windows: Option<serde_json::Value> = p
+        .verified_file("references/walk_windows.json")
+        .ok()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let mut clips = vec![];
     let mut clip_names = HashSet::new();
     for c in catalog["clips"]
@@ -384,7 +399,37 @@ pub fn load(p: &Package) -> Result<Vec<Clip>, String> {
         let frames = usize::try_from(c["frames"].as_u64().ok_or("Missing catalog frames")?)
             .map_err(|e| e.to_string())?;
         validate_candidate_count(clips.len() + 1)?;
-        clips.push(load_npz(&path, name, &profile, frames)?);
+        let mut clip = load_npz(&path, name, &profile, frames)?;
+        if let Some(wc) = walk_windows
+            .as_ref()
+            .and_then(|w| w["clips"].get(name))
+        {
+            let entry_start = wc["entry_hold_end_frame"]
+                .as_u64()
+                .map(|v| v as usize)
+                .unwrap_or(0)
+                .min(clip.frames.len().saturating_sub(1));
+            let loopable = wc["loopable"].as_bool().unwrap_or(false);
+            let (loop_start, loop_end, valid_loop) = if loopable {
+                let ls = wc["loop_start_frame"].as_u64().map(|v| v as usize);
+                let le = wc["loop_end_frame"].as_u64().map(|v| v as usize);
+                match (ls, le) {
+                    (Some(s), Some(e)) if entry_start <= s && s < e && e < clip.frames.len() => {
+                        (s, e, true)
+                    }
+                    _ => (entry_start, clip.frames.len(), false),
+                }
+            } else {
+                (entry_start, clip.frames.len(), false)
+            };
+            clip.walk_window = Some(WalkWindow {
+                entry_start,
+                loop_start,
+                loop_end,
+                loopable: valid_loop,
+            });
+        }
+        clips.push(clip);
     }
     Ok(clips)
 }

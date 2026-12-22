@@ -995,10 +995,12 @@ impl TrustedLocalQ1Approval {
         } else {
             "physical-q1-execution-v3"
         };
+        let allow_unbounded_validity =
+            f.hardware.operational_service() || f.hardware.hoisted_sdk();
         if f.scope != scope
             || wall >= f.evidence_expires_unix_s
             || f.runtime_validity_ns == 0
-            || f.runtime_validity_ns > 3_600_000_000_000
+            || (!allow_unbounded_validity && f.runtime_validity_ns > 3_600_000_000_000)
         {
             return Err("q1_physical_approval_scope_or_expiry".into());
         }

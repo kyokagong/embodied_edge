@@ -181,6 +181,7 @@ def load_context(active_path, hoisted=False):
     if hoisted: allowed.add(('q1-mimic-20000-90aa92f81bb8b863','d27ecbd602765743d8aa6d0bcaf9e500096d95ec15110d7f2b1243e9252f527d','26ef5c96cac528c31450b2d6718b7fde67c2b32f9673f33dd31cf4971e300370'))
     if hoisted: allowed.add(('q1-mimic-20000-c86467178c4313cb','b7d4e9085087b5e4f129f5f0cab19adf4fefab4cc2c5450a638e676075f0f3f7','26ef5c96cac528c31450b2d6718b7fde67c2b32f9673f33dd31cf4971e300370'))
     if hoisted: allowed.add(('q1-mimic-25000-ad3c8d7d8917139d','858d2055278f6ab2f21547c67c32e276e0029b0aa51a4572094e1297d5ed7b60','72b8e140ecaefc0bd07a573b18a2c82bc6ab486ac3e5273a24768ff2d2249177'))
+    if hoisted: allowed.add(('q1-mimic-26000-3ffa58cc561228b1','2e529696723396a452a81004642a44beadfa41d235d83f13501a3af25ee0b9d5','13ef5cd8a999d42f125c5a1f5ee28736517eaf2a985bc59d7c2a6da1cd375849'))
     if identity not in allowed: raise ValueError('model identity mismatch for SDK scope')
     if (release.get('family')=='mimic') != (runner['model_contract']=='mimic-compact-ref-feedback/v1'): raise ValueError('model input contract mismatch')
     if sha(model/'bundle/SHA256SUMS_ALL')!=identity[1] or sha(model/'bundle/model/q1/policy.onnx')!=identity[2]: raise ValueError('model payload changed')
@@ -294,14 +295,18 @@ def render(history, directory, runner, now, live=False, fixture=False, hoisted=F
     policy = copy.deepcopy(runner); policy['policy']['hardware_profile'] = profile
     if hoisted:
         profile='q1-hoisted-sdk-historical-v1';stop='q1-hoisted-sdk-finite-damping-v1'
-        expires=now//10**9+7200 if live or fixture else now//10**9-1;until=expires*10**9
+        # Long-lived validity (100y runtime / 101y evidence) so operational and
+        # hoisted sessions never time out or expire mid-run, while remaining
+        # well within u64 nanosecond bounds (max ~584y from UNIX epoch).
+        long_runtime_ns=100*365*86400*10**9
+        expires=now//10**9+101*365*86400 if live or fixture else now//10**9-1;until=expires*10**9
         hardware.update(hardware_profile=profile,stop_profile=stop,max_effort=history['stand_trial']['effort_limit'],
             max_velocity=history['stand_trial']['measured_velocity_limit'],max_step_rad=history['max_step_rad'],
             max_tracking_error_rad=history['max_tracking_error_rad'],max_tilt_rad=history['max_tilt_rad'],
             max_temperature=history['max_temperature'],max_observation_age_ns=int(history['state_timeout_s']*1e9))
         hardware['supervised_standing_trial'].update(hoisted_sdk=True,max_episode_ns=0,max_entry_error_rad=0,
             max_target_velocity_rad_s=max(history['stand_trial']['policy_velocity_limit']),max_gyro_rad_s=0)
-        approval.update(scope='physical-q1-hoisted-sdk-v1',runtime_validity_ns=3600_000_000_000,evidence_expires_unix_s=expires,
+        approval.update(scope='physical-q1-hoisted-sdk-v1',runtime_validity_ns=long_runtime_ns,evidence_expires_unix_s=expires,
             max_target_age_ns=120_000_000,native_lower=history['lower'],native_upper=history['upper'],
             max_command_delta=[(b-a)*.999999 for a,b in zip(history['lower'],history['upper'])])
         clock['valid_until_unix_ns']=until
