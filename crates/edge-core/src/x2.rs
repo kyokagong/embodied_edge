@@ -165,8 +165,8 @@ impl Default for SpeedBounds {
                 max: 0.6,
             },
             angular: SpeedBound {
-                min: -0.5,
-                max: 0.5,
+                min: -0.9,
+                max: 0.9,
             },
         }
     }
@@ -490,6 +490,7 @@ pub enum X2Command {
     Locomotion(X2LocomotionRequest),
     UpperBodyTarget(X2UpperBodyTargetRequest),
     ManipulationSequence(X2ManipulationSequenceRequest),
+    Nav(crate::x2_nav::X2RuntimeNavCommand),
     StopAndStand {
         request_id: String,
         #[serde(default)]
@@ -657,6 +658,8 @@ pub struct X2RuntimeSnapshot {
     pub runtime_read_only: bool,
     pub writable: bool,
     pub state: X2RuntimeState,
+    #[serde(default)]
+    pub motion_owner: crate::x2_nav::MotionOwner,
     pub execution_epoch: u64,
     pub input_source_registered: bool,
     pub input_source_name: String,
@@ -679,6 +682,10 @@ pub struct X2RuntimeSnapshot {
     pub imu: Vec<X2ImuTelemetry>,
     pub vision: Vec<X2VisionStreamHealth>,
     pub lidar: X2LidarHealth,
+    #[serde(default)]
+    pub slam: crate::x2_nav::X2SlamTelemetry,
+    #[serde(default)]
+    pub nav: crate::x2_nav::X2NavRuntimeTelemetry,
     pub blockers: Vec<String>,
     pub faults: Vec<X2FaultEntry>,
     pub error: Option<String>,
@@ -749,7 +756,7 @@ mod tests {
         let eff = cfg.intersect(live);
         assert_eq!(eff.forward, SpeedBound { min: -0.4, max: 0.4 });
         assert_eq!(eff.lateral, SpeedBound { min: -0.3, max: 0.6 });
-        assert_eq!(eff.angular, SpeedBound { min: -0.5, max: 0.25 });
+        assert_eq!(eff.angular, SpeedBound { min: -0.9, max: 0.25 });
         assert_eq!(eff.clamp(0.9, -0.5, 0.9), (0.4, -0.3, 0.25));
     }
 

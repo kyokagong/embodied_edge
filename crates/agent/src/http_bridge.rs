@@ -1,5 +1,8 @@
 use crate::audit::recorder::AuditRecorder;
-use crate::config::{AgentConfig, ModelProfile, ModelProvider, ThinkingLevel, VisionContextConfig};
+use crate::config::{
+    bedrock_openai_base_url, infer_aws_region_from_bedrock_url, AgentConfig, ModelProfile,
+    ModelProvider, ThinkingLevel, VisionContextConfig,
+};
 use crate::executor::action_executor::ActionExecutor;
 use crate::executor::control_core_client::ControlCoreClient;
 use crate::memory::store::ContextMemoryStore;
@@ -313,6 +316,9 @@ struct ModelPatch {
     name: String,
     #[serde(default)]
     provider: ModelProvider,
+    #[serde(default)]
+    aws_region: Option<String>,
+    #[serde(default)]
     base_url: String,
     model: String,
     #[serde(default)]
@@ -425,10 +431,12 @@ async fn update_config(
 
     if let Some(patch) = req.upsert_model {
         let id = patch.id.trim().to_string();
-        if id.is_empty() || patch.base_url.trim().is_empty() || patch.model.trim().is_empty() {
+        let (base_url, aws_region) =
+            normalize_provider_endpoint(&patch.provider, &patch.base_url, patch.aws_region);
+        if id.is_empty() || base_url.is_empty() || patch.model.trim().is_empty() {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": "model id, base_url, and model are required" })),
+                Json(json!({ "error": "model id, model, and base_url (or aws_region for amazon_bedrock) are required" })),
             )
                 .into_response();
         }
@@ -452,7 +460,8 @@ async fn update_config(
                 patch.name.trim().to_string()
             },
             provider: patch.provider,
-            base_url: patch.base_url.trim().to_string(),
+            aws_region,
+            base_url,
             model: patch.model.trim().to_string(),
             api_key: resolved_key,
             api_key_env: patch.api_key_env.filter(|e| !e.trim().is_empty()),
@@ -498,11 +507,14 @@ async fn update_config(
             } else {
                 existing_key
             };
+            let (base_url, aws_region) =
+                normalize_provider_endpoint(&p.provider, &p.base_url, p.aws_region);
             next.push(ModelProfile {
                 id: id.clone(),
                 name: if p.name.trim().is_empty() { id } else { p.name },
                 provider: p.provider,
-                base_url: p.base_url.trim().to_string(),
+                aws_region,
+                base_url,
                 model: p.model.trim().to_string(),
                 api_key: resolved_key,
                 api_key_env: p.api_key_env.filter(|e| !e.trim().is_empty()),
@@ -601,6 +613,7 @@ async fn test_model(
         )
             .into_response();
     };
+    let effective_base_url = profile.effective_base_url();
     s.audit.log(
         "INFO",
         "llm",
@@ -608,13 +621,14 @@ async fn test_model(
         None,
         format!(
             "开始测试模型连通性: id={} model={} base_url={}",
-            profile.id, profile.model, profile.base_url
+            profile.id, profile.model, effective_base_url
         ),
         json!({
             "model_id": profile.id,
             "model": profile.model,
             "provider": profile.provider,
-            "base_url": profile.base_url,
+            "aws_region": profile.aws_region,
+            "base_url": effective_base_url,
             "has_api_key": profile.resolve_api_key().is_some(),
         }),
     );
@@ -825,4 +839,29 @@ async fn sse_events(
         }
     });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
+}
+
+fn normalize_provider_endpoint(
+    provider: &ModelProvider,
+    raw_base_url: &str,
+    raw_aws_region: Option<String>,
+) -> (String, Option<String>) {
+    let trimmed_base = raw_base_url.trim();
+    let trimmed_region = raw_aws_region
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if *provider == ModelProvider::AmazonBedrock {
+        let region = trimmed_region.or_else(|| infer_aws_region_from_bedrock_url(trimmed_base));
+        let base_url = if !trimmed_base.is_empty() {
+            trimmed_base.to_string()
+        } else if let Some(ref r) = region {
+            bedrock_openai_base_url(r)
+        } else {
+            String::new()
+        };
+        (base_url, region)
+    } else {
+        (trimmed_base.to_string(), trimmed_region)
+    }
 }

@@ -20,13 +20,13 @@ export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
 
 cd "$x2_root"
-# 1) Build non-ROS2 services (policy-runner, control-core, agent) cleanly without r2r
+# 1) Build non-ROS2 services (policy-runner, control-core, agent, navi-core, visual-runner, yolo-runner) cleanly without r2r
 cargo build --offline --locked --release --target aarch64-unknown-linux-gnu \
-    -p policy-runner -p control-core -p agent \
+    -p policy-runner -p control-core -p agent -p navi-core -p visual-runner -p yolo-runner \
     --features policy-runner/supermimic \
-    --bin policy-runner --bin control-core --bin agent
+    --bin policy-runner --bin control-core --bin agent --bin navi-core --bin visual-runner --bin yolo-runner
 
-# 2) Build x2-sdk-server with native Rust r2r ROS 2 bindings against X2 aimdk_msgs (aligned with Q1)
+# 2) Build x2-sdk-server and pure-Rust x2-media-server with native Rust r2r ROS 2 bindings against X2 aimdk_msgs
 (
     set +u
     source /opt/ros/humble/setup.bash
@@ -34,7 +34,7 @@ cargo build --offline --locked --release --target aarch64-unknown-linux-gnu \
     export R2R_HOST_PREFIX_PATH="$x2_host_sdk:$AMENT_PREFIX_PATH"
     export R2R_TARGET_PREFIX_PATH="$x2_arm_sdk:$x2_arm_ros"
     export LD_LIBRARY_PATH="$x2_host_sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export IDL_PACKAGE_FILTER="aimdk_msgs;builtin_interfaces;std_msgs;geometry_msgs;sensor_msgs;nav_msgs;std_srvs;rcl_interfaces;rosgraph_msgs;action_msgs;unique_identifier_msgs"
+    export IDL_PACKAGE_FILTER="aimdk_msgs;builtin_interfaces;std_msgs;geometry_msgs;sensor_msgs;nav_msgs;visualization_msgs;std_srvs;rcl_interfaces;rosgraph_msgs;action_msgs;unique_identifier_msgs"
     export ROS_DISTRO=humble
     export AMENT_PREFIX_PATH="$x2_arm_sdk:$x2_arm_ros"
     export CMAKE_PREFIX_PATH="$AMENT_PREFIX_PATH"
@@ -43,7 +43,7 @@ cargo build --offline --locked --release --target aarch64-unknown-linux-gnu \
     cargo build --offline --locked --release --target aarch64-unknown-linux-gnu \
         -p robot-runtime \
         --features x2-ros2,execution-v3 \
-        --bin x2-sdk-server
+        --bin x2-sdk-server --bin x2-media-server
 )
 
 x2_output="$x2_root/artifacts/x2/services/arm64"
@@ -52,9 +52,10 @@ x2_stage="$(mktemp -d "$x2_output/.incoming.XXXXXX")"
 trap 'rm -rf -- "$x2_stage"' EXIT
 
 mkdir -p "$x2_stage/bin" "$x2_stage/tools" "$x2_stage/notices" "$x2_stage/config/agent" "$x2_stage/resources/robots/x2" "$x2_stage/aimdk_msgs/lib"
-cp "$x2_target/aarch64-unknown-linux-gnu/release/"{x2-sdk-server,policy-runner,control-core,agent} "$x2_stage/bin/"
+cp "$x2_target/aarch64-unknown-linux-gnu/release/"{x2-sdk-server,x2-media-server,policy-runner,navi-core,visual-runner,yolo-runner,control-core,agent} "$x2_stage/bin/"
 cp "$x2_arm_sdk/lib/"libaimdk_msgs__*.so "$x2_stage/aimdk_msgs/lib/"
-cp "$x2_root/crates/robot-runtime/src/adapters/x2/x2_media_bridge.py" "$x2_stage/tools/"
+cp "$x2_root/crates/visual-runner/csrc/trt_stereo_shim.cpp" "$x2_stage/tools/"
+cp "$x2_root/scripts/x2/build-trt-shim-onboard.sh" "$x2_stage/tools/"
 cp "$x2_root/deploy/x2/"{manage.py,install.py,run-podman.sh} "$x2_stage/tools/"
 cp "$x2_root/config/runtime/x2-highlevel.example.json" "$x2_stage/config/"
 cp "$x2_root/config/runtime/x2-fastdds-udp.xml" "$x2_stage/config/"

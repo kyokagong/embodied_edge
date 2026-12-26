@@ -34,6 +34,10 @@ struct Args {
     camera_url: Option<String>,
     #[arg(long, default_value = "http://127.0.0.1:9741")]
     x2_media_url: String,
+    #[arg(long, default_value = "http://127.0.0.1:9745")]
+    x2_stereo_url: String,
+    #[arg(long)]
+    x2_navi_socket: Option<PathBuf>,
     #[arg(long, default_value = "http://127.0.0.1:8780")]
     x2_agent_url: String,
     #[arg(long)]
@@ -171,6 +175,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 a.x2_log_dir,
             )
             .with_agent_base(a.x2_agent_url)
+            .with_stereo_base(a.x2_stereo_url)
+            .with_navi_socket(a.x2_navi_socket)
             .router(),
         )
     } else {

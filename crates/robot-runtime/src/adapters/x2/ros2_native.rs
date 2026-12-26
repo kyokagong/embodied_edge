@@ -1,27 +1,31 @@
 //! Native Rust ROS 2 (`r2r`) I/O backend for Lingxi X2 (`x2-sdk-server`).
 //!
-//! Replaces the legacy `x2_ros_bridge.py` subprocess with direct `rcl`/`r2r` bindings
-//! against AimDK X2 `aimdk_msgs` (matching Q1's native Rust `r2r` architecture):
+//! Direct `rcl`/`r2r` bindings against AimDK X2 `aimdk_msgs` (matching Q1's native Rust `r2r` architecture):
 //! - When `writable == false`, NO ROS 2 publishers or service clients are created.
 //! - High-rate 500 Hz topics are drained natively in C/Rust without Python GIL or JSON pipe overhead.
 //! - Service calls (`SetMcInputSource`, `SetMcAction`) are polled non-blockingly so a slow RPC never
 //!   stalls telemetry ingestion or 50 Hz command publication.
 use crate::adapters::x2::state_machine::{
     RawHandGroup, RawHdsState, RawImu, RawJoint, RawJointGroup, RawJointTemp, RawJointTempGroup,
-    RawMcState, RawPmuState, RawSmState, RosAction, RosTelemetryFrame, ServiceResult,
-    X2StateMachine,
+    RawMcState, RawOdometry, RawPmuState, RawPncResponse, RawSmState, RawTaskMasterState,
+    RosAction, RosTelemetryFrame, ServiceResult, X2StateMachine,
 };
 use edge_core::{
     policy_rpc::clock_ns,
     x2::{SpeedBound, SpeedBounds, X2HdsAlert},
+    x2_nav::MapWorldPose,
 };
 use futures::{future::BoxFuture, FutureExt, StreamExt};
 use r2r::{
     aimdk_msgs::{msg, srv},
     builtin_interfaces::msg::Time as RosTime,
+    geometry_msgs::msg::Pose as RosPose,
+    nav_msgs::msg::Odometry as RosOdometry,
     sensor_msgs::msg::Imu as RosImu,
+    std_msgs::msg::String as RosString,
     QosProfile,
 };
+use serde_json::json;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -166,6 +170,31 @@ fn convert_temp_array(ts: u64, m: msg::JointNoRealTimeStateArray) -> RawJointTem
     }
 }
 
+fn quat_to_yaw(x: f64, y: f64, z: f64, w: f64) -> f64 {
+    let siny = 2.0 * (w * z + x * y);
+    let cosy = 1.0 - 2.0 * (y * y + z * z);
+    siny.atan2(cosy)
+}
+
+fn convert_odom(ts: u64, m: RosOdometry) -> RawOdometry {
+    let p = m.pose.pose.position;
+    let q = m.pose.pose.orientation;
+    RawOdometry {
+        received_mono_ms: ts,
+        pose: MapWorldPose {
+            x_m: safe_f64(p.x, 0.0),
+            y_m: safe_f64(p.y, 0.0),
+            z_m: safe_f64(p.z, 0.0),
+            yaw_rad: quat_to_yaw(
+                safe_f64(q.x, 0.0),
+                safe_f64(q.y, 0.0),
+                safe_f64(q.z, 0.0),
+                safe_f64(q.w, 1.0),
+            ),
+        },
+    }
+}
+
 /// Non-blocking state machine for bounded retries on AimDK ROS 2 services.
 enum PendingRpc {
     RegisterSource {
@@ -180,6 +209,16 @@ enum PendingRpc {
         last_msg: String,
         fut: Option<BoxFuture<'static, Result<srv::SetMcInputSource::Response, r2r::Error>>>,
     },
+    SetSourceEnabled {
+        req_id: u64,
+        name: String,
+        priority: u32,
+        timeout_ms: u32,
+        enable: bool,
+        attempts_left: u8,
+        sent_at_ms: u64,
+        fut: Option<BoxFuture<'static, Result<srv::SetMcInputSource::Response, r2r::Error>>>,
+    },
     SetMcAction {
         req_id: u64,
         source: String,
@@ -187,6 +226,13 @@ enum PendingRpc {
         attempts_left: u8,
         sent_at_ms: u64,
         fut: Option<BoxFuture<'static, Result<srv::SetMcAction::Response, r2r::Error>>>,
+    },
+    QueryStoredMap {
+        req_id: u64,
+        map_name: String,
+        attempts_left: u8,
+        sent_at_ms: u64,
+        fut: Option<BoxFuture<'static, Result<srv::GetStoredMapByName::Response, r2r::Error>>>,
     },
 }
 
@@ -336,55 +382,95 @@ fn run_worker(
     let mut sub_temp_udcu = node
         .subscribe::<msg::JointNoRealTimeStateArray>(
             "/aima/hal/joint/norealtime/udcu_joint/state",
-            qos_state,
+            qos_state.clone(),
         )
         .map_err(err)?;
 
-    // Writers & service clients are ONLY instantiated when writable == true.
-    let (pub_vel, pub_upper, pub_pnc, cli_input_source, cli_set_action) = if writable {
-        let qos_pub = QosProfile::default()
-            .keep_last(5)
-            .best_effort()
-            .volatile();
-        let qos_pnc = QosProfile::default().keep_last(10);
-        let qos_srv = QosProfile::default();
-        (
-            Some(
-                node.create_publisher::<msg::McLocomotionVelocity>(
-                    "/aima/mc/locomotion/velocity",
-                    qos_pub.clone(),
-                )
-                .map_err(err)?,
-            ),
-            Some(
-                node.create_publisher::<msg::UpperBodyCommandArray>(
-                    "/mc/upper_body_command",
-                    qos_pub,
-                )
-                .map_err(err)?,
-            ),
-            Some(
-                node.create_publisher::<msg::PncTaskRequest>("/aima/te/pnc_task_request", qos_pnc)
-                    .map_err(err)?,
-            ),
-            Some(
-                node.create_client::<srv::SetMcInputSource::Service>(
-                    "/aimdk_5Fmsgs/srv/SetMcInputSource",
-                    qos_srv.clone(),
-                )
-                .map_err(err)?,
-            ),
-            Some(
-                node.create_client::<srv::SetMcAction::Service>(
-                    "/aimdk_5Fmsgs/srv/SetMcAction",
-                    qos_srv,
-                )
-                .map_err(err)?,
-            ),
+    // Read-only SLAM / TaskMaster / PNC subscriptions (always safe in read-only mode)
+    let qos_volatile = QosProfile::default()
+        .keep_last(2)
+        .best_effort()
+        .volatile();
+    let mut sub_task_master = node
+        .subscribe::<msg::TaskMasterState>("/task_master/state", qos_state)
+        .map_err(err)?;
+    let mut sub_lidar_odom = node
+        .subscribe::<RosOdometry>("/slam/lidar_odom", qos_volatile.clone())
+        .map_err(err)?;
+    let mut sub_mapping_odom = node
+        .subscribe::<RosOdometry>("/slam/mapping/odometry", qos_volatile.clone())
+        .map_err(err)?;
+    let mut sub_pnc_resp = node
+        .subscribe::<msg::PncTaskResponse>("/aima/pnc/pnc_task_response", qos_volatile)
+        .map_err(err)?;
+    let cli_get_stored_map = node
+        .create_client::<srv::GetStoredMapByName::Service>(
+            "/aimdk_5Fmsgs/srv/GetStoredMapByName",
+            QosProfile::default(),
         )
-    } else {
-        (None, None, None, None, None)
-    };
+        .map_err(err)?;
+
+    // Writers & write service clients are ONLY instantiated when writable == true.
+    let (pub_vel, pub_upper, pub_pnc, pub_integrated_cmd, pub_reloc_pose, cli_input_source, cli_set_action) =
+        if writable {
+            let qos_pub = QosProfile::default()
+                .keep_last(5)
+                .best_effort()
+                .volatile();
+            let qos_pnc = QosProfile::default()
+                .keep_last(10)
+                .best_effort()
+                .volatile();
+            let qos_integrated = QosProfile::default()
+                .keep_last(10)
+                .reliable()
+                .transient_local();
+            let qos_srv = QosProfile::default();
+            (
+                Some(
+                    node.create_publisher::<msg::McLocomotionVelocity>(
+                        "/aima/mc/locomotion/velocity",
+                        qos_pub.clone(),
+                    )
+                    .map_err(err)?,
+                ),
+                Some(
+                    node.create_publisher::<msg::UpperBodyCommandArray>(
+                        "/mc/upper_body_command",
+                        qos_pub.clone(),
+                    )
+                    .map_err(err)?,
+                ),
+                Some(
+                    node.create_publisher::<msg::PncTaskRequest>("/aima/te/pnc_task_request", qos_pnc)
+                        .map_err(err)?,
+                ),
+                Some(
+                    node.create_publisher::<RosString>("/integrated_command", qos_integrated)
+                        .map_err(err)?,
+                ),
+                Some(
+                    node.create_publisher::<RosPose>("/relocalization_pose", qos_pub)
+                        .map_err(err)?,
+                ),
+                Some(
+                    node.create_client::<srv::SetMcInputSource::Service>(
+                        "/aimdk_5Fmsgs/srv/SetMcInputSource",
+                        qos_srv.clone(),
+                    )
+                    .map_err(err)?,
+                ),
+                Some(
+                    node.create_client::<srv::SetMcAction::Service>(
+                        "/aimdk_5Fmsgs/srv/SetMcAction",
+                        qos_srv,
+                    )
+                    .map_err(err)?,
+                ),
+            )
+        } else {
+            (None, None, None, None, None, None, None)
+        };
 
     let _ = ready_tx.send(Ok(()));
 
@@ -509,6 +595,39 @@ fn run_worker(
             any_rx = true;
             dirty = true;
         }
+        if let Some(m) = drain_latest!(sub_task_master) {
+            latest.task_master = Some(RawTaskMasterState {
+                received_mono_ms: now_ms,
+                main_state: m.main_state,
+                sub_state: m.sub_state,
+                slam_state: m.slam_state,
+                loc_map_id: m.loc_map_id,
+                loc_map_name: m.loc_map_name,
+            });
+            any_rx = true;
+            dirty = true;
+        }
+        if let Some(m) = drain_latest!(sub_lidar_odom) {
+            latest.lidar_odom = Some(convert_odom(now_ms, m));
+            any_rx = true;
+            dirty = true;
+        }
+        if let Some(m) = drain_latest!(sub_mapping_odom) {
+            latest.mapping_odom = Some(convert_odom(now_ms, m));
+            any_rx = true;
+            dirty = true;
+        }
+        if let Some(m) = drain_latest!(sub_pnc_resp) {
+            latest.pnc_response = Some(RawPncResponse {
+                received_mono_ms: now_ms,
+                task_type: m.task_type,
+                task_id: m.task_id,
+                map_id: m.map_id,
+                task_status: m.task_status,
+            });
+            any_rx = true;
+            dirty = true;
+        }
 
         // Push fresh telemetry directly into state machine at ~50 Hz (zero JSON overhead)
         if any_rx && (dirty || now_ms.saturating_sub(last_push_ms) >= 50) && now_ms.saturating_sub(last_push_ms) >= 20 {
@@ -523,6 +642,20 @@ fn run_worker(
 
         // Dispatch outbound actions from 50 Hz control thread and IPC handler
         while let Ok(action) = action_rx.try_recv() {
+            if let RosAction::QueryStoredMap { req_id, map_name } = action {
+                let mut req = srv::GetStoredMapByName::Request::default();
+                req.header.stamp = ros_wall_stamp();
+                req.map_name = map_name.clone();
+                let fut = cli_get_stored_map.request(&req).ok().map(|f| f.boxed());
+                pending_rpcs.push(PendingRpc::QueryStoredMap {
+                    req_id,
+                    map_name,
+                    attempts_left: 5,
+                    sent_at_ms: now_ms,
+                    fut,
+                });
+                continue;
+            }
             if !writable {
                 continue;
             }
@@ -566,11 +699,54 @@ fn run_worker(
                         let _ = p.publish(&m);
                     }
                 }
-                RosAction::PubPncStop => {
+                RosAction::PubIntegratedCommand { data } => {
+                    if let Some(p) = &pub_integrated_cmd {
+                        let _ = p.publish(&RosString { data });
+                    }
+                }
+                RosAction::PubRelocalizationPose { u, v, yaw_rad } => {
+                    if let Some(p) = &pub_reloc_pose {
+                        let mut pose = RosPose::default();
+                        pose.position.x = u;
+                        pose.position.y = v;
+                        pose.position.z = 0.0;
+                        let half = yaw_rad * 0.5;
+                        pose.orientation.z = half.sin();
+                        pose.orientation.w = half.cos();
+                        let _ = p.publish(&pose);
+                    }
+                }
+                RosAction::PubPncTaskRequest {
+                    task_type,
+                    task_request,
+                    pnc_mode,
+                    task_id,
+                    map_id,
+                    target,
+                    radius_m,
+                    max_forward_speed,
+                } => {
                     if let Some(p) = &pub_pnc {
+                        let stamp = ros_wall_stamp();
                         let mut m = msg::PncTaskRequest::default();
-                        m.header.stamp = ros_wall_stamp();
-                        m.task_request = msg::PncTaskRequest::TASK_REQUEST_STOP as u8;
+                        m.header.stamp = stamp.clone();
+                        m.header.meas_stamp = stamp.clone();
+                        m.header.frame_id = "map".into();
+                        m.task_type = task_type;
+                        m.task_request = task_request;
+                        m.pnc_mode = pnc_mode;
+                        m.task_id = task_id;
+                        m.map_id = map_id;
+                        m.target_pose_radius = radius_m;
+                        m.max_forward_speed = max_forward_speed;
+                        m.target_pose.header.stamp = stamp;
+                        m.target_pose.header.frame_id = "map".into();
+                        m.target_pose.pose.position.x = target.x_m;
+                        m.target_pose.pose.position.y = target.y_m;
+                        m.target_pose.pose.position.z = target.z_m;
+                        let half = target.yaw_rad * 0.5;
+                        m.target_pose.pose.orientation.z = half.sin();
+                        m.target_pose.pose.orientation.w = half.cos();
                         let _ = p.publish(&m);
                     }
                 }
@@ -602,6 +778,33 @@ fn run_worker(
                         });
                     }
                 }
+                RosAction::SetInputSourceEnabled {
+                    req_id,
+                    name,
+                    priority,
+                    timeout_ms,
+                    enable,
+                } => {
+                    if let Some(cli) = &cli_input_source {
+                        let act = if enable {
+                            msg::McInputAction::INPUTACTION_ENABLE as i32
+                        } else {
+                            msg::McInputAction::INPUTACTION_DISABLE as i32
+                        };
+                        let req = make_input_source_req(&name, priority, timeout_ms, act);
+                        let fut = cli.request(&req).ok().map(|f| f.boxed());
+                        pending_rpcs.push(PendingRpc::SetSourceEnabled {
+                            req_id,
+                            name,
+                            priority,
+                            timeout_ms,
+                            enable,
+                            attempts_left: 5,
+                            sent_at_ms: now_ms,
+                            fut,
+                        });
+                    }
+                }
                 RosAction::SetMcAction {
                     req_id,
                     source,
@@ -620,6 +823,7 @@ fn run_worker(
                         });
                     }
                 }
+                RosAction::QueryStoredMap { .. } => {}
             }
         }
 
@@ -652,6 +856,7 @@ fn run_worker(
                                     code: 0,
                                     status: 1,
                                     message: if *phase_enable { "enabled" } else { "added" }.into(),
+                                    payload: None,
                                 });
                             } else if !*phase_enable {
                                 // ADD returned non-zero (e.g. already added); fall back to ENABLE
@@ -677,6 +882,7 @@ fn run_worker(
                                     code,
                                     status: 2,
                                     message: "register_input_source_failed".into(),
+                                    payload: None,
                                 });
                             }
                         }
@@ -725,6 +931,62 @@ fn run_worker(
                                         } else {
                                             last_msg.clone()
                                         },
+                                        payload: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingRpc::SetSourceEnabled {
+                    req_id,
+                    name,
+                    priority,
+                    timeout_ms,
+                    enable,
+                    attempts_left,
+                    sent_at_ms,
+                    fut,
+                } => {
+                    let polled = fut.as_mut().and_then(|f| f.as_mut().now_or_never());
+                    match polled {
+                        Some(Ok(resp)) => {
+                            let code = resp.response.header.code;
+                            finished = Some(ServiceResult {
+                                op: "set_input_source_enabled".into(),
+                                req_id: *req_id,
+                                ok: code == 0,
+                                code,
+                                status: if code == 0 { 1 } else { 2 },
+                                message: if *enable { "enabled" } else { "disabled" }.into(),
+                                payload: None,
+                            });
+                        }
+                        Some(Err(_)) => *fut = None,
+                        None => {
+                            if fut.is_none() || now_ms.saturating_sub(*sent_at_ms) >= RPC_STEP_TIMEOUT_MS {
+                                if *attempts_left > 1 {
+                                    *attempts_left -= 1;
+                                    *sent_at_ms = now_ms;
+                                    let act = if *enable {
+                                        msg::McInputAction::INPUTACTION_ENABLE as i32
+                                    } else {
+                                        msg::McInputAction::INPUTACTION_DISABLE as i32
+                                    };
+                                    let req = make_input_source_req(name, *priority, *timeout_ms, act);
+                                    *fut = cli_input_source
+                                        .as_ref()
+                                        .and_then(|c| c.request(&req).ok())
+                                        .map(|f| f.boxed());
+                                } else {
+                                    finished = Some(ServiceResult {
+                                        op: "set_input_source_enabled".into(),
+                                        req_id: *req_id,
+                                        ok: false,
+                                        code: -1,
+                                        status: 4,
+                                        message: "service_timeout".into(),
+                                        payload: None,
                                     });
                                 }
                             }
@@ -752,6 +1014,7 @@ fn run_worker(
                                 code,
                                 status,
                                 message: resp.response.message,
+                                payload: None,
                             });
                         }
                         Some(Err(_)) => {
@@ -775,6 +1038,66 @@ fn run_worker(
                                         code: -1,
                                         status: 4,
                                         message: "service_timeout".into(),
+                                        payload: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingRpc::QueryStoredMap {
+                    req_id,
+                    map_name,
+                    attempts_left,
+                    sent_at_ms,
+                    fut,
+                } => {
+                    let polled = fut.as_mut().and_then(|f| f.as_mut().now_or_never());
+                    match polled {
+                        Some(Ok(resp)) => {
+                            let ok = resp.code == 0;
+                            let payload = json!({
+                                "code": resp.code,
+                                "map_id": resp.map_id,
+                                "map_name": map_name,
+                                "map_version": resp.map_version,
+                                "map_path": resp.map_path,
+                                "resolution": resp.map_info.resolution,
+                                "width": resp.map_info.width,
+                                "height": resp.map_info.height,
+                                "navi_points_count": resp.navi_points.len(),
+                                "qr_points_count": resp.qr_points.len(),
+                                "regions_count": resp.regions.len(),
+                            });
+                            finished = Some(ServiceResult {
+                                op: "query_stored_map".into(),
+                                req_id: *req_id,
+                                ok,
+                                code: resp.code as i64,
+                                status: if ok { 1 } else { 2 },
+                                message: if ok { "ok".into() } else { format!("code={}", resp.code) },
+                                payload: Some(payload),
+                            });
+                        }
+                        Some(Err(_)) => *fut = None,
+                        None => {
+                            if fut.is_none() || now_ms.saturating_sub(*sent_at_ms) >= 1500 {
+                                if *attempts_left > 1 {
+                                    *attempts_left -= 1;
+                                    *sent_at_ms = now_ms;
+                                    let mut req = srv::GetStoredMapByName::Request::default();
+                                    req.header.stamp = ros_wall_stamp();
+                                    req.map_name = map_name.clone();
+                                    *fut = cli_get_stored_map.request(&req).ok().map(|f| f.boxed());
+                                } else {
+                                    finished = Some(ServiceResult {
+                                        op: "query_stored_map".into(),
+                                        req_id: *req_id,
+                                        ok: false,
+                                        code: -1,
+                                        status: 4,
+                                        message: "service_timeout".into(),
+                                        payload: None,
                                     });
                                 }
                             }

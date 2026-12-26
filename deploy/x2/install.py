@@ -50,7 +50,17 @@ def install(package: Path, base_dir: Path, user: str, writable: bool, listen: st
             if any(matches(r) for r in old.values()):
                 raise RuntimeError("stop existing X2 processes before installing")
 
-    for d in (base_dir, config_dir, releases_dir, run_dir, log_dir, log_dir / "processes", log_dir / "agent_audit", data_dir):
+    for d in (
+        base_dir,
+        config_dir,
+        releases_dir,
+        run_dir,
+        log_dir,
+        log_dir / "processes",
+        log_dir / "agent_audit",
+        data_dir,
+        data_dir / "semantic_maps",
+    ):
         d.mkdir(parents=True, exist_ok=True)
         if os.geteuid() == 0:
             os.chown(d, account.pw_uid, account.pw_gid)
@@ -104,7 +114,13 @@ def install(package: Path, base_dir: Path, user: str, writable: bool, listen: st
 
     runtime_socket = str(run_dir / "x2-runtime.sock")
     policy_socket = str(run_dir / "x2-policy.sock")
+    visual_socket = str(run_dir / "x2-visual.sock")
+    yolo_socket = str(run_dir / "x2-yolo.sock")
+    navi_socket = str(run_dir / "x2-navi.sock")
     lock_file = str(run_dir / "x2-sdk.lock")
+    stereo_listen = "127.0.0.1:9745"
+    semantic_maps_dir = data_dir / "semantic_maps"
+    agent_cfg_path = config_dir / "agent-config.json"
 
     runtime_cfg = {
         "schema": "embodied.x2.runtime/v1",
@@ -112,10 +128,6 @@ def install(package: Path, base_dir: Path, user: str, writable: bool, listen: st
         "robot_sn": os.environ.get("AGIBOT_SN", "X220026C3Z0041"),
         "sku": os.environ.get("AGIBOT_SKU", "X2 Ultra"),
         "firmware_version": os.environ.get("AGIBOT_SOFTWARE_VERSION", "v1.1.4"),
-        "python": "/usr/bin/python3",
-        "ros_bridge": None,
-        "media_bridge": str(release / "tools/x2_media_bridge.py"),
-        "aimdk_python_dir": str(release / "aimdk_msgs/python") if aimdk_py_dst else None,
         "aimdk_lib_dir": str(release / "aimdk_msgs/lib") if aimdk_lib_dst else None,
         "dds_profile": str(release / "config/x2-fastdds-udp.xml") if (release / "config/x2-fastdds-udp.xml").is_file() else "/agibot/data/home/agi/.aima/env/ros_dds_configuration.xml",
         "media_listen": media_listen,
@@ -123,7 +135,7 @@ def install(package: Path, base_dir: Path, user: str, writable: bool, listen: st
         "speed_bounds": {
             "forward": {"min": -0.4, "max": 0.4},
             "lateral": {"min": -0.6, "max": 0.6},
-            "angular": {"min": -0.5, "max": 0.5},
+            "angular": {"min": -0.9, "max": 0.9},
         },
         "default_max_arm_vel_rad_s": 0.5,
         "default_max_claw_vel_per_s": 1.5,
@@ -139,9 +151,55 @@ def install(package: Path, base_dir: Path, user: str, writable: bool, listen: st
         "log_dir": str(log_dir),
     }
 
+    visual_cfg = {
+        "schema": "embodied.x2.visual_runner/v1",
+        "socket": visual_socket,
+        "log_dir": str(log_dir),
+        "media_url": f"http://{media_listen}",
+        "stereo_trt": {
+            "enabled": True,
+            "listen": stereo_listen,
+            "shim_path": str(base_dir / "models/stereo/libx2_trt_stereo.so"),
+            "engine_path": str(base_dir / "models/stereo/fast_foundationstereo_320x480_fp16.engine"),
+            "eager_load": False,
+        },
+    }
+
+    yolo_cfg = {
+        "schema": "embodied.x2.yolo_runner/v1",
+        "socket": yolo_socket,
+        "log_dir": str(log_dir),
+        "backend": "remote_vlm_async",
+        "trt_shim_path": str(base_dir / "models/yolo/libx2_trt_yolo.so"),
+        "trt_engine_path": str(base_dir / "models/yolo/yoloworld_v2_s_fp16.engine"),
+        "idle_unload_secs": 60,
+        "agent_config_path": str(agent_cfg_path),
+    }
+
+    navi_cfg = {
+        "schema": "embodied.x2.navi_core/v1",
+        "socket": navi_socket,
+        "runtime_socket": runtime_socket,
+        "visual_socket": visual_socket,
+        "yolo_socket": yolo_socket,
+        "media_url": f"http://{media_listen}",
+        "vendor_maps_dir": "/agibot/data/var/MapManagerModule",
+        "semantic_maps_dir": str(semantic_maps_dir),
+        "log_dir": str(log_dir),
+    }
+
     runtime_cfg_path = config_dir / "x2-runtime.json"
     policy_cfg_path = config_dir / "x2-policy.json"
-    for p, val in ((runtime_cfg_path, runtime_cfg), (policy_cfg_path, policy_cfg)):
+    visual_cfg_path = config_dir / "x2-visual.json"
+    yolo_cfg_path = config_dir / "x2-yolo.json"
+    navi_cfg_path = config_dir / "x2-navi.json"
+    for p, val in (
+        (runtime_cfg_path, runtime_cfg),
+        (policy_cfg_path, policy_cfg),
+        (visual_cfg_path, visual_cfg),
+        (yolo_cfg_path, yolo_cfg),
+        (navi_cfg_path, navi_cfg),
+    ):
         atomic_json(p, val, mode=0o600)
         if os.geteuid() == 0:
             os.chown(p, account.pw_uid, account.pw_gid)
@@ -152,7 +210,6 @@ def install(package: Path, base_dir: Path, user: str, writable: bool, listen: st
         if os.geteuid() == 0:
             os.chown(backup, account.pw_uid, account.pw_gid)
 
-    agent_cfg_path = config_dir / "agent-config.json"
     agent_listen = "127.0.0.1:8780"
     active = {
         "schema": "embodied.x2.deployment/v1",
@@ -162,15 +219,22 @@ def install(package: Path, base_dir: Path, user: str, writable: bool, listen: st
         "release": str(release),
         "runtime_config": str(runtime_cfg_path),
         "policy_config": str(policy_cfg_path),
+        "visual_config": str(visual_cfg_path),
+        "yolo_config": str(yolo_cfg_path),
+        "navi_config": str(navi_cfg_path),
         "agent_config": str(agent_cfg_path),
         "agent_listen": agent_listen,
         "agent_data_dir": str(data_dir),
         "runtime_socket": runtime_socket,
         "policy_socket": policy_socket,
+        "visual_socket": visual_socket,
+        "yolo_socket": yolo_socket,
+        "navi_socket": navi_socket,
         "run_dir": str(run_dir),
         "log_dir": str(log_dir),
         "listen": listen,
         "media_listen": media_listen,
+        "stereo_listen": stereo_listen,
     }
     atomic_json(active_path, active, mode=0o600)
     if os.geteuid() == 0:

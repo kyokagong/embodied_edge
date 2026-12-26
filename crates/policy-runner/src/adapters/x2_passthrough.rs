@@ -154,7 +154,10 @@ fn runtime_snapshot(socket: &Path) -> Result<X2RuntimeSnapshot, String> {
 }
 
 fn runtime_command(socket: &Path, cmd: &X2Command) -> Result<X2RuntimeSnapshot, String> {
-    let reply: Value = runtime_rpc(socket, &json!({"kind": "command", "command": cmd}))?;
+    let reply: Value = runtime_rpc(
+        socket,
+        &json!({"kind": "command", "caller": "policy_runner", "command": cmd}),
+    )?;
     if reply["ok"] != true {
         return Err(reply["error"]
             .as_str()
@@ -566,6 +569,9 @@ pub fn run(cfg: X2PassthroughConfig, socket: &Path, shutdown: &AtomicBool) -> Re
                                     })
                                 );
                                 let _ = journal.flush();
+                            }
+                            X2Command::Nav(_) => {
+                                return Err("nav_commands_belong_to_navi_core".into());
                             }
                         }
 

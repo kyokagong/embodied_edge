@@ -13,7 +13,7 @@ use axum::{
     routing::{any, get, post},
     Json, Router,
 };
-use edge_core::x2::*;
+use edge_core::{policy_rpc::{read_frame, write_frame}, x2::*, x2_nav::*};
 use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,12 +24,29 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_CMD_BODY_BYTES: usize = 16 * 1024;
 const MAX_SEQ_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AGENT_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Forward AEB hard brake threshold in `base_link` meters (pelvis to front obstacle).
+/// Accounts for ~10-14 cm bipedal stopping step inertia + ~20 cm toe extension so the robot
+/// halts with a clean ~18-22 cm physical gap before boxes/tables while keeping box-top objects
+/// within X2's 0.595 m OmniPicker arm reach.
+const AEB_HARD_BRAKE_M: f64 = 0.52;
+/// Approach deceleration zone: smoothly cap forward speed to 0.22 m/s inside 0.74 m.
+const AEB_SLOW_ZONE_M: f64 = 0.74;
+const AEB_SLOW_MAX_VX_M_S: f64 = 0.22;
+
+#[derive(Clone, Debug)]
+struct AebSnapshot {
+    corridor_front_m: Option<f64>,
+    lidar_corridor_front_m: Option<f64>,
+    floor_rgbd_front_m: Option<f64>,
+    floor_dropoff: bool,
+    stale: bool,
+}
 
 #[derive(Clone)]
 pub struct X2ApiState {
@@ -37,7 +54,10 @@ pub struct X2ApiState {
     policy: X2PolicyClient,
     media_base: String,
     agent_base: String,
+    stereo_base: String,
+    navi_socket: Option<PathBuf>,
     ops_log: Option<Arc<Mutex<File>>>,
+    aeb_cache: Arc<Mutex<Option<(Instant, AebSnapshot)>>>,
 }
 
 impl X2ApiState {
@@ -62,12 +82,25 @@ impl X2ApiState {
             policy,
             media_base,
             agent_base: "http://127.0.0.1:8780".to_string(),
+            stereo_base: "http://127.0.0.1:9745".to_string(),
+            navi_socket: None,
             ops_log,
+            aeb_cache: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn with_agent_base(mut self, agent_base: String) -> Self {
         self.agent_base = agent_base;
+        self
+    }
+
+    pub fn with_stereo_base(mut self, stereo_base: String) -> Self {
+        self.stereo_base = stereo_base;
+        self
+    }
+
+    pub fn with_navi_socket(mut self, navi_socket: Option<PathBuf>) -> Self {
+        self.navi_socket = navi_socket;
         self
     }
 
@@ -102,6 +135,27 @@ impl X2ApiState {
             .route("/v1/x2/lidar/stream", get(lidar_stream))
             .route("/v1/x2/lidar/bev", get(lidar_bev))
             .route("/v1/x2/lidar/obstacles_3d", get(lidar_obstacles_3d))
+            .route("/v1/x2/lidar/dense_3d", get(lidar_dense_3d))
+            .route("/v1/x2/perception/stereo/status", get(perception_stereo_status))
+            .route("/v1/x2/perception/stereo/infer_bgr", post(perception_stereo_infer_bgr))
+            .route("/v1/x2/perception/obstacles", get(perception_obstacles))
+            .route("/v1/x2/perception/scan_once", post(navi_perception_scan_once))
+            .route("/v1/x2/maps", get(navi_list_maps))
+            .route("/v1/x2/maps/{map_id}", get(navi_get_map).delete(navi_delete_map))
+            .route("/v1/x2/maps/{map_id}/image.png", get(navi_map_image_png))
+            .route("/v1/x2/maps/{map_id}/objects", get(navi_list_objects))
+            .route("/v1/x2/maps/{map_id}/objects/{object_id}/crop.jpg", get(navi_object_crop))
+            .route("/v1/x2/slam/mapping/start", post(navi_mapping_start))
+            .route("/v1/x2/slam/mapping/stop", post(navi_mapping_stop))
+            .route("/v1/x2/slam/explore/start", post(navi_explore_start))
+            .route("/v1/x2/slam/explore/stop", post(navi_explore_stop))
+            .route("/v1/x2/slam/explore/resume", post(navi_explore_resume))
+            .route("/v1/x2/slam/relocalize", post(navi_relocalize))
+            .route("/v1/skills/navigate", post(navi_navigate))
+            .route("/v1/skills/navigate/object", post(navi_navigate_object))
+            .route("/v1/x2/nav/pause", post(navi_pause))
+            .route("/v1/x2/nav/resume", post(navi_resume))
+            .route("/v1/x2/nav/stop", post(navi_stop))
             .route("/v1/agent/{*path}", any(proxy_agent))
             .with_state(self)
     }
@@ -281,6 +335,17 @@ async fn capabilities(State(s): State<X2ApiState>, headers: HeaderMap) -> Respon
                 "stream_url": "/v1/x2/lidar/stream",
                 "bev_url": "/v1/x2/lidar/bev",
             },
+            "navigation": {
+                "configured": s.navi_socket.is_some(),
+                "maps_url": "/v1/x2/maps",
+                "mapping_start_url": "/v1/x2/slam/mapping/start",
+                "mapping_stop_url": "/v1/x2/slam/mapping/stop",
+                "explore_start_url": "/v1/x2/slam/explore/start",
+                "explore_stop_url": "/v1/x2/slam/explore/stop",
+                "relocalize_url": "/v1/x2/slam/relocalize",
+                "navigate_url": "/v1/skills/navigate",
+                "navigate_object_url": "/v1/skills/navigate/object",
+            },
             "blockers": blockers,
         }),
     )
@@ -337,6 +402,7 @@ async fn telemetry(State(s): State<X2ApiState>, headers: HeaderMap) -> Response 
 
     let p = snap_opt.unwrap();
     let rt = p.runtime.as_ref();
+    let navi_snap = fetch_navi_snapshot(s.navi_socket.clone()).await;
     json_resp(
         StatusCode::OK,
         json!({
@@ -358,12 +424,23 @@ async fn telemetry(State(s): State<X2ApiState>, headers: HeaderMap) -> Response 
                 "generation": p.generation,
                 "active_task": p.active_task,
             },
+            "navi_service": match &navi_snap {
+                Some(n) => json!(n),
+                None => json!({
+                    "connected": false,
+                    "configured": s.navi_socket.is_some(),
+                    "state": "nav_idle",
+                }),
+            },
+            "visual_service": navi_snap.as_ref().map(|n| &n.visual_service),
+            "yolo_service": navi_snap.as_ref().map(|n| &n.yolo_service),
             "runtime": match rt {
                 Some(r) => json!({
                     "connected": true,
                     "read_only": r.runtime_read_only,
                     "writable": r.writable,
                     "state": r.state,
+                    "motion_owner": r.motion_owner,
                     "execution_epoch": r.execution_epoch,
                     "runtime_session": r.runtime_session,
                     "input_source_registered": r.input_source_registered,
@@ -401,6 +478,10 @@ async fn telemetry(State(s): State<X2ApiState>, headers: HeaderMap) -> Response 
             "imu": rt.map(|r| &r.imu).cloned().unwrap_or_default(),
             "vision": rt.map(|r| &r.vision).cloned().unwrap_or_default(),
             "lidar": rt.map(|r| &r.lidar),
+            "slam": navi_snap.as_ref().map(|n| &n.slam).or_else(|| rt.map(|r| &r.slam)),
+            "nav": navi_snap.as_ref().map(|n| &n.nav).or_else(|| rt.map(|r| &r.nav)),
+            "explore": navi_snap.as_ref().map(|n| &n.explore),
+            "latest_perception": navi_snap.as_ref().and_then(|n| n.latest_perception.as_ref()),
             "execution_available": p.execution_available,
             "runtime_read_only": p.runtime_read_only,
             "blockers": p.blockers,
@@ -450,17 +531,131 @@ async fn set_mode(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
     }
 }
 
+async fn fetch_aeb_snapshot(s: &X2ApiState) -> Option<AebSnapshot> {
+    {
+        if let Ok(g) = s.aeb_cache.lock() {
+            if let Some((ts, snap)) = g.as_ref() {
+                if ts.elapsed() < Duration::from_millis(55) {
+                    return Some(snap.clone());
+                }
+            }
+        }
+    }
+    let url = format!("{}/v1/x2/lidar/bev", s.media_base.trim_end_matches('/'));
+    let uri: axum::http::Uri = url.parse().ok()?;
+    let host = uri.host()?;
+    let port = uri.port_u16().unwrap_or(80);
+    let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/v1/x2/lidar/bev");
+    let stream = tokio::time::timeout(
+        Duration::from_millis(100),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+        .await
+        .ok()?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = hyper::Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", format!("{host}:{port}"))
+        .body(http_body_util::Empty::<axum::body::Bytes>::new())
+        .ok()?;
+    let resp = tokio::time::timeout(Duration::from_millis(140), sender.send_request(req))
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(Duration::from_millis(140), resp.into_body().collect())
+        .await
+        .ok()?
+        .ok()?
+        .to_bytes();
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let fl = &v["floor_nearest_m"];
+    let fl_stale = fl["stale"].as_bool().unwrap_or(true);
+    let floor_rgbd_front_m = if fl_stale {
+        None
+    } else {
+        fl["corridor_front"].as_f64().or_else(|| fl["front"].as_f64())
+    };
+    let floor_dropoff = !fl_stale && fl["dropoff"].as_bool().unwrap_or(false);
+    let lidar_corridor_front_m = if v["stale"].as_bool().unwrap_or(true) {
+        None
+    } else {
+        v["lidar_corridor_front_m"].as_f64()
+    };
+    let corridor_front_m = match (lidar_corridor_front_m, floor_rgbd_front_m) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => v["corridor_front_m"].as_f64(),
+    };
+    let stale = v["stale"].as_bool().unwrap_or(true) && fl_stale;
+    let snap = AebSnapshot {
+        corridor_front_m,
+        lidar_corridor_front_m,
+        floor_rgbd_front_m,
+        floor_dropoff,
+        stale,
+    };
+    if let Ok(mut g) = s.aeb_cache.lock() {
+        *g = Some((Instant::now(), snap.clone()));
+    }
+    Some(snap)
+}
+
 async fn locomotion(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
     if !s.service.host_ok(req.headers()) {
         return err_resp(StatusCode::FORBIDDEN, "forbidden");
     }
-    let body: X2LocomotionRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
+    let mut body: X2LocomotionRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => return e,
     };
     if let Err(e) = body.validate() {
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e);
     }
+
+    // Unified Forward Automatic Emergency Brake (AEB) fusing chest 3D LiDAR + downward RGB-D:
+    // Applies to ANY forward command (`vx > 0`) while keeping backward/strafe/turn unblocked for escape.
+    let mut aeb_braked = false;
+    let mut aeb_clamped = false;
+    let mut aeb_reason: Option<String> = None;
+    let mut aeb_snap_out: Option<AebSnapshot> = None;
+    if body.vx_m_s > 0.0 {
+        if let Some(aeb) = fetch_aeb_snapshot(&s).await {
+            if !aeb.stale {
+                if aeb.floor_dropoff {
+                    aeb_braked = true;
+                    aeb_reason = Some("rgbd_floor_dropoff".into());
+                } else if let Some(d) = aeb.corridor_front_m {
+                    if d < AEB_HARD_BRAKE_M {
+                        aeb_braked = true;
+                        aeb_reason = Some(format!(
+                            "forward_obstacle_aeb:corridor_front_m={d:.3}<{AEB_HARD_BRAKE_M:.2}"
+                        ));
+                    } else if d < AEB_SLOW_ZONE_M && body.vx_m_s > AEB_SLOW_MAX_VX_M_S {
+                        body.vx_m_s = AEB_SLOW_MAX_VX_M_S;
+                        aeb_clamped = true;
+                    }
+                }
+                if aeb_braked {
+                    body.vx_m_s = 0.0;
+                    body.vy_m_s = 0.0;
+                    body.wz_rad_s = 0.0;
+                }
+                aeb_snap_out = Some(aeb);
+            }
+        }
+    }
+
     let req_id = body.request_id.clone();
     let (vx, vy, wz, ttl) = (body.vx_m_s, body.vy_m_s, body.wz_rad_s, body.ttl_ms);
     let client = s.policy.clone();
@@ -469,13 +664,16 @@ async fn locomotion(State(s): State<X2ApiState>, req: Request<Body>) -> Response
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
-    if res.is_err() || (vx == 0.0 && vy == 0.0 && wz == 0.0) {
+    if res.is_err() || aeb_braked || (vx == 0.0 && vy == 0.0 && wz == 0.0) {
         s.log_op(json!({
-            "op": "locomotion",
+            "op": if aeb_braked { "locomotion_aeb_brake" } else { "locomotion" },
             "vx_m_s": vx,
             "vy_m_s": vy,
             "wz_rad_s": wz,
             "ttl_ms": ttl,
+            "aeb_braked": aeb_braked,
+            "aeb_reason": aeb_reason,
+            "corridor_front_m": aeb_snap_out.as_ref().and_then(|a| a.corridor_front_m),
             "ok": res.is_ok(),
             "error": res.as_ref().err(),
         }));
@@ -488,6 +686,12 @@ async fn locomotion(State(s): State<X2ApiState>, req: Request<Body>) -> Response
                 "generation": snap.generation,
                 "phase": snap.phase,
                 "velocity": snap.runtime.as_ref().map(|r| &r.velocity),
+                "aeb_braked": aeb_braked,
+                "aeb_clamped": aeb_clamped,
+                "aeb_reason": aeb_reason,
+                "corridor_front_m": aeb_snap_out.as_ref().and_then(|a| a.corridor_front_m),
+                "lidar_corridor_front_m": aeb_snap_out.as_ref().and_then(|a| a.lidar_corridor_front_m),
+                "floor_rgbd_front_m": aeb_snap_out.as_ref().and_then(|a| a.floor_rgbd_front_m),
             }),
         ),
         Err(e) => map_policy_error(e),
@@ -615,6 +819,17 @@ async fn stop_and_stand(State(s): State<X2ApiState>, req: Request<Body>) -> Resp
             notify_agent_interrupt(&agent_base, &stop_reason).await;
         });
     }
+    if let Some(nsock) = s.navi_socket.clone() {
+        let stop_req_id = req_id.clone();
+        tokio::spawn(async move {
+            let _ = navi_ipc_async(
+                nsock,
+                json!({"kind": "urgent_stop", "request_id": stop_req_id}),
+                1500,
+            )
+            .await;
+        });
+    }
     let client = s.policy.clone();
     let cmd_req_id = req_id.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -684,7 +899,12 @@ async fn proxy_media_request(
         .header(header::HOST, &addr)
         .body(Body::empty())
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let resp = tokio::time::timeout(Duration::from_millis(2000), sender.send_request(req))
+    let hdr_timeout = if streaming {
+        Duration::from_millis(5000)
+    } else {
+        Duration::from_millis(2500)
+    };
+    let resp = tokio::time::timeout(hdr_timeout, sender.send_request(req))
         .await
         .map_err(|_| err_resp(StatusCode::GATEWAY_TIMEOUT, "media_request_timeout"))?
         .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, format!("media_request: {e}")))?;
@@ -821,6 +1041,577 @@ async fn lidar_obstacles_3d(State(s): State<X2ApiState>, headers: HeaderMap) -> 
     match proxy_media_request(&s.media_base, "/v1/x2/lidar/obstacles_3d", false).await {
         Ok(r) | Err(r) => r,
     }
+}
+
+async fn lidar_dense_3d(
+    State(s): State<X2ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let pq = format!("/v1/x2/lidar/dense_3d{}", build_query(&params));
+    match proxy_media_request(&s.media_base, &pq, false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn perception_stereo_status(State(s): State<X2ApiState>, headers: HeaderMap) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match proxy_media_request(&s.stereo_base, "/v1/stereo/status", false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn perception_stereo_infer_bgr(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let img_w = req
+        .headers()
+        .get("x-image-width")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("736")
+        .to_string();
+    let img_h = req
+        .headers()
+        .get("x-image-height")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("480")
+        .to_string();
+
+    let body_bytes = match tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(req.into_body(), MAX_AGENT_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "stereo_payload_too_large"),
+        Err(_) => return err_resp(StatusCode::REQUEST_TIMEOUT, "stereo_body_timeout"),
+    };
+
+    let uri: axum::http::Uri = match format!("{}/v1/stereo/infer_bgr", s.stereo_base).parse() {
+        Ok(u) => u,
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, format!("invalid_stereo_uri: {e}")),
+    };
+    let host = uri.host().unwrap_or("127.0.0.1");
+    let port = uri.port_u16().unwrap_or(9745);
+    let addr = format!("{host}:{port}");
+    let stream = match tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => {
+            return err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("stereo_service_unavailable: {e}"),
+            )
+        }
+        Err(_) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, "stereo_connect_timeout"),
+    };
+    let (mut sender, conn) =
+        match hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, format!("stereo_handshake: {e}")),
+        };
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let out_req = match axum::http::Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/v1/stereo/infer_bgr")
+        .header(header::HOST, &addr)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header("x-image-width", &img_w)
+        .header("x-image-height", &img_h)
+        .body(Body::from(body_bytes))
+    {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    // First call lazily loads the FP16 TensorRT engine (~1.5-3s); subsequent calls run in ~40-60ms.
+    let resp = match tokio::time::timeout(Duration::from_secs(15), sender.send_request(out_req)).await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return err_resp(StatusCode::BAD_GATEWAY, format!("stereo_infer_request: {e}")),
+        Err(_) => return err_resp(StatusCode::GATEWAY_TIMEOUT, "stereo_infer_timeout"),
+    };
+
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| "application/octet-stream".parse().unwrap());
+    let mut builder = axum::http::Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff");
+    for hdr in ["x-disp-width", "x-disp-height", "x-infer-ms", "x-load-ms", "x-backend"] {
+        if let Some(v) = resp.headers().get(hdr) {
+            builder = builder.header(hdr, v.clone());
+        }
+    }
+    let body = match http_body_util::Limited::new(resp.into_body(), 8 * 1024 * 1024)
+        .collect()
+        .await
+    {
+        Ok(col) => Body::from(col.to_bytes()),
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, format!("stereo_infer_body: {e}")),
+    };
+    builder
+        .body(body)
+        .unwrap_or_else(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+// ---------- Independent navi-core IPC & HTTP API handlers ----------
+
+async fn navi_ipc_async(socket: PathBuf, req: Value, timeout_ms: u64) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket)
+            .map_err(|e| format!("navi_core_unavailable:{e}"))?;
+        s.set_read_timeout(Some(Duration::from_millis(timeout_ms)))
+            .map_err(|e| e.to_string())?;
+        s.set_write_timeout(Some(Duration::from_millis(timeout_ms.min(2000))))
+            .map_err(|e| e.to_string())?;
+        write_frame(&mut s, &req)?;
+        read_frame(&mut s)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn fetch_navi_snapshot(navi_socket: Option<PathBuf>) -> Option<X2NaviSnapshot> {
+    let sock = navi_socket?;
+    let v = navi_ipc_async(sock, json!({"kind": "snapshot"}), 250)
+        .await
+        .ok()?;
+    if v["ok"] != true {
+        return None;
+    }
+    serde_json::from_value(v["snapshot"].clone()).ok()
+}
+
+fn require_navi_socket(s: &X2ApiState) -> Result<PathBuf, Response> {
+    s.navi_socket
+        .clone()
+        .ok_or_else(|| err_resp(StatusCode::SERVICE_UNAVAILABLE, "navi_core_not_configured"))
+}
+
+fn map_navi_reply(res: Result<Value, String>, ok_code: StatusCode) -> Response {
+    match res {
+        Ok(v) if v["ok"] == true => json_resp(ok_code, v),
+        Ok(v) => {
+            let err = v["error"]
+                .as_str()
+                .unwrap_or("navi_core_command_failed")
+                .to_string();
+            map_policy_error(err)
+        }
+        Err(e) => err_resp(StatusCode::SERVICE_UNAVAILABLE, e),
+    }
+}
+
+async fn perception_obstacles(State(s): State<X2ApiState>, headers: HeaderMap) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match proxy_media_request(&s.media_base, "/v1/x2/perception/obstacles", false).await {
+        Ok(r) => r,
+        Err(r) => r,
+    }
+}
+
+async fn navi_map_image_png(
+    State(s): State<X2ApiState>,
+    AxumPath(map_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if map_id.is_empty()
+        || !map_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_map_id");
+    }
+    let path = format!("/v1/x2/maps/{map_id}/image.png");
+    match proxy_media_request(&s.media_base, &path, false).await {
+        Ok(r) => r,
+        Err(r) => r,
+    }
+}
+
+async fn navi_list_maps(State(s): State<X2ApiState>, headers: HeaderMap) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    map_navi_reply(
+        navi_ipc_async(sock, json!({"kind": "list_maps"}), 2000).await,
+        StatusCode::OK,
+    )
+}
+
+async fn navi_get_map(
+    State(s): State<X2ApiState>,
+    AxumPath(map_id): AxumPath<u64>,
+    headers: HeaderMap,
+) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let res = navi_ipc_async(sock, json!({"kind": "get_map", "map_id": map_id}), 2000).await;
+    match res {
+        Ok(v) if v["ok"] == true => json_resp(StatusCode::OK, v),
+        Ok(v) if v["error"].as_str() == Some("map_not_found") => {
+            err_resp(StatusCode::NOT_FOUND, "map_not_found")
+        }
+        other => map_navi_reply(other, StatusCode::OK),
+    }
+}
+
+async fn navi_delete_map(
+    State(s): State<X2ApiState>,
+    AxumPath(map_id): AxumPath<u64>,
+    headers: HeaderMap,
+) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let res = navi_ipc_async(sock, json!({"kind": "delete_map", "map_id": map_id}), 8000).await;
+    match res {
+        Ok(v) if v["ok"] == true => json_resp(StatusCode::OK, v),
+        Ok(v) if v["error"].as_str() == Some("map_not_found") => {
+            err_resp(StatusCode::NOT_FOUND, "map_not_found")
+        }
+        Ok(v)
+            if matches!(
+                v["error"].as_str(),
+                Some("mapping_or_explore_active_stop_first")
+                    | Some("map_currently_localized_cannot_delete")
+            ) =>
+        {
+            err_resp(
+                StatusCode::CONFLICT,
+                v["error"].as_str().unwrap_or("map_delete_conflict"),
+            )
+        }
+        other => map_navi_reply(other, StatusCode::OK),
+    }
+}
+
+async fn navi_list_objects(
+    State(s): State<X2ApiState>,
+    AxumPath(map_id): AxumPath<u64>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let query = q.get("query").cloned();
+    map_navi_reply(
+        navi_ipc_async(
+            sock,
+            json!({"kind": "list_objects", "map_id": map_id, "query": query}),
+            2000,
+        )
+        .await,
+        StatusCode::OK,
+    )
+}
+
+async fn navi_object_crop(
+    State(s): State<X2ApiState>,
+    AxumPath((map_id, object_id)): AxumPath<(u64, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let res = navi_ipc_async(
+        sock,
+        json!({"kind": "crop_path", "map_id": map_id, "object_id": object_id}),
+        1500,
+    )
+    .await;
+    let Ok(v) = res else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "navi_core_unavailable");
+    };
+    let Some(path_str) = v["path"].as_str() else {
+        return err_resp(StatusCode::NOT_FOUND, "object_crop_not_found");
+    };
+    match fs::read(path_str) {
+        Ok(bytes) => {
+            let resp = axum::http::Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .body(Body::from(bytes))
+                .unwrap();
+            secure_headers(resp)
+        }
+        Err(_) => err_resp(StatusCode::NOT_FOUND, "object_crop_not_found"),
+    }
+}
+
+async fn navi_mapping_start(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body: X2MappingStartRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let res = navi_ipc_async(sock, json!({"kind": "mapping_start", "request": body}), 4000).await;
+    s.log_op(json!({"op": "mapping_start", "ok": res.as_ref().is_ok_and(|v| v["ok"] == true)}));
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_mapping_stop(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body: X2MappingStopRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let res = navi_ipc_async(sock, json!({"kind": "mapping_stop", "request": body}), 15_000).await;
+    s.log_op(json!({"op": "mapping_stop", "ok": res.as_ref().is_ok_and(|v| v["ok"] == true)}));
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_explore_start(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body: X2ExploreStartRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    if let Err(e) = body.validate() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e);
+    }
+    let res = navi_ipc_async(sock, json!({"kind": "explore_start", "request": body}), 4000).await;
+    s.log_op(json!({"op": "explore_start", "ok": res.as_ref().is_ok_and(|v| v["ok"] == true)}));
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+#[derive(Default, Deserialize)]
+struct ExploreStopBody {
+    #[serde(default)]
+    save_map: bool,
+}
+
+async fn navi_explore_stop(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let bytes = to_bytes(req.into_body(), MAX_CMD_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    let body: ExploreStopBody = serde_json::from_slice(&bytes).unwrap_or_default();
+    let res = navi_ipc_async(
+        sock,
+        json!({"kind": "explore_stop", "save_map": body.save_map}),
+        15_000,
+    )
+    .await;
+    s.log_op(json!({"op": "explore_stop", "save_map": body.save_map, "ok": res.as_ref().is_ok_and(|v| v["ok"] == true)}));
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_explore_resume(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body: X2ExploreResumeRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let res = navi_ipc_async(sock, json!({"kind": "explore_resume", "request": body}), 4000).await;
+    s.log_op(json!({"op": "explore_resume", "ok": res.as_ref().is_ok_and(|v| v["ok"] == true)}));
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+#[derive(Default, Deserialize)]
+struct ScanOnceBody {
+    #[serde(default)]
+    camera_id: Option<String>,
+    #[serde(default)]
+    prompt_hint: Option<String>,
+}
+
+async fn navi_perception_scan_once(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let bytes = to_bytes(req.into_body(), MAX_CMD_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    let body: ScanOnceBody = serde_json::from_slice(&bytes).unwrap_or_default();
+    let res = navi_ipc_async(
+        sock,
+        json!({
+            "kind": "scan_once",
+            "camera_id": body.camera_id.unwrap_or_else(|| "front_center".into()),
+            "prompt_hint": body.prompt_hint,
+        }),
+        2000,
+    )
+    .await;
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_relocalize(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body: X2RelocalizeRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    if let Err(e) = body.validate() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e);
+    }
+    let res = navi_ipc_async(sock, json!({"kind": "relocalize", "request": body}), 4000).await;
+    s.log_op(json!({"op": "relocalize", "ok": res.as_ref().is_ok_and(|v| v["ok"] == true)}));
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_navigate(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body: X2NavigateRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    if let Err(e) = body.validate() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e);
+    }
+    let res = navi_ipc_async(sock, json!({"kind": "navigate", "request": body}), 4000).await;
+    s.log_op(json!({"op": "navigate", "ok": res.as_ref().is_ok_and(|v| v["ok"] == true)}));
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_navigate_object(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let body: X2NavigateObjectRequest = match read_json(req, MAX_CMD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    if let Err(e) = body.validate() {
+        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e);
+    }
+    let res = navi_ipc_async(sock, json!({"kind": "navigate_object", "request": body}), 4000).await;
+    s.log_op(json!({"op": "navigate_object", "ok": res.as_ref().is_ok_and(|v| v["ok"] == true)}));
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_pause(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let res = navi_ipc_async(sock, json!({"kind": "nav_pause", "request_id": "nav-pause"}), 2000).await;
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_resume(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let res = navi_ipc_async(sock, json!({"kind": "nav_resume", "request_id": "nav-resume"}), 2000).await;
+    map_navi_reply(res, StatusCode::ACCEPTED)
+}
+
+async fn navi_stop(State(s): State<X2ApiState>, req: Request<Body>) -> Response {
+    if !s.service.host_ok(req.headers()) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let sock = match require_navi_socket(&s) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let res = navi_ipc_async(sock, json!({"kind": "nav_stop", "request_id": "nav-stop"}), 2000).await;
+    map_navi_reply(res, StatusCode::ACCEPTED)
 }
 
 async fn notify_agent_interrupt(agent_base: &str, reason: &str) {
@@ -1270,3 +2061,4 @@ async fn proxy_agent(
         .body(body)
         .unwrap_or_else(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
+

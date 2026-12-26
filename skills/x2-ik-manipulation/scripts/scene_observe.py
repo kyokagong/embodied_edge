@@ -156,9 +156,10 @@ def observe_scene(cfg: dict, target_desc: str | None = None) -> dict:
         payload = {
             "model": model,
             "temperature": 0.0,
-            "enable_thinking": False,
             "messages": [{"role": "user", "content": content}],
         }
+        if provider != "amazon_bedrock":
+            payload["enable_thinking"] = False
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"

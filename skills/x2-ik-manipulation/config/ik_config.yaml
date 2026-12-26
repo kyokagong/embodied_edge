@@ -77,3 +77,21 @@ wrist_servo:
   max_shift_m: 0.035              # safety-bounded max 3.5 cm fine alignment at pre-grasp
   min_apply_m: 0.006
   standoff_m: 0.11
+
+# Plan A: Central Virtual-Pinhole Rectification + NVIDIA C-Fast-FoundationStereo TensorRT FP16
+neural_stereo:
+  enabled: true
+  virtual_pinhole: true
+  input_width: 480
+  input_height: 320
+  fov_h_deg: 88.0
+  engine_path: "/home/agi/embodied_edge/models/stereo/fast_foundationstereo_320x480_fp16.engine"
+
+# Plan B: Multi-Frame Vertical Chest E1R 3D LiDAR Cone Clustering + Shelf Plane RANSAC Fusion
+lidar_fusion:
+  enabled: true
+  frames: 8
+  voxel_mm: 12
+  chest_lidar_in_torso_m: [0.102633, 0.0, 0.181587]
+  plane_inlier_thresh_m: 0.015
+  plane_min_inliers: 14

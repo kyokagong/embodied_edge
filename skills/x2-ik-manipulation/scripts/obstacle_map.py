@@ -265,12 +265,17 @@ class ObstacleMap:
         except Exception:
             pass
 
-        # 2) Chest 3D LiDAR near-field obstacles (verified on live X220026C3Z0041:
-        # /aima/hal/sensor/lidar_chest_front/lidar_pointcloud_down_sampling is already aligned with base_link
-        # height/axes: box top z_p95 = +0.246m matching RGB-D z_surface = +0.254m, box x_max = 0.645m).
+        # 2) Chest 3D LiDAR near-field obstacles (prefer multi-frame dense_3d for crisp shelf boards,
+        # falling back cleanly to single-frame obstacles_3d).
         if use_lidar:
             try:
-                lobs = cc.get_json("/v1/x2/lidar/obstacles_3d")
+                lobs = None
+                try:
+                    lobs = cc.get_json("/v1/x2/lidar/dense_3d?frames=6&voxel_mm=15")
+                except Exception:
+                    lobs = None
+                if not lobs or lobs.get("stale") or len(lobs.get("points_mm") or []) < 9:
+                    lobs = cc.get_json("/v1/x2/lidar/obstacles_3d")
                 raw_mm = lobs.get("points_mm") or []
                 if not lobs.get("stale") and len(raw_mm) >= 3:
                     arr = np.asarray(raw_mm, dtype=np.float64).reshape(-1, 3) / 1000.0

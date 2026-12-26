@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""3D Target Localization using Lingxi X2 Pure Binocular Stereo Dense Depth (Onboard Orin NX).
+"""3D Target Localization using Plan A + Plan B Joint Fusion on Lingxi X2 (Orin NX 16GB).
 
-Pure binocular stereo pipeline (ZERO dependency on downward foot RGB-D, ZERO VLM hand-clicked two-view triangulate):
-  1) Fisheye Stereo Rectification + Automatic Vertical Epipolar Residual Alignment (1D row-profile shift)
-     + CLAHE contrast enhancement for transparent bottles and low-texture packaging.
-  2) Dense Binocular Stereo Depth via OpenCV StereoSGBM (3-Way) + RightMatcher + WLS Edge-Preserving Filter
-     with Left-Right Consistency (LRC) & WLS confidence gating and live 14-DOF FK arm-occlusion rejection.
-  3) Multi-Point Gradient+ZNCC+LRC Fallback on the same rectified binocular stereo pair when dense WLS
-     support is sparse inside tiny/highly transparent ROIs, with fail-closed confidence gating.
+Joint Plan A + Plan B pipeline (works across low, eye-level, and upper shelves — ZERO dependency on
+downward-tilted foot RGB-D, ZERO VLM hand-clicked two-view triangulation):
+  - Plan A (Virtual-Pinhole Neural Stereo):
+    1) Dynamic Central Virtual-Pinhole Rectification (`736x480`, ~88 deg H) from Kannala-Brandt
+       fisheye `stereo_left/right` with vertical/horizontal principal-point shift + epipolar shift
+       alignment so low, eye-level, and upper shelves stay distortion-free with high focal length.
+    2) NVIDIA C-Fast-FoundationStereo FP16 TensorRT 10.7 GPU inference with photometric warp
+       consistency gating (automatic graceful fallback to virtual-pinhole SGBM+WLS and ZNCC+LRC).
+  - Plan B (Multi-Frame Vertical Chest E1R 3D LiDAR Fusion):
+    3) Multi-frame voxel-centroid aggregated E1R cloud (`/v1/x2/lidar/dense_3d`, 120 deg VFOV)
+       with live 14-DOF FK arm self-filtering.
+    4) Target ray-cone 3D surface clustering + horizontal shelf/support plane RANSAC fitting +
+       bottom-ray plane intersection (transparency-immune anchor for PET/glass bottles).
+    5) Inverse-variance & tie-break Plan A + Plan B depth fusion with fail-closed confidence gating.
 
 Legacy foot RGB-D path is preserved ONLY when `--camera rgbd_rgb` is explicitly requested.
 """
@@ -27,6 +34,14 @@ import yaml
 
 from common import ARM_JOINT_NAMES, ControlCoreHttp, extract_body_q_map, load_calibration_yaml, load_yaml_config, resolve_path
 from kinematics import build_x2_kinematics, make_transform
+from lidar_fusion import (
+    extract_lidar_ray_target_depth,
+    fetch_dense_lidar_cloud,
+    fit_support_plane_ransac,
+    fuse_stereo_and_lidar_depth,
+    intersect_bottom_ray_with_plane,
+)
+from neural_stereo import compute_neural_stereo_depth, prepare_virtual_pinhole_stereo
 
 
 def _iqr_foreground_median(valid_m: np.ndarray, foreground_bias: bool) -> float:
@@ -143,7 +158,6 @@ def detect_2d_target(rgb_bytes: bytes, target_desc: str, width: int, height: int
         payload = {
             "model": model,
             "temperature": 0.0,
-            "enable_thinking": False,
             "messages": [
                 {
                     "role": "user",
@@ -154,6 +168,8 @@ def detect_2d_target(rgb_bytes: bytes, target_desc: str, width: int, height: int
                 }
             ],
         }
+        if provider != "amazon_bedrock":
+            payload["enable_thinking"] = False
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -736,6 +752,22 @@ def _compute_dense_sgbm_wls(stereo_ctx: dict, baseline_m: float) -> dict:
     }
 
 
+def _fuse_stereo_and_rgbd_depth(
+    t_stereo: float,
+    stereo_score: float,
+    t_rgbd: float,
+) -> tuple[float, str]:
+    """Legacy stereo vs downward-RGB-D diagnostic tie-break helper (kept for compatibility & unit tests)."""
+    diff = float(t_stereo) - float(t_rgbd)
+    if abs(diff) <= 0.05:
+        return 0.5 * (float(t_stereo) + float(t_rgbd)), "stereo_rgbd_fused"
+    if diff > 0.08 and (float(stereo_score) < 0.52 or float(t_stereo) > 1.35):
+        return float(t_rgbd), "rgbd_foreground_preferred"
+    if float(stereo_score) >= 0.58 and diff > 0.05:
+        return float(t_stereo), "stereo_preferred_over_rgbd_graze"
+    return float(t_stereo), "stereo_preferred"
+
+
 def _stereo_dense_sgbm_locate(
     stereo_ctx: dict,
     dense_ctx: dict,
@@ -749,11 +781,14 @@ def _stereo_dense_sgbm_locate(
     T_map: dict[str, np.ndarray],
     arm_spheres: list[tuple[str, str, np.ndarray, float]] | None = None,
 ) -> dict:
-    """Extract robust 3D depth along the target waist ROI from dense rectified StereoSGBM+WLS depth map."""
+    """Extract robust 3D depth along the target waist ROI from dense rectified stereo depth map
+    (supports both Plan A TensorRT Fast-FoundationStereo and StereoSGBM+WLS fallback)."""
     import cv2
 
     depth_m = dense_ctx["depth_m"]
     valid_mask = dense_ctx["valid_mask"]
+    photo_conf = dense_ctx.get("photo_conf")
+    is_neural = bool(dense_ctx.get("neural_stereo"))
     w_r, h_r = stereo_ctx["w_r"], stereo_ctx["h_r"]
     fx_r, fy_r = stereo_ctx["fx_r"], stereo_ctx["fy_r"]
     cx_r, cy_r = stereo_ctx["cx_r"], stereo_ctx["cy_r"]
@@ -771,6 +806,7 @@ def _stereo_dense_sgbm_locate(
     vs = np.linspace(max(y1 + 0.12 * bh, v - ry_half), min(y2 - 0.10 * bh, v + ry_half), 5)
 
     t_hits: list[float] = []
+    photo_hits: list[float] = []
     arm_rejected = 0
 
     if primary_cam == "stereo_left":
@@ -799,6 +835,8 @@ def _stereo_dense_sgbm_locate(
             t_proj = float(np.dot(p_b - origin_main, dir_main))
             if 0.20 <= t_proj <= 2.30:
                 t_hits.append(t_proj)
+                if photo_conf is not None:
+                    photo_hits.append(float(np.median(photo_conf[vi - 2 : vi + 3, ui - 2 : ui + 3])))
     else:
         # Intersect each primary ray (e.g. front_center) with dense rectified stereo_left depth surface
         t_scan = np.linspace(0.22, 1.65, 95)
@@ -809,6 +847,7 @@ def _stereo_dense_sgbm_locate(
                 D_rect = R_L @ (T_sl_base[:3, :3] @ d_s)
                 best_t = None
                 best_err = 0.04
+                best_photo = None
                 for t_c in t_scan:
                     p_r = O_rect + float(t_c) * D_rect
                     if p_r[2] <= 0.18:
@@ -826,30 +865,32 @@ def _stereo_dense_sgbm_locate(
                             continue
                         best_err = err
                         best_t = float(t_c)
+                        if photo_conf is not None:
+                            best_photo = float(photo_conf[vi, ui])
                 if best_t is not None:
                     p_hit = o_s + best_t * d_s
                     t_proj = float(np.dot(p_hit - origin_main, dir_main))
                     if 0.20 <= t_proj <= 2.30:
                         t_hits.append(t_proj)
+                        if best_photo is not None:
+                            photo_hits.append(best_photo)
 
     if len(t_hits) < 4:
         return {
             "ok": False,
+            "neural_stereo": is_neural,
             "valid_hits": len(t_hits),
             "arm_rejected": arm_rejected,
             "used_wls": dense_ctx["used_wls"],
             "dv_global_px": stereo_ctx["dv_global_px"],
-            "depth_source": "stereo_sgbm_wls_sparse",
+            "depth_source": "plan_a_neural_stereo_sparse" if is_neural else "stereo_sgbm_wls_sparse",
         }
 
     arr = np.asarray(t_hits, dtype=np.float64)
     # Keep foreground object cluster (bottles/objects sit in front of farther room/table background)
     p30 = float(np.percentile(arr, 30))
     fg = arr[arr <= p30 + 0.08]
-    if fg.size >= 3:
-        arr_use = fg
-    else:
-        arr_use = arr
+    arr_use = fg if fg.size >= 3 else arr
     t_med = _iqr_foreground_median(arr_use, foreground_bias=False)
     inliers = arr_use[np.abs(arr_use - t_med) <= 0.05]
     inlier_n = int(inliers.size)
@@ -857,6 +898,7 @@ def _stereo_dense_sgbm_locate(
     if inlier_n < 3 or spread_m > 0.045:
         return {
             "ok": False,
+            "neural_stereo": is_neural,
             "t_m": round(float(t_med), 4),
             "valid_hits": len(t_hits),
             "inliers": inlier_n,
@@ -864,21 +906,34 @@ def _stereo_dense_sgbm_locate(
             "arm_rejected": arm_rejected,
             "used_wls": dense_ctx["used_wls"],
             "dv_global_px": stereo_ctx["dv_global_px"],
-            "depth_source": "stereo_sgbm_wls_inconsistent",
+            "depth_source": "plan_a_neural_stereo_inconsistent" if is_neural else "stereo_sgbm_wls_inconsistent",
         }
 
-    conf = float(np.clip(0.68 + 0.015 * min(inlier_n, 16) - spread_m * 3.0, 0.55, 0.96))
+    photo_med = float(np.median(photo_hits)) if photo_hits else None
+    if is_neural:
+        base_c = 0.78 + 0.010 * min(inlier_n, 16) - spread_m * 3.0
+        if photo_med is not None:
+            # Blend photometric warp agreement without over-penalizing slightly specular bottles
+            base_c = 0.75 * base_c + 0.25 * max(0.35, photo_med)
+        conf = float(np.clip(base_c, 0.58, 0.97))
+        dsrc = "plan_a_fast_foundationstereo_trt"
+    else:
+        conf = float(np.clip(0.68 + 0.015 * min(inlier_n, 16) - spread_m * 3.0, 0.55, 0.96))
+        dsrc = "stereo_dense_sgbm_wls" if dense_ctx["used_wls"] else "stereo_dense_sgbm"
+
     return {
         "ok": True,
+        "neural_stereo": is_neural,
         "t_m": float(t_med),
         "score": round(conf, 3),
+        "photo_consistency": round(photo_med, 3) if photo_med is not None else None,
         "valid_hits": len(t_hits),
         "inliers": inlier_n,
         "spread_m": round(spread_m, 4),
         "arm_rejected": arm_rejected,
         "used_wls": dense_ctx["used_wls"],
         "dv_global_px": stereo_ctx["dv_global_px"],
-        "depth_source": "stereo_dense_sgbm_wls" if dense_ctx["used_wls"] else "stereo_dense_sgbm",
+        "depth_source": dsrc,
     }
 
 
@@ -1352,11 +1407,16 @@ def _finalize_result(
         "head_q_rad": [round(head_yaw, 4), round(head_pitch, 4)],
     }
     if not reachable and p_base[0] > x_max and not front_clearance_blocked:
-        out["recommended_step_forward_m"] = round(float(p_base[0] - 0.44), 3)
+        out["recommended_step_forward_m"] = round(float(p_base[0] - 0.48), 3)
     elif not reachable and front_clearance_blocked:
         out["reachability_note"] = (
-            "前方存在桌/箱阻挡(front_clearance_blocked=true)，底盘禁止前进！切勿切回 STAND_DEFAULT 或反复收臂/抬臂。"
-            "若仅超出臂展少许，可直接尝试 x2_ik_run_grasp(stage='pre_grasp', approach='front') 或向用户说明目标过远。"
+            f"前方箱/桌前壁约 {front_obstacle_min_m:.2f} m，继续直行会触发自动刹车；"
+            "可考虑后退(vx<0)并侧移/微转从更近一侧切入，或在确认安全时微调角度后复测。"
+        )
+    elif reachable:
+        out["reachability_note"] = (
+            f"目标已在机械臂物理可达工作空间内 (肩距 {dist_from_shoulder:.3f} m <= {max_reach:.3f} m)，"
+            f"可直接切入 ready_pick 并尝试用 {recommended_arm} 臂执行抓取。"
         )
     if extra:
         out.update(extra)
@@ -1370,6 +1430,8 @@ def locate_target(
     norm1000_point: tuple[float, float] | None = None,
     norm1000_bbox: tuple[float, float, float, float] | None = None,
     camera: str = "stereo_left",
+    enable_neural_stereo: bool = True,
+    enable_lidar_fusion: bool = True,
 ) -> dict:
     import cv2
 
@@ -1391,8 +1453,8 @@ def locate_target(
     front_obs_m = _front_obstacle_min_m(cc)
     arm_spheres = _collect_live_arm_spheres(cfg, kin, tel)
 
-    # Primary Path: Pure Binocular Stereo Dense Depth (SGBM+WLS with Gradient+ZNCC+LRC fallback)
-    # ZERO dependency on foot RGB-D and ZERO VLM two-view hand-clicked triangulation.
+    # Primary Path: Plan A (Virtual-Pinhole Neural Stereo) + Plan B (Multi-Frame Chest E1R LiDAR Fusion)
+    # Covers low, eye-level, and upper shelves with ZERO dependency on downward foot RGB-D.
     if cam in ("front_center", "stereo_left", "stereo_right"):
         hinfo_resp = cc.get_json("/v1/x2/vision/head_cameras/info")
         hinfos = hinfo_resp.get("cameras") or {}
@@ -1429,33 +1491,145 @@ def locate_target(
         ray_origin_base, ray_dir_base = camera_pixel_to_ray_base(cam, u, v, pw, ph, hinfos, T_map)
         occ_arm, occ_t = _ray_arm_occlusion(ray_origin_base, ray_dir_base, arm_spheres, t_max=0.80)
 
-        # Stage 1: Full-frame rectified StereoSGBM + WLS edge-preserving dense binocular depth
-        stereo_ctx = _prepare_rectified_stereo(img_sl, img_sr, hinfos["stereo_left"], hinfos["stereo_right"], scale=0.5)
-        dense_ctx = _compute_dense_sgbm_wls(stereo_ctx, baseline_m)
-        dense_res = _stereo_dense_sgbm_locate(
-            stereo_ctx, dense_ctx, cam, pw, ph, u, v, bbox, hinfos, T_map, arm_spheres=arm_spheres
+        # ---- PLAN A: Central Virtual-Pinhole Rectification + TensorRT Fast-FoundationStereo ----
+        ns_cfg = cfg.get("neural_stereo") or {}
+        use_vp = bool(ns_cfg.get("virtual_pinhole", True))
+        vp_w = int(ns_cfg.get("input_width", 736))
+        vp_h = int(ns_cfg.get("input_height", 480))
+        vp_fov = float(ns_cfg.get("fov_h_deg", 88.0))
+
+        R_L_arr = (
+            np.asarray(hinfos["stereo_left"]["r"], dtype=np.float64).reshape(3, 3)
+            if len(hinfos["stereo_left"].get("r") or []) == 9
+            else np.eye(3)
         )
+        T_sl_base = np.linalg.inv(T_base_sl)
+        target_dir_rect = R_L_arr @ (T_sl_base[:3, :3] @ ray_dir_base)
 
-        # Stage 2: If dense WLS support is sparse (e.g. ultra-transparent thin bottle), run multi-point Gradient+ZNCC+LRC fallback
-        if dense_res.get("ok"):
-            st_res = dense_res
-            st_res["total_samples"] = 25
-        else:
-            st_res = _stereo_triangulate_multi_point(
-                cam, primary_img, u, v, bbox, img_sl, img_sr, hinfos, T_map, baseline_m,
-                arm_spheres=arm_spheres, stereo_ctx=stereo_ctx,
+        if use_vp:
+            stereo_ctx = prepare_virtual_pinhole_stereo(
+                img_sl,
+                img_sr,
+                hinfos["stereo_left"],
+                hinfos["stereo_right"],
+                out_w=vp_w,
+                out_h=vp_h,
+                fov_h_deg=vp_fov,
+                target_dir_rect=target_dir_rect,
             )
-            st_res["dense_sgbm_diag"] = dense_res
+        else:
+            stereo_ctx = _prepare_rectified_stereo(img_sl, img_sr, hinfos["stereo_left"], hinfos["stereo_right"], scale=0.5)
 
-        # Optional read-only diagnostic reading from foot RGB-D (NEVER overrides binocular stereo)
+        neural_ctx = None
+        dense_ctx = None
+        st_res = None
+        if enable_neural_stereo and bool(ns_cfg.get("enabled", True)) and stereo_ctx.get("rect_L_bgr") is not None:
+            neural_ctx = compute_neural_stereo_depth(stereo_ctx, baseline_m, cfg=cfg, cc=cc)
+            if neural_ctx is not None:
+                dense_ctx = neural_ctx
+                neural_res = _stereo_dense_sgbm_locate(
+                    stereo_ctx, neural_ctx, cam, pw, ph, u, v, bbox, hinfos, T_map, arm_spheres=arm_spheres
+                )
+                if neural_res.get("ok"):
+                    st_res = neural_res
+                    st_res["total_samples"] = 25
+
+        # Fallback inside Plan A: Virtual-Pinhole StereoSGBM+WLS -> Multi-point Gradient+ZNCC+LRC
+        if st_res is None:
+            sgbm_ctx = _compute_dense_sgbm_wls(stereo_ctx, baseline_m)
+            if dense_ctx is None:
+                dense_ctx = sgbm_ctx
+            sgbm_res = _stereo_dense_sgbm_locate(
+                stereo_ctx, sgbm_ctx, cam, pw, ph, u, v, bbox, hinfos, T_map, arm_spheres=arm_spheres
+            )
+            if sgbm_res.get("ok"):
+                st_res = sgbm_res
+                st_res["total_samples"] = 25
+            else:
+                st_res = _stereo_triangulate_multi_point(
+                    cam, primary_img, u, v, bbox, img_sl, img_sr, hinfos, T_map, baseline_m,
+                    arm_spheres=arm_spheres, stereo_ctx=stereo_ctx,
+                )
+                st_res["dense_sgbm_diag"] = sgbm_res
+
+        # ---- PLAN B: Multi-Frame Vertical Chest E1R 3D LiDAR Cone + Shelf Plane Fusion ----
+        lf_cfg = cfg.get("lidar_fusion") or {}
+        lidar_ctx: dict = {"ok": False, "frames_used": 0, "point_count": 0}
+        lidar_res: dict | None = None
+        shelf_plane: dict | None = None
+        plane_hit: dict | None = None
+        if enable_lidar_fusion and bool(lf_cfg.get("enabled", True)):
+            # Live X2 verified frame: `/aima/hal/sensor/lidar_chest_front/lidar_pointcloud_down_sampling`
+            # is already un-rolled to upright axes (+X fwd, +Y left, +Z up) originating at the chest
+            # LiDAR mount on `torso_link` ([0.102633, 0.0, 0.181587]). Applying live waist FK brings
+            # chest E1R points into exact `base_link` alignment (<1mm..3cm vs head stereo & RGB-D).
+            lidar_mount_xyz = lf_cfg.get("chest_lidar_in_torso_m") or [0.102633, 0.0, 0.181587]
+            try:
+                T_base_torso = kin.fk(base_frame, "torso_link", head_q)
+                T_base_lidar = T_base_torso @ make_transform(lidar_mount_xyz, [0.0, 0.0, 0.0])
+            except Exception:
+                T_base_lidar = None
+            lidar_ctx = fetch_dense_lidar_cloud(
+                cc,
+                arm_spheres=arm_spheres,
+                frames=int(lf_cfg.get("frames", 8)),
+                voxel_mm=int(lf_cfg.get("voxel_mm", 12)),
+                T_base_lidar=T_base_lidar,
+            )
+            if lidar_ctx.get("ok"):
+                pts_lidar = lidar_ctx["points"]
+                # Coarse depth hint (from Plan A or initial LiDAR cone) focuses RANSAC on the target shelf
+                coarse_lidar = extract_lidar_ray_target_depth(pts_lidar, ray_origin_base, ray_dir_base)
+                t_hint = (
+                    float(st_res["t_m"])
+                    if (st_res and st_res.get("ok") and st_res.get("t_m") is not None)
+                    else (float(coarse_lidar["t_m"]) if coarse_lidar.get("ok") else None)
+                )
+                if t_hint is not None:
+                    p_hint = ray_origin_base + t_hint * ray_dir_base
+                    center_xy_hint = (float(p_hint[0]), float(p_hint[1]))
+                    z_max_hint = float(p_hint[2])
+                else:
+                    center_xy_hint = None
+                    z_max_hint = None
+
+                shelf_plane = fit_support_plane_ransac(
+                    pts_lidar,
+                    center_xy_hint=center_xy_hint,
+                    z_max_hint=z_max_hint,
+                    inlier_thresh_m=float(lf_cfg.get("plane_inlier_thresh_m", 0.015)),
+                    min_inliers=int(lf_cfg.get("plane_min_inliers", 14)),
+                )
+                if shelf_plane.get("ok"):
+                    bx1, by1, bx2, by2 = bbox
+                    u_bot = int(round(0.5 * (bx1 + bx2)))
+                    v_bot = int(min(ph - 1, round(by2 - 0.04 * max(1, by2 - by1))))
+                    bot_o, bot_d = camera_pixel_to_ray_base(cam, u_bot, v_bot, pw, ph, hinfos, T_map)
+                    plane_hit = intersect_bottom_ray_with_plane(bot_o, bot_d, ray_origin_base, ray_dir_base, shelf_plane)
+
+                # Refine LiDAR ray-cone cluster strictly above the fitted shelf surface
+                bw_px = max(1, bbox[2] - bbox[0])
+                cone_half = float(np.clip(0.32 * bw_px / max(300.0, float(pw)), 0.032, 0.062))
+                lidar_res = extract_lidar_ray_target_depth(
+                    pts_lidar,
+                    ray_origin_base,
+                    ray_dir_base,
+                    cone_half_angle_rad=cone_half,
+                    z_shelf_m=shelf_plane["z_mean_m"] if (shelf_plane and shelf_plane.get("ok")) else None,
+                )
+
+        # ---- PLAN A + PLAN B JOINT FUSION ----
+        fused = fuse_stereo_and_lidar_depth(st_res, lidar_res, plane_hit=plane_hit)
+
+        # Optional read-only diagnostic reading from foot RGB-D (NEVER overrides Plan A+B)
         t_rgbd_diag = _rgbd_diagnostic_ray_check(cc, cfg, kin, base_frame, head_q, ray_origin_base, ray_dir_base)
 
-        if not st_res.get("ok"):
-            err_code = "target_occluded_by_arm" if occ_arm else "stereo_low_confidence"
+        if not fused.get("ok"):
+            err_code = "target_occluded_by_arm" if occ_arm else "plan_ab_low_confidence"
             suggestion = (
                 f"当前{occ_arm}臂处于头部双目视线前方(约{occ_t:.2f}m)遮挡了目标！请勿在手臂挡住视线时重复头部定位，建议改看手腕微距图 wrist_{occ_arm}_rgb 用 x2_arm_reach_pose(delta_base=...) 微调，或先切回腰间准备姿 ready_pick 后再重新定位。"
                 if occ_arm
-                else "纯双目稠密匹配(SGBM+WLS)对当前透明/低纹理区域置信度不足（已拒绝输出不可靠 3D 坐标）。请将 norm1000_point 瞄准物体更有纹理的区域（如瓶身彩色标签、瓶盖边缘或底座交界处），或微调头部/站位后重试纯双目定位。"
+                else "方案A(虚拟针孔神经双目/SGBM)与方案B(胸部E1R多帧点云+层板平面)均未达到置信门限（已拒绝输出不可靠 3D 坐标）。请将 norm1000_point 瞄准物体主体/标签边缘，或微调站位后重试。"
             )
             return {
                 "ok": False,
@@ -1463,19 +1637,23 @@ def locate_target(
                 "camera": cam,
                 "pixel": [u, v],
                 "bbox": bbox,
-                "stereo_score": st_res.get("score"),
-                "stereo_inliers": st_res.get("inliers"),
-                "stereo_total_samples": st_res.get("total_samples"),
+                "neural_stereo_used": bool(neural_ctx is not None),
+                "stereo_score": st_res.get("score") if st_res else None,
+                "stereo_inliers": st_res.get("inliers") if st_res else None,
+                "stereo_total_samples": st_res.get("total_samples") if st_res else None,
                 "stereo_dv_global_px": stereo_ctx.get("dv_global_px"),
-                "dense_valid_ratio": dense_ctx.get("valid_ratio"),
-                "candidate_t_stereo_m": round(st_res["t_m"], 4) if st_res.get("t_m") is not None else None,
+                "dense_valid_ratio": dense_ctx.get("valid_ratio") if dense_ctx else None,
+                "candidate_t_stereo_m": round(st_res["t_m"], 4) if (st_res and st_res.get("t_m") is not None) else None,
+                "candidate_t_lidar_m": round(lidar_res["t_m"], 4) if (lidar_res and lidar_res.get("t_m") is not None) else None,
+                "lidar_frames_used": lidar_ctx.get("frames_used", 0),
+                "shelf_plane": shelf_plane,
                 "t_rgbd_diagnostic_m": round(t_rgbd_diag, 4) if t_rgbd_diag is not None else None,
                 "occluded_by_arm": occ_arm,
                 "occluding_arm_dist_m": round(occ_t, 4) if occ_t is not None else None,
                 "suggestion": suggestion,
             }
 
-        t_final = float(st_res["t_m"])
+        t_final = float(fused["t_m"])
         p_base = ray_origin_base + t_final * ray_dir_base
         overlays = _build_multi_eye_overlays(p_base, T_map, hinfos, cam, [u, v], bbox, [pw, ph])
         return _finalize_result(
@@ -1483,25 +1661,40 @@ def locate_target(
             target_desc,
             camera=cam,
             grounding_source=grounding_source,
-            depth_source=str(st_res["depth_source"]),
+            depth_source=str(fused["depth_source"]),
             p_base=p_base,
             pixel=[u, v],
             bbox=bbox,
             rgb_size=[pw, ph],
             head_yaw=head_yaw,
             head_pitch=head_pitch,
-            det_conf=min(det_conf, float(st_res["score"])),
+            det_conf=min(det_conf, float(fused["score"])),
             overlays=overlays,
             front_obstacle_min_m=front_obs_m,
             extra={
-                "stereo_score": st_res["score"],
-                "stereo_inliers": st_res["inliers"],
-                "stereo_total_samples": st_res.get("total_samples"),
-                "stereo_spread_m": st_res["spread_m"],
+                "fusion_mode": fused.get("fusion_mode"),
+                "virtual_pinhole_used": bool(stereo_ctx.get("virtual_pinhole")),
+                "neural_stereo_used": bool(neural_ctx is not None),
+                "stereo_backend": neural_ctx.get("stereo_backend") if neural_ctx else ("sgbm_wls" if (dense_ctx and dense_ctx.get("used_wls")) else "sgbm_or_zncc"),
+                "neural_stereo_infer_ms": neural_ctx.get("infer_ms") if neural_ctx else None,
+                "neural_stereo_load_ms": neural_ctx.get("load_ms") if neural_ctx else None,
+                "stereo_score": st_res.get("score") if st_res else None,
+                "stereo_inliers": st_res.get("inliers") if st_res else None,
+                "stereo_total_samples": st_res.get("total_samples") if st_res else None,
+                "stereo_spread_m": st_res.get("spread_m") if st_res else None,
+                "stereo_photo_consistency": st_res.get("photo_consistency") if st_res else None,
                 "stereo_dv_global_px": stereo_ctx.get("dv_global_px"),
-                "dense_wls_used": dense_ctx.get("used_wls"),
-                "dense_valid_ratio": dense_ctx.get("valid_ratio"),
-                "t_stereo_m": round(t_final, 4),
+                "dense_wls_used": dense_ctx.get("used_wls") if dense_ctx else False,
+                "dense_valid_ratio": dense_ctx.get("valid_ratio") if dense_ctx else None,
+                "t_stereo_m": round(float(st_res["t_m"]), 4) if (st_res and st_res.get("t_m") is not None) else None,
+                "t_lidar_m": round(float(lidar_res["t_m"]), 4) if (lidar_res and lidar_res.get("t_m") is not None) else None,
+                "lidar_inliers": lidar_res.get("inliers") if lidar_res else 0,
+                "lidar_spread_m": lidar_res.get("spread_m") if lidar_res else None,
+                "lidar_frames_used": lidar_ctx.get("frames_used", 0),
+                "lidar_source": lidar_ctx.get("source"),
+                "stereo_lidar_diff_m": fused.get("stereo_lidar_diff_m"),
+                "t_plane_m": round(float(plane_hit["t_m"]), 4) if (plane_hit and plane_hit.get("ok")) else None,
+                "shelf_plane": shelf_plane if (shelf_plane and shelf_plane.get("ok")) else None,
                 "t_rgbd_diagnostic_m": round(t_rgbd_diag, 4) if t_rgbd_diag is not None else None,
                 "occluded_by_arm_near_ray": occ_arm,
                 "stereo_baseline_m": baseline_m,
@@ -1573,6 +1766,8 @@ if __name__ == "__main__":
     ap.add_argument("--pixel", nargs=2, type=int, default=None, help="Direct pixel (u v) override")
     ap.add_argument("--norm1000-point", nargs=2, type=float, default=None, help="Upright 0..1000 [u v] from main LLM")
     ap.add_argument("--norm1000-bbox", nargs=4, type=float, default=None, help="Upright 0..1000 [x1 y1 x2 y2] from main LLM")
+    ap.add_argument("--disable-neural-stereo", action="store_true", help="Disable TensorRT neural stereo (force SGBM fallback)")
+    ap.add_argument("--disable-lidar-fusion", action="store_true", help="Disable Plan B chest E1R multi-frame LiDAR fusion")
     args = ap.parse_args()
     try:
         cfg = load_yaml_config(args.config)
@@ -1587,6 +1782,8 @@ if __name__ == "__main__":
                     norm1000_point=tuple(args.norm1000_point) if args.norm1000_point else None,
                     norm1000_bbox=tuple(args.norm1000_bbox) if args.norm1000_bbox else None,
                     camera=args.camera,
+                    enable_neural_stereo=not args.disable_neural_stereo,
+                    enable_lidar_fusion=not args.disable_lidar_fusion,
                 ),
                 ensure_ascii=False,
             )

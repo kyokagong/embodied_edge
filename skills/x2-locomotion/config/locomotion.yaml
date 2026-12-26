@@ -4,9 +4,12 @@ control_core:
 
 defaults:
   vx_m_s: 0.25
-  vy_m_s: 0.25
-  wz_rad_s: 0.30
+  vy_m_s: 0.50
+  wz_rad_s: 0.78
   ttl_ms: 300
-  renew_interval_s: 0.12
+  renew_interval_s: 0.05
   max_duration_s: 8.0
-  min_front_obstacle_m: 0.35
+  min_front_obstacle_m: 0.54
+  min_floor_obstacle_m: 0.54
+  slow_zone_m: 0.74
+  slow_max_vx_m_s: 0.22

@@ -6,6 +6,8 @@
  const fmt=(v,d=3)=>finite(v)?v.toFixed(d):'—';
  let state=null,identity=null,received=0,baseAge=null,ui=null;
  let x2Ui=null,x2Media=null,x2Bound=false,x2ArmBuilt=false,x2ReqSeq=1,x2Latest=null,x2GroupFilter='all',x2LastStopState=null;
+let x2NavBound=false,x2NavTimer=null,x2NavMaps=[],x2NavSelectedMap=null,x2NavObjects=[],x2NavImg=null,x2NavImgMapId=null,x2NavLatestTel=null,x2PrevExploreActive=false,x2PrevActiveMapId=null;
+let x2LatestPerception=null,x2OverlayEnabled=true,x2LastBev=null;
  const clock=()=>root.performance.now();
  function quality(age,elapsed,ttl=500){return finite(age)&&age>=0&&finite(elapsed)&&elapsed>=0&&age+elapsed<=ttl;}
 
@@ -141,6 +143,7 @@
  }
  function drawX2Lidar(bev){
   const d=root.document,canvas=d.getElementById('x2-lidar-canvas');if(!canvas||!bev)return;
+  x2LastBev=bev;
   const ctx=canvas.getContext?.('2d');if(!ctx)return;
   const w=canvas.width,h=canvas.height;
   ctx.fillStyle='#04080d';ctx.fillRect(0,0,w,h);
@@ -148,6 +151,9 @@
   ctx.strokeStyle='#182b3f';ctx.lineWidth=1;
   for(const r of [1,2,3,4,5]){ctx.beginPath();ctx.arc(cx,cy,r*scale,0,Math.PI*2);ctx.stroke();ctx.fillStyle='#5c7c96';ctx.font='10px monospace';ctx.fillText(r+'m',cx+3,cy-r*scale+11);}
   ctx.strokeStyle='#223b52';ctx.beginPath();ctx.moveTo(cx,0);ctx.lineTo(cx,h);ctx.moveTo(0,cy);ctx.lineTo(w,cy);ctx.stroke();
+  // Draw ±0.36 m × 0.72 m body safety corridor shield ahead of robot
+  ctx.strokeStyle='rgba(251,146,60,0.40)';ctx.lineWidth=1;
+  ctx.strokeRect(cx-0.36*scale,cy-0.72*scale,0.72*scale,0.72*scale);
   ctx.fillStyle='#3ce7d2';ctx.beginPath();ctx.moveTo(cx,cy-10);ctx.lineTo(cx-6,cy+7);ctx.lineTo(cx+6,cy+7);ctx.closePath();ctx.fill();
   const pts=Array.isArray(bev.points_mm)?bev.points_mm:[];
   for(let i=0;i+1<pts.length;i+=2){
@@ -157,12 +163,54 @@
    ctx.fillStyle=dist<0.8?'#ff5268':dist<2.0?'#f5c156':'#3ce7d2';
    ctx.fillRect(px-1,py-1,2.2,2.2);
   }
+  // Overlay downward RGB-D low floor obstacle points (magenta/orange) so operator can verify ground obstacles
+  const lowPts=Array.isArray(bev.low_points_mm)?bev.low_points_mm:[];
+  for(let i=0;i+1<lowPts.length;i+=2){
+   const xm=lowPts[i]/1000,ym=lowPts[i+1]/1000,px=cx-ym*scale,py=cy-xm*scale;
+   if(px<0||px>=w||py<0||py>=h)continue;
+   const inCorr=Math.abs(ym)<=0.36&&xm<0.72;
+   ctx.fillStyle=inCorr?'#ff5268':'#e879f9';
+   ctx.fillRect(px-1.6,py-1.6,3.2,3.2);
+  }
+  // Overlay visual-runner 3D projected objects onto LiDAR BEV when enabled
+  if(x2OverlayEnabled&&x2LatestPerception&&Array.isArray(x2LatestPerception.objects)){
+   for(const obj of x2LatestPerception.objects){
+    const bp=obj.base_pose;if(!bp||!finite(bp.x_m)||!finite(bp.y_m))continue;
+    const px=cx-bp.y_m*scale,py=cy-bp.x_m*scale;
+    if(px<6||px>w-6||py<6||py>h-6)continue;
+    const isLidar=obj.source==='lidar_ray_cone';
+    const col=isLidar?'#22c55e':'#f59e0b';
+    ctx.save();ctx.translate(px,py);
+    ctx.fillStyle=col;ctx.beginPath();ctx.moveTo(0,-6);ctx.lineTo(6,0);ctx.lineTo(0,6);ctx.lineTo(-6,0);ctx.closePath();ctx.fill();
+    ctx.strokeStyle='#04080d';ctx.lineWidth=1.2;ctx.stroke();
+    const lbl=`${obj.detection?.label||'obj'} ${fmt(obj.depth_m,1)}m`;
+    ctx.font='bold 10px sans-serif';
+    const tw=ctx.measureText(lbl).width+6;
+    ctx.fillStyle='rgba(4,8,13,0.82)';ctx.fillRect(8,-8,tw,14);
+    ctx.fillStyle=col;ctx.fillText(lbl,11,2);
+    ctx.restore();
+   }
+  }
   const n=bev.nearest_m||{};
   for(const [id,val] of [['x2-lid-front',n.front],['x2-lid-rear',n.rear],['x2-lid-left',n.left],['x2-lid-right',n.right]]){
    const el=d.getElementById(id);if(el)el.textContent=val!=null?val.toFixed(2)+' m':'— m';
   }
+  const flEl=d.getElementById('x2-lid-floor');
+  const fl=bev.floor_nearest_m||{};
+  if(flEl){
+   if(fl.dropoff){flEl.textContent='⚠ 落差!';flEl.style.color='#f87171';}
+   else{
+    const fd=fl.corridor_front??fl.front;
+    flEl.textContent=fd!=null?fd.toFixed(2)+' m':(fl.stale?'离线':'安全');
+    flEl.style.color=fd!=null?(fd<0.45?'#f87171':fd<0.72?'#fbbf24':'#e879f9'):'#86efac';
+   }
+  }
   const meta=d.getElementById('x2-meta-lidar');
-  if(meta){meta.textContent=`${fmt(bev.fps,1)} FPS · ${bev.age_ms??'—'}ms · ${bev.bev_points??0} 点${bev.stale?' · STALE':''}`;meta.className=bev.stale?'x2-cam-meta stale':'x2-cam-meta';}
+  if(meta){
+   const lowCnt=bev.low_points_count??(lowPts.length/2);
+   meta.textContent=`${fmt(bev.fps,1)} FPS · ${bev.age_ms??'—'}ms · ${bev.bev_points??0} 点 · 脚下低障=${lowCnt}${fl.dropoff?' · ⚠落差':''}${bev.stale?' · STALE':''}`;
+   meta.className=bev.stale?'x2-cam-meta stale':'x2-cam-meta';
+  }
  }
  function connectX2Media(){
   const d=root.document;
@@ -259,6 +307,7 @@
     if(zTitle)zTitle.textContent=X2_STREAM_LABELS[sid]||sid;
     if(zImg){zImg.dataset.stream=sid;zImg.src=img.src||`/v1/x2/vision/${sid}/frame.jpg`;}
     if(modal)modal.hidden=false;
+    root.requestAnimationFrame?.(()=>renderX2PerceptionOverlays());
    });
   }
   const closeZoom=()=>{if(modal)modal.hidden=true;if(zImg){delete zImg.dataset.stream;zImg.removeAttribute('src');}};
@@ -276,6 +325,427 @@
    }
   }).catch(()=>{});
   connectX2Media();
+  bindX2NavControls();
+ }
+
+ function x2NavSetStatus(textStr,isErr){
+  const el=root.document.getElementById('x2-nav-op-status');
+  if(!el)return;
+  el.textContent=textStr;
+  el.style.color=isErr?'#f87171':'#86efac';
+ }
+
+ async function x2NavPost(url,body,label){
+  try{
+   const r=await root.fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+   const v=await r.json().catch(()=>({}));
+   if(r.ok&&v.ok!==false){x2NavSetStatus(`✓ ${label} 已受理`,false);return v;}
+   x2NavSetStatus(`✗ ${label} 失败 (${r.status}): ${v.error||'unknown'}`,true);
+   return null;
+  }catch(e){x2NavSetStatus(`✗ ${label} 通信失败: ${e}`,true);return null;}
+ }
+
+ function drawX2NavCanvas(){
+  const d=root.document,cv=d.getElementById('x2-nav-map-canvas');
+  if(!cv)return;
+  const ctx=cv.getContext('2d');if(!ctx)return;
+  const W=cv.width,H=cv.height;
+  ctx.fillStyle='#0f172a';ctx.fillRect(0,0,W,H);
+  const slam=x2NavLatestTel?.slam;
+  const ex=x2NavLatestTel?.explore;
+  // During active autonomous exploration, render the live incremental ExploreGrid instead of a stale saved PNG!
+  if(ex?.active&&ex.live_grid&&ex.live_grid.width>0&&ex.live_grid.height>0&&ex.live_grid.cells_b64){
+   const g=ex.live_grid;
+   const gw=g.width,gh=g.height;
+   const [xMin,xMax,yMin,yMax]=Array.isArray(g.bounds_m)&&g.bounds_m.length===4?g.bounds_m:[-5,5,-5,5];
+   const spanX=Math.max(0.1,xMax-xMin),spanY=Math.max(0.1,yMax-yMin);
+   const toLive=(wx,wy)=>[(wx-xMin)/spanX*W,(1-(wy-yMin)/spanY)*H];
+   try{
+    const raw=root.atob(g.cells_b64);
+    const cw=W/gw,ch=H/gh;
+    const cellW=Math.max(1,Math.ceil(cw)),cellH=Math.max(1,Math.ceil(ch));
+    const total=gw*gh;
+    for(let idx=0;idx<total;idx++){
+     const byteIdx=idx>>2;
+     if(byteIdx>=raw.length)break;
+     const val=(raw.charCodeAt(byteIdx)>>((idx&3)*2))&3;
+     if(val===0)continue;
+     const gx=idx%gw,gy=(idx/gw)|0;
+     ctx.fillStyle=val===2?'#f43f5e':(val===3?'#bae6fd':'#cbd5e1');
+     ctx.fillRect(gx*cw,H-(gy+1)*ch,cellW,cellH);
+    }
+   }catch(_){}
+   // Origin crosshair
+   const org=toLive(0,0);
+   ctx.strokeStyle='rgba(148,163,184,0.45)';ctx.lineWidth=1;
+   ctx.beginPath();ctx.moveTo(org[0]-8,org[1]);ctx.lineTo(org[0]+8,org[1]);ctx.moveTo(org[0],org[1]-8);ctx.lineTo(org[0],org[1]+8);ctx.stroke();
+   // Candidate frontiers
+   if(Array.isArray(g.frontiers_xy)){
+    ctx.fillStyle='#38bdf8';
+    for(const f of g.frontiers_xy){
+     const pt=toLive(f[0],f[1]);
+     ctx.beginPath();ctx.arc(pt[0],pt[1],3.5,0,Math.PI*2);ctx.fill();
+    }
+   }
+   // Planned A* path
+   if(Array.isArray(g.path_xy)&&g.path_xy.length>=2){
+    ctx.strokeStyle='#22c55e';ctx.lineWidth=2.2;ctx.beginPath();
+    g.path_xy.forEach((p,i)=>{const pt=toLive(p[0],p[1]);if(i===0)ctx.moveTo(pt[0],pt[1]);else ctx.lineTo(pt[0],pt[1]);});
+    ctx.stroke();
+   }
+   // Active target ring
+   if(Array.isArray(g.target_xy)&&g.target_xy.length===2){
+    const pt=toLive(g.target_xy[0],g.target_xy[1]);
+    ctx.strokeStyle='#f59e0b';ctx.lineWidth=2.5;ctx.beginPath();ctx.arc(pt[0],pt[1],6.5,0,Math.PI*2);ctx.stroke();
+   }
+   // Live robot pose during mapping
+   const pose=slam?.mapping_pose||slam?.pose_map;
+   if(pose){
+    const pt=toLive(pose.x_m,pose.y_m);
+    const ang=-(pose.yaw_rad||0);
+    ctx.save();ctx.translate(pt[0],pt[1]);ctx.rotate(ang);
+    ctx.fillStyle='#22d3ee';ctx.beginPath();ctx.moveTo(10,0);ctx.lineTo(-7,-6);ctx.lineTo(-4,0);ctx.lineTo(-7,6);ctx.closePath();ctx.fill();
+    ctx.restore();
+   }
+   // Top-left live grid badge
+   ctx.fillStyle='rgba(15,23,42,0.82)';ctx.fillRect(8,8,Math.min(W-16,320),24);
+   ctx.fillStyle='#38bdf8';ctx.font='12px sans-serif';
+   ctx.fillText(`实时建图栅格 · ${ex.map_name||''} · 自由=${ex.explored_free_cells} · 前沿=${ex.frontier_count}`,14,24);
+   return;
+  }
+  const m=x2NavSelectedMap;
+  if(!m){ctx.fillStyle='#94a3b8';ctx.font='14px sans-serif';ctx.fillText('暂无已加载地图',16,28);return;}
+  if(x2NavImg&&x2NavImg.complete&&x2NavImg.naturalWidth>0){
+   ctx.imageSmoothingEnabled=false;
+   ctx.drawImage(x2NavImg,0,0,W,H);
+  }
+  const tf=m.transform;
+  const toCanvas=(wx,wy)=>{
+   if(!tf||!tf.width||!tf.height)return null;
+   const u=tf.origin_u+wx*tf.pixels_per_meter;
+   const v=tf.origin_v-wy*tf.pixels_per_meter;
+   return [u/tf.width*W,v/tf.height*H];
+  };
+  // Draw semantic objects
+  for(const obj of x2NavObjects){
+   const pt=toCanvas(obj.pos_map?.x_m||0,obj.pos_map?.y_m||0);
+   if(!pt)continue;
+   ctx.fillStyle='#f59e0b';ctx.beginPath();ctx.arc(pt[0],pt[1],5,0,Math.PI*2);ctx.fill();
+   ctx.strokeStyle='#0f172a';ctx.lineWidth=1.5;ctx.stroke();
+   ctx.fillStyle='#fef3c7';ctx.font='11px sans-serif';ctx.fillText(obj.label||obj.object_id,pt[0]+7,pt[1]+4);
+  }
+  // Draw robot live pose
+  const pose=slam?.pose_map||slam?.mapping_pose;
+  if(pose){
+   const pt=toCanvas(pose.x_m,pose.y_m);
+   if(pt){
+    const ang=-(pose.yaw_rad||0);
+    ctx.save();ctx.translate(pt[0],pt[1]);ctx.rotate(ang);
+    ctx.fillStyle='#22d3ee';ctx.beginPath();ctx.moveTo(10,0);ctx.lineTo(-7,-6);ctx.lineTo(-4,0);ctx.lineTo(-7,6);ctx.closePath();ctx.fill();
+    ctx.restore();
+   }
+  }
+ }
+
+ async function refreshX2NavObjects(){
+  const d=root.document,tbody=d.getElementById('x2-nav-obj-tbody');
+  if(!x2NavSelectedMap||!tbody)return;
+  const q=(d.getElementById('x2-nav-obj-query')?.value||'').trim();
+  const url=`/v1/x2/maps/${x2NavSelectedMap.map_id}/objects`+(q?`?query=${encodeURIComponent(q)}`:'');
+  try{
+   const r=await root.fetch(url,{cache:'no-store'});
+   if(!r.ok)return;
+   const data=await r.json();
+   x2NavObjects=Array.isArray(data.objects)?data.objects:[];
+   tbody.replaceChildren();
+   if(!x2NavObjects.length){
+    const tr=d.createElement('tr');const td=d.createElement('td');td.colSpan=4;td.textContent='当前地图暂无语义物体记录';tr.append(td);tbody.append(tr);
+   }else{
+    for(const obj of x2NavObjects){
+     const tr=d.createElement('tr');
+     const c1=d.createElement('td');c1.textContent=`${obj.label} (${obj.category||'obj'})`;
+     const c2=d.createElement('td');c2.textContent=`(${fmt(obj.pos_map?.x_m,2)}, ${fmt(obj.pos_map?.y_m,2)}, ${fmt(obj.pos_map?.z_m,2)})`;
+     const c3=d.createElement('td');c3.textContent=`${Math.round((obj.confidence||0)*100)}% · ${obj.obs_count||1}次${obj.reprojected?' · 已重投影':''}`;
+     const c4=d.createElement('td');
+     const btn=d.createElement('button');btn.type='button';btn.className='secondary';btn.textContent='导航前往';
+     btn.addEventListener('click',()=>void x2NavPost('/v1/skills/navigate/object',{request_id:x2ReqId('navobj'),map_id:x2NavSelectedMap.map_id,object_id:obj.object_id},`导航至 ${obj.label}`));
+     c4.append(btn);tr.append(c1,c2,c3,c4);tbody.append(tr);
+    }
+   }
+   drawX2NavCanvas();
+  }catch(_){}
+ }
+
+ async function refreshX2NavMaps(preferredMapId){
+  const d=root.document,sel=d.getElementById('x2-nav-map-select');if(!sel)return;
+  try{
+   const r=await root.fetch('/v1/x2/maps',{cache:'no-store'});if(!r.ok)return;
+   const data=await r.json();
+   x2NavMaps=Array.isArray(data.maps)?data.maps:[];
+   const prevId=preferredMapId!=null?preferredMapId:x2NavSelectedMap?.map_id;
+   sel.replaceChildren();
+   if(!x2NavMaps.length){
+    const opt=d.createElement('option');opt.value='';opt.textContent='暂无本地地图';sel.append(opt);
+    x2NavSelectedMap=null;drawX2NavCanvas();return;
+   }
+   for(const m of x2NavMaps){
+    const opt=d.createElement('option');opt.value=String(m.map_id);
+    opt.textContent=`${m.map_name||m.map_id} (#${m.map_id})${m.is_localized_map?' [已定位]':''}${m.object_count?` · ${m.object_count}物体`:''}`;
+    sel.append(opt);
+   }
+   const pick=x2NavMaps.find(m=>m.map_id===prevId)||x2NavMaps.find(m=>m.is_localized_map)||x2NavMaps[0];
+   sel.value=String(pick.map_id);
+   selectX2NavMap(pick);
+  }catch(_){}
+ }
+
+ function selectX2NavMap(m){
+  x2NavSelectedMap=m;
+  if(!m)return;
+  if(x2NavImgMapId!==m.map_id){
+   x2NavImgMapId=m.map_id;
+   const img=new root.Image();
+   img.onload=()=>drawX2NavCanvas();
+   img.src=m.image_url+`?t=${Date.now()}`;
+   x2NavImg=img;
+  }
+  void refreshX2NavObjects();
+  drawX2NavCanvas();
+ }
+
+ async function pollX2NavTelemetry(){
+  const d=root.document;
+  try{
+   const r=await root.fetch('/v1/x2/telemetry',{cache:'no-store'});if(!r.ok)return;
+   const t=await r.json();x2NavLatestTel=t;
+   const setChip=(id,txt,cls)=>{const el=d.getElementById(id);if(!el)return;el.textContent=txt;el.className='agent-chip'+(cls?' '+cls:'');};
+   const ns=t.navi_service,vs=t.visual_service,ys=t.yolo_service,sl=t.slam,nv=t.nav,ex=t.explore;
+   setChip('x2-badge-navi',ns?.connected?`Navi: ${ns.state||'idle'}`:'Navi: 离线',ns?.connected?'ok':'warn');
+   setChip('x2-badge-visual',vs?.connected?`Visual: ${vs.engine_loaded?'TRT就绪':'待机'}`:'Visual: 离线',vs?.connected?'ok':'warn');
+   setChip('x2-badge-yolo',ys?.connected?`YOLO: ${ys.backend||'vlm'}`:'YOLO: 离线',ys?.connected?'ok':'warn');
+   setChip('x2-badge-slam',`SLAM: ${sl?.slam_state_label||'UNKNOWN'}${sl?.loc_map_id?' #'+sl.loc_map_id:''}`,sl?.slam_state===3?'ok':'');
+   setChip('x2-badge-pnc',`PNC: ${nv?.pnc_status_label||'IDLE'}`,nv?.pnc_task_status===1?'ok':'');
+   setChip('x2-badge-owner',`Owner: ${t.runtime?.motion_owner||'none'}`,t.runtime?.motion_owner&&t.runtime.motion_owner!=='none'?'warn':'');
+   const pr=d.getElementById('x2-nav-pose-readout');
+   const p=sl?.pose_map||sl?.mapping_pose;
+   if(pr){
+    const modeTxt=d.getElementById('x2-nav-click-mode')?.value==='relocalize'?'像素重定位':'导航目标点';
+    pr.textContent=p?`位姿 (map): x=${fmt(p.x_m,2)}m y=${fmt(p.y_m,2)}m yaw=${fmt(p.yaw_rad,2)}rad · 点击模式: ${modeTxt}`:`位姿: 未定位 · 点击模式: ${modeTxt}`;
+   }
+   const ep=d.getElementById('x2-nav-explore-progress');
+   if(ep){
+    ep.textContent=ex?.active?`自主探索中 (${ex.map_name||'—'} · ${ex.phase}): 自由栅格=${ex.explored_free_cells} · 前沿=${ex.frontier_count} · 视觉未覆=${ex.visual_unseen_count} · 站点=${ex.visited_stations} · 物体=${ex.detected_objects} · ${fmt(ex.elapsed_s,0)}s · ${ex.last_event||''}`:(ex?.resumable?`自主探索已暂停 (${ex.map_name||'—'}) · 已保留任务检查点，可选择任意任务恢复`:'自主探索: 空闲');
+   }
+   const nowActive=Boolean(ex?.active);
+   const activeMapId=ns?.active_map_id??null;
+   const exploreJustFinished=x2PrevExploreActive&&!nowActive;
+   const activeMapChanged=activeMapId!=null&&activeMapId!==x2PrevActiveMapId;
+   x2PrevExploreActive=nowActive;
+   if(activeMapId!=null)x2PrevActiveMapId=activeMapId;
+   if(exploreJustFinished||activeMapChanged){
+    void refreshX2NavMaps(activeMapId);
+   }
+   renderX2ExploreTasks(ex);
+   x2LatestPerception=t.latest_perception||null;
+   renderX2PerceptionOverlays();
+   drawX2NavCanvas();
+  }catch(_){}
+ }
+
+ function x2TaskStatusLabel(st){
+  return ({pending:'待执行',running:'进行中',paused:'已暂停',completed:'已完成',failed:'失败',skipped:'已跳过'})[st]||st||'—';
+ }
+
+ function renderX2ExploreTasks(ex){
+  const d=root.document;
+  const listEl=d.getElementById('x2-explore-task-list');
+  const resumeBtn=d.getElementById('x2-nav-explore-resume');
+  if(resumeBtn)resumeBtn.disabled=!(ex&&ex.resumable&&!ex.active);
+  const chip=d.getElementById('x2-task-phase-chip');
+  if(chip){
+   chip.textContent=ex?.active?`执行中 · ${ex.phase}`:(ex?.resumable?'可恢复检查点':'空闲');
+   chip.className='agent-chip'+(ex?.active?' ok':(ex?.resumable?' warn':''));
+  }
+  const tasks=Array.isArray(ex?.tasks)?ex.tasks:[];
+  const cur=tasks.find(x=>x.id===ex?.current_task_id)||tasks.find(x=>x.status==='running');
+  const setT=(id,v)=>{const el=d.getElementById(id);if(el)el.textContent=v;};
+  setT('x2-task-cur-title',cur?cur.title:(ex?.resumable?`已暂停（地图: ${ex.map_name||'—'}）`:'暂无运行中的探索任务'));
+  setT('x2-task-cur-goal',ex?.current_goal||cur?.goal||'—');
+  setT('x2-task-cur-doing',ex?.current_action||cur?.doing||ex?.last_event||'—');
+  if(!listEl)return;
+  if(!tasks.length){
+   listEl.replaceChildren();
+   const empty=d.createElement('div');empty.className='x2-task-empty';
+   empty.textContent='启动自主探索后将列出 360° 环视、前沿探索、回原点闭环与保存重投影各阶段任务；中断后可点任意任务恢复继续。';
+   listEl.append(empty);
+   return;
+  }
+  const prevScroll=listEl.scrollTop;
+  listEl.replaceChildren();
+  for(const tk of tasks){
+   const st=tk.status||'pending';
+   const card=d.createElement('div');card.className=`x2-task-item st-${st}`;
+   const r1=d.createElement('div');r1.className='x2-task-row1';
+   const title=d.createElement('span');title.className='x2-task-title';title.textContent=tk.title||tk.id;
+   const meta=d.createElement('div');meta.className='x2-task-meta';
+   const badge=d.createElement('span');badge.className=`x2-task-badge st-${st}`;
+   badge.textContent=`${x2TaskStatusLabel(st)}${tk.progress_pct?` ${tk.progress_pct}%`:''}`;
+   meta.append(badge);
+   if(ex?.resumable){
+    const rbtn=d.createElement('button');rbtn.type='button';rbtn.className='secondary x2-task-resume-btn';
+    rbtn.textContent=ex.active&&tk.id===ex.current_task_id?'重试':'从此恢复';
+    rbtn.title=`从任务「${tk.title}」恢复继续自主探索`;
+    rbtn.addEventListener('click',()=>void x2NavPost('/v1/x2/slam/explore/resume',{request_id:x2ReqId('res'),from_task_id:tk.id},`从「${tk.title}」恢复探索`));
+    meta.append(rbtn);
+   }
+   r1.append(title,meta);
+   const det=d.createElement('div');det.className='x2-task-detail';
+   det.textContent=`目标: ${tk.goal||'—'} ｜ 动作: ${tk.doing||'—'}`;
+   card.append(r1,det);
+   listEl.append(card);
+  }
+  listEl.scrollTop=prevScroll;
+ }
+
+ function drawPerceptionBoxesOnCanvas(canvas,perc,detailed){
+  if(!canvas)return;
+  const rect=canvas.getBoundingClientRect();
+  const cw=Math.max(1,Math.round(rect.width||canvas.width||384));
+  const ch=Math.max(1,Math.round(rect.height||canvas.height||288));
+  if(canvas.width!==cw||canvas.height!==ch){canvas.width=cw;canvas.height=ch;}
+  const ctx=canvas.getContext?.('2d');if(!ctx)return;
+  ctx.clearRect(0,0,cw,ch);
+  if(!x2OverlayEnabled||!perc||!Array.isArray(perc.objects)||!perc.objects.length)return;
+  const imgW=perc.image_width||640,imgH=perc.image_height||480;
+  for(const obj of perc.objects){
+   const det=obj.detection;if(!det||!Array.isArray(det.bbox_xyxy)||det.bbox_xyxy.length!==4)continue;
+   const [rx1,ry1,rx2,ry2]=det.bbox_xyxy;
+   const x1=det.normalized?(rx1/1000*cw):(rx1/imgW*cw);
+   const y1=det.normalized?(ry1/1000*ch):(ry1/imgH*ch);
+   const x2=det.normalized?(rx2/1000*cw):(rx2/imgW*cw);
+   const y2=det.normalized?(ry2/1000*ch):(ry2/imgH*ch);
+   const bw=Math.max(4,x2-x1),bh=Math.max(4,y2-y1);
+   const isLidar=obj.source==='lidar_ray_cone';
+   const col=isLidar?'#22c55e':'#f59e0b';
+   ctx.strokeStyle=col;ctx.lineWidth=detailed?2.2:1.6;
+   ctx.strokeRect(x1,y1,bw,bh);
+   const bp=obj.base_pose||{};
+   const tag=detailed
+    ?`${det.label} ${Math.round((det.score||0)*100)}% · ${fmt(obj.depth_m,2)}m [${isLidar?'LiDAR':'Est'}] (${fmt(bp.x_m,2)},${fmt(bp.y_m,2)},${fmt(bp.z_m,2)})`
+    :`${det.label} ${fmt(obj.depth_m,1)}m${isLidar?'✓':''}`;
+   ctx.font=detailed?'bold 12px sans-serif':'bold 10px sans-serif';
+   const tw=ctx.measureText(tag).width+6,th=detailed?17:14;
+   const ly=Math.max(0,y1-th);
+   ctx.fillStyle='rgba(4,8,13,0.82)';ctx.fillRect(x1,ly,Math.min(tw,cw-x1),th);
+   ctx.fillStyle=col;ctx.fillText(tag,x1+3,ly+th-4);
+  }
+ }
+
+ function renderX2PerceptionOverlays(){
+  const d=root.document,perc=x2LatestPerception;
+  const chip=d.getElementById('x2-yolo-overlay-chip');
+  if(chip){
+   if(!perc){chip.textContent='YOLO+3D: 待命';chip.className='agent-chip';}
+   else if(perc.error){chip.textContent=`YOLO+3D 异常: ${perc.error}`;chip.className='agent-chip warn';}
+   else{
+    const lidarCnt=(perc.objects||[]).filter(o=>o.source==='lidar_ray_cone').length;
+    chip.textContent=`YOLO: ${(perc.objects||[]).length}物体 (${Math.round(perc.yolo_infer_ms||0)}ms) · Visual 3D: ${lidarCnt} LiDAR (${fmt(perc.visual_infer_ms,1)}ms)`;
+    chip.className='agent-chip ok';
+   }
+  }
+  const fcCanvas=d.getElementById('x2-yolo-overlay-front_center');
+  drawPerceptionBoxesOnCanvas(fcCanvas,perc&&perc.camera_id==='front_center'?perc:null,false);
+  const zoomModal=d.getElementById('x2-zoom-modal'),zImg=d.getElementById('x2-zoom-img'),zCv=d.getElementById('x2-zoom-overlay');
+  if(zoomModal&&!zoomModal.hidden&&zCv){
+   const match=perc&&zImg&&zImg.dataset.stream===perc.camera_id?perc:null;
+   drawPerceptionBoxesOnCanvas(zCv,match,true);
+  }
+  if(x2LastBev)drawX2Lidar(x2LastBev);
+ }
+
+ function bindX2NavControls(){
+  if(x2NavBound)return;
+  x2NavBound=true;
+  const d=root.document;
+  d.getElementById('x2-nav-refresh-maps')?.addEventListener('click',()=>void refreshX2NavMaps());
+  d.getElementById('x2-nav-delete-map')?.addEventListener('click',async()=>{
+   const m=x2NavSelectedMap;
+   if(!m)return x2NavSetStatus('请先选择要删除的地图',true);
+   const msg=`确定永久删除地图「${m.map_name||m.map_id} (#${m.map_id})」及其 3D 语义物体记录吗？此操作不可撤销。`;
+   if(typeof root.confirm==='function'&&!root.confirm(msg))return;
+   const btn=d.getElementById('x2-nav-delete-map');
+   if(btn)btn.disabled=true;
+   try{
+    const r=await root.fetch(`/v1/x2/maps/${encodeURIComponent(m.map_id)}`,{method:'DELETE'});
+    const v=await r.json().catch(()=>({}));
+    if(r.ok&&v.ok!==false){
+     x2NavSetStatus(`✓ 已删除地图 ${m.map_name||m.map_id} (#${m.map_id})`,false);
+     x2NavSelectedMap=null;x2NavImgMapId=null;x2NavImg=null;x2NavObjects=[];
+     await refreshX2NavMaps();
+     if(!x2NavSelectedMap){
+      const tbody=d.getElementById('x2-nav-obj-tbody');
+      if(tbody)tbody.replaceChildren();
+      drawX2NavCanvas();
+     }
+    }else{
+     const err=v.error||'unknown';
+     const hint=err==='mapping_or_explore_active_stop_first'?'建图或自主探索运行中，请先停止再删除':(err==='map_currently_localized_cannot_delete'?'该地图正在定位中，请先退出定位或切换地图':err);
+     x2NavSetStatus(`✗ 删除地图失败 (${r.status}): ${hint}`,true);
+    }
+   }catch(e){x2NavSetStatus(`✗ 删除地图通信失败: ${e}`,true);}
+   finally{if(btn)btn.disabled=false;}
+  });
+  d.getElementById('x2-nav-obj-refresh')?.addEventListener('click',()=>void refreshX2NavObjects());
+  d.getElementById('x2-nav-map-select')?.addEventListener('change',e=>{
+   const id=Number(e.target.value);const m=x2NavMaps.find(x=>x.map_id===id);if(m)selectX2NavMap(m);
+  });
+  d.getElementById('x2-nav-reloc-origin')?.addEventListener('click',()=>{
+   if(!x2NavSelectedMap)return x2NavSetStatus('请先选择地图',true);
+   void x2NavPost('/v1/x2/slam/relocalize',{request_id:x2ReqId('reloc'),map_id:x2NavSelectedMap.map_id,use_origin:true},'原点重定位');
+  });
+  d.getElementById('x2-nav-map-start')?.addEventListener('click',()=>void x2NavPost('/v1/x2/slam/mapping/start',{request_id:x2ReqId('map')},'手动开始建图'));
+  d.getElementById('x2-nav-map-stop')?.addEventListener('click',()=>{
+   const name=(d.getElementById('x2-nav-map-name')?.value||'room_map_1').trim();
+   void x2NavPost('/v1/x2/slam/mapping/stop',{request_id:x2ReqId('map'),map_name:name},`保存地图 ${name}`).then(()=>refreshX2NavMaps());
+  });
+  d.getElementById('x2-nav-explore-start')?.addEventListener('click',()=>{
+   const name=(d.getElementById('x2-nav-map-name')?.value||'room_map_1').trim();
+   const half=Math.max(2,Math.min(15,Number(d.getElementById('x2-nav-fence-half')?.value||5)));
+   const dur=Math.max(60,Math.min(1800,Number(d.getElementById('x2-nav-max-dur')?.value||600)));
+   void x2NavPost('/v1/x2/slam/explore/start',{request_id:x2ReqId('exp'),map_name:name,fence_bounds_m:[-half,half,-half,half],max_duration_s:dur,min_battery_pct:25,enable_object_mapping:true},`启动自主探索 ${name}`);
+  });
+  d.getElementById('x2-nav-explore-stop-save')?.addEventListener('click',()=>void x2NavPost('/v1/x2/slam/explore/stop',{save_map:true},'停止探索并保存').then(()=>refreshX2NavMaps()));
+  d.getElementById('x2-nav-explore-abort')?.addEventListener('click',()=>void x2NavPost('/v1/x2/slam/explore/stop',{save_map:false},'暂停/中止探索'));
+  d.getElementById('x2-nav-explore-resume')?.addEventListener('click',()=>void x2NavPost('/v1/x2/slam/explore/resume',{request_id:x2ReqId('res')},'从中断点恢复探索'));
+  d.getElementById('x2-yolo-overlay-toggle')?.addEventListener('change',e=>{
+   x2OverlayEnabled=Boolean(e.target.checked);
+   renderX2PerceptionOverlays();
+  });
+  d.getElementById('x2-btn-scan-once')?.addEventListener('click',async()=>{
+   const chip=d.getElementById('x2-yolo-overlay-chip');
+   if(chip){chip.textContent='YOLO+3D: 正在识图与投影…';chip.className='agent-chip warn';}
+   await x2NavPost('/v1/x2/perception/scan_once',{camera_id:'front_center'},'触发实时 YOLO+3D 识图');
+  });
+  d.getElementById('x2-nav-pause')?.addEventListener('click',()=>void x2NavPost('/v1/x2/nav/pause',{request_id:x2ReqId('np')},'暂停导航'));
+  d.getElementById('x2-nav-resume')?.addEventListener('click',()=>void x2NavPost('/v1/x2/nav/resume',{request_id:x2ReqId('nr')},'恢复导航'));
+  d.getElementById('x2-nav-stop')?.addEventListener('click',()=>void x2NavPost('/v1/x2/nav/stop',{request_id:x2ReqId('ns')},'停止导航'));
+  d.getElementById('x2-nav-map-canvas')?.addEventListener('click',e=>{
+   const m=x2NavSelectedMap;if(!m||!m.transform)return x2NavSetStatus('当前地图缺少 grid_map_info 坐标参数',true);
+   const rect=e.currentTarget.getBoundingClientRect();
+   const u=(e.clientX-rect.left)/rect.width*m.transform.width;
+   const v=(e.clientY-rect.top)/rect.height*m.transform.height;
+   const mode=d.getElementById('x2-nav-click-mode')?.value||'navigate';
+   if(mode==='relocalize'){
+    void x2NavPost('/v1/x2/slam/relocalize',{request_id:x2ReqId('reloc'),map_id:m.map_id,use_origin:false,pixel_pose:{u,v,yaw_rad:0}},`像素重定位 (${u.toFixed(0)},${v.toFixed(0)})`);
+   }else{
+    const x_m=(u-m.transform.origin_u)/m.transform.pixels_per_meter;
+    const y_m=-(v-m.transform.origin_v)/m.transform.pixels_per_meter;
+    void x2NavPost('/v1/skills/navigate',{request_id:x2ReqId('nav'),map_id:m.map_id,x_m,y_m,yaw_rad:0,radius_m:0.35,max_speed_m_s:0.5,pnc_mode:0},`导航至 (${x_m.toFixed(2)}, ${y_m.toFixed(2)})`);
+   }
+  });
+  void refreshX2NavMaps();
+  void pollX2NavTelemetry();
+  if(!x2NavTimer&&root.setInterval)x2NavTimer=root.setInterval(()=>void pollX2NavTelemetry(),1500);
  }
 
  function mountX2Telemetry(robot){
@@ -393,7 +863,9 @@
   }
   if(rt?.velocity){
    const vr=d.getElementById('x2-vel-readout'),v=rt.velocity;
-   if(vr)vr.textContent=`请求: (${fmt(v.requested?.[0],2)}, ${fmt(v.requested?.[1],2)}, ${fmt(v.requested?.[2],2)}) · 发布: (${fmt(v.published?.[0],2)}, ${fmt(v.published?.[1],2)}, ${fmt(v.published?.[2],2)}) · 速度: ${rt.published_velocity_count??0} · 上肢: ${rt.published_upper_body_count??0}`;
+   const mcSrc=rt?.mc?.input_source_name||'';
+   const stickyHint=!rt.preempted_by_external_source&&(mcSrc==='app_proxy'||mcSrc==='rc')?` · 上次源: ${mcSrc}(操作时自动接管)`:'';
+   if(vr)vr.textContent=`请求: (${fmt(v.requested?.[0],2)}, ${fmt(v.requested?.[1],2)}, ${fmt(v.requested?.[2],2)}) · 发布: (${fmt(v.published?.[0],2)}, ${fmt(v.published?.[1],2)}, ${fmt(v.published?.[2],2)}) · 速度: ${rt.published_velocity_count??0} · 上肢: ${rt.published_upper_body_count??0}${stickyHint}`;
   }
   if(Array.isArray(rt?.vision)){
    for(const v of rt.vision){

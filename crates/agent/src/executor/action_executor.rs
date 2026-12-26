@@ -861,7 +861,7 @@ impl ActionExecutor {
             "x2_locomotion_move" => {
                 let vx = args["vx_m_s"].as_f64().unwrap_or(0.0).clamp(-0.4, 0.4);
                 let vy = args["vy_m_s"].as_f64().unwrap_or(0.0).clamp(-0.6, 0.6);
-                let wz = args["wz_rad_s"].as_f64().unwrap_or(0.0).clamp(-0.5, 0.5);
+                let wz = args["wz_rad_s"].as_f64().unwrap_or(0.0).clamp(-0.90, 0.90);
                 let dur = args["duration_s"].as_f64().unwrap_or(1.0).clamp(0.2, 6.0);
                 let eff_dry = self.effective_dry_run(dry_run).await;
                 let mut cmd_args = vec![
@@ -908,6 +908,89 @@ impl ActionExecutor {
                     }),
                 );
                 Ok(out)
+            }
+
+            "x2_list_maps" => self.cc.list_maps().await,
+
+            "x2_query_map_objects" => {
+                let map_id = args["map_id"]
+                    .as_u64()
+                    .ok_or("map_id_required".to_string())?;
+                let query = args["query"].as_str();
+                self.cc.query_map_objects(map_id, query).await
+            }
+
+            "x2_navigate_to_pose" => {
+                let eff_dry = self.check_writable_or_dry_run(dry_run).await?;
+                let map_id = args["map_id"].as_u64().ok_or("map_id_required")?;
+                let x_m = args["x_m"].as_f64().ok_or("x_m_required")?;
+                let y_m = args["y_m"].as_f64().ok_or("y_m_required")?;
+                let yaw_rad = args["yaw_rad"].as_f64().unwrap_or(0.0);
+                let radius_m = args["radius_m"].as_f64().unwrap_or(0.35);
+                let max_speed_m_s = args["max_speed_m_s"].as_f64().unwrap_or(0.5);
+                let payload = json!({
+                    "request_id": format!("agent-nav-{call_id}"),
+                    "map_id": map_id,
+                    "x_m": x_m,
+                    "y_m": y_m,
+                    "yaw_rad": yaw_rad,
+                    "radius_m": radius_m,
+                    "max_speed_m_s": max_speed_m_s,
+                    "pnc_mode": 0
+                });
+                if eff_dry {
+                    return Ok(json!({ "ok": true, "dry_run": true, "planned_request": payload }));
+                }
+                self.cc.navigate_to_pose(&payload).await
+            }
+
+            "x2_navigate_to_object" => {
+                let eff_dry = self.check_writable_or_dry_run(dry_run).await?;
+                let map_id = args["map_id"].as_u64().ok_or("map_id_required")?;
+                let payload = json!({
+                    "request_id": format!("agent-navobj-{call_id}"),
+                    "map_id": map_id,
+                    "object_id": args.get("object_id").and_then(Value::as_str),
+                    "query": args.get("query").and_then(Value::as_str),
+                    "radius_m": args["radius_m"].as_f64().unwrap_or(0.35),
+                    "max_speed_m_s": args["max_speed_m_s"].as_f64().unwrap_or(0.5)
+                });
+                if eff_dry {
+                    return Ok(json!({ "ok": true, "dry_run": true, "planned_request": payload }));
+                }
+                self.cc.navigate_to_object(&payload).await
+            }
+
+            "x2_start_explore_mapping" => {
+                let eff_dry = self.check_writable_or_dry_run(dry_run).await?;
+                let map_name = args["map_name"]
+                    .as_str()
+                    .ok_or("map_name_required")?
+                    .to_string();
+                let fence = args["fence_bounds_m"]
+                    .as_array()
+                    .filter(|a| a.len() == 4)
+                    .map(|a| {
+                        [
+                            a[0].as_f64().unwrap_or(-6.0),
+                            a[1].as_f64().unwrap_or(6.0),
+                            a[2].as_f64().unwrap_or(-6.0),
+                            a[3].as_f64().unwrap_or(6.0),
+                        ]
+                    })
+                    .unwrap_or([-6.0, 6.0, -6.0, 6.0]);
+                let payload = json!({
+                    "request_id": format!("agent-exp-{call_id}"),
+                    "map_name": map_name,
+                    "fence_bounds_m": fence,
+                    "max_duration_s": args["max_duration_s"].as_u64().unwrap_or(600),
+                    "min_battery_pct": args["min_battery_pct"].as_u64().unwrap_or(25),
+                    "enable_object_mapping": args["enable_object_mapping"].as_bool().unwrap_or(true)
+                });
+                if eff_dry {
+                    return Ok(json!({ "ok": true, "dry_run": true, "planned_request": payload }));
+                }
+                self.cc.start_explore_mapping(&payload).await
             }
 
             other => Err(format!("unknown_tool:{other}")),
@@ -958,13 +1041,10 @@ impl ActionExecutor {
     async fn vision_env(&self, preferred_model: Option<&str>) -> Option<Vec<(String, String)>> {
         let cfg = self.config.read().await;
         let m = cfg.resolve_vision_model(preferred_model)?;
-        let provider = match m.provider {
-            crate::config::ModelProvider::OpenaiCompat => "openai_compat",
-            crate::config::ModelProvider::GeminiNative => "gemini_native",
-        };
+        let provider = m.provider.as_str();
         let mut envs = vec![
             ("AGENT_VLM_PROVIDER".into(), provider.into()),
-            ("AGENT_VLM_BASE_URL".into(), m.base_url.clone()),
+            ("AGENT_VLM_BASE_URL".into(), m.effective_base_url()),
             ("AGENT_VLM_MODEL".into(), m.model.clone()),
         ];
         if let Some(k) = m.resolve_api_key() {

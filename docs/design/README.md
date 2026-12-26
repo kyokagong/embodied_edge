@@ -4,6 +4,7 @@
 
 | 设计 | 范围 | 状态 |
 | --- | --- | --- |
+| [灵犀 X2 建图、自主探索、导航与独立视觉推理架构设计（`navi-core` + `visual-runner` + `yolo-runner`）](2026-12-23-x2-navi-core-and-visual-runners-architecture.md) | 基于实机 `Business` 模式选装导航栈与全纯 Rust 底座（`x2-sdk-server` + 独立只读 `x2-media-server` 替代 `x2_media_bridge.py`），拆分独立 `navi-core`（建图/重定位/封闭空间双前沿自主探索/3D 语义物体建库/导航）、`visual-runner`（迁出双目 TRT 深度与 3D 反投影）与 `yolo-runner`（离线 TRT FP16 或远程异步 VLM 识物），明确 `robot-runtime` 多上游 `motion_owner` 仲裁与 16GB 内存预算 | 设计稿；未实施 |
 | [Agent 具体实现、控制台测试台与 X2 视觉-IK 抓取 Skill 设计（HTML）](2026-12-18-system2-implementation-and-ik-skill.html) | Rust crate `crates/agent` 完整目录与异步代码、参考 `unitree_robotskills` 的 `skills/` 规范、`x2-ik-manipulation`（视觉 3D 定位 → 14-DOF IK → `control-core` 执行）以及 Console 控制台下方对话/语音与工具/手部/移动动作可视化测试台设计 | 详细实现设计稿；未实施 |
 | [灵犀 X2 商超导购第一阶段：高级控制、全传感接入与控制台集成](2026-12-17-lingxi-x2-highlevel-retail-phase1.md) | 灵犀 X2 `Business` 模式高级接口（平地移动、上肢与 OmniPicker 夹爪、一键停止恢复站立）、5×RGB/Depth/LiDAR 全传感接入、`control-core` → `policy-runner`（`x2-passthrough` 直通模式，无 ONNX）→ `robot-runtime` 三进程链路与控制台集成 | 设计稿；未实施 |
 | [Agent System 2 层架构设计（HTML）](2026-12-15-system2-agent-architecture.html) | 事件驱动异步 Agent Loop、Flash 快模型、Task Judger 与双队列、分层记忆与 SLAM 上下文、声明式 Skills SOP 及 `post-bemimic`（灵犀 X2）能力驱动 HTTP 接口 | 设计稿；未实施 |

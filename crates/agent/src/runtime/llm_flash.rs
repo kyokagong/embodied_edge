@@ -81,16 +81,28 @@ impl FlashLlmClient {
         let api_key = profile.resolve_api_key();
 
         let mut reply = match profile.provider {
-            ModelProvider::OpenaiCompat => {
-                self.call_openai_compat(
-                    profile,
-                    api_key.as_deref(),
-                    system_prompt,
-                    prompt_bundle,
-                    tool_schemas,
-                    opts,
-                )
-                .await?
+            ModelProvider::OpenaiCompat | ModelProvider::AmazonBedrock => {
+                if should_use_openai_responses(profile, tool_schemas) {
+                    self.call_openai_responses(
+                        profile,
+                        api_key.as_deref(),
+                        system_prompt,
+                        prompt_bundle,
+                        tool_schemas,
+                        opts,
+                    )
+                    .await?
+                } else {
+                    self.call_openai_compat(
+                        profile,
+                        api_key.as_deref(),
+                        system_prompt,
+                        prompt_bundle,
+                        tool_schemas,
+                        opts,
+                    )
+                    .await?
+                }
             }
             ModelProvider::GeminiNative => {
                 self.call_gemini_native(
@@ -131,7 +143,7 @@ impl FlashLlmClient {
             "session_turns": [{ "kind": "user_msg", "payload": { "text": "Reply OK" } }]
         });
         let res = match profile.provider {
-            ModelProvider::OpenaiCompat => {
+            ModelProvider::OpenaiCompat | ModelProvider::AmazonBedrock => {
                 self.call_openai_compat(profile, api_key.as_deref(), "Reply OK.", &bundle, &[], &opts)
                     .await
             }
@@ -158,7 +170,11 @@ impl FlashLlmClient {
         tool_schemas: &[Value],
         opts: &StepOptions,
     ) -> Result<LlmStepReply, String> {
-        let base = profile.base_url.trim_end_matches('/');
+        let resolved_base = profile.effective_base_url();
+        let base = resolved_base.trim_end_matches('/');
+        if base.is_empty() {
+            return Err("llm_missing_base_url: 请配置 Base URL 或 AWS Region".to_string());
+        }
         let url = if base.ends_with("/chat/completions") {
             base.to_string()
         } else {
@@ -168,11 +184,15 @@ impl FlashLlmClient {
         let messages = build_openai_messages(system_prompt, prompt_bundle, opts.action_only_mode);
         let msg_count = messages.len();
         let (vis_turns, vis_images) = count_active_visuals(prompt_bundle);
+        let provider_label = match profile.provider {
+            ModelProvider::AmazonBedrock => "Amazon Bedrock (OpenAI 兼容)",
+            _ => "OpenAI 兼容",
+        };
         self.log(
             "INFO",
             "llm_request",
             format!(
-                "发起 OpenAI 兼容推理: model={} url={} CoT={} msgs={} tools={} vision={}帧/{}图",
+                "发起 {provider_label} 推理: model={} url={} CoT={} msgs={} tools={} vision={}帧/{}图",
                 profile.model,
                 url,
                 opts.thinking_level.as_str(),
@@ -184,7 +204,8 @@ impl FlashLlmClient {
             json!({
                 "model_id": profile.id,
                 "model": profile.model,
-                "provider": "openai_compat",
+                "provider": profile.provider.as_str(),
+                "aws_region": profile.aws_region,
                 "url": url,
                 "thinking_level": opts.thinking_level.as_str(),
                 "message_count": msg_count,
@@ -199,7 +220,6 @@ impl FlashLlmClient {
         let mut body = json!({
             "model": profile.model,
             "messages": messages,
-            "temperature": profile.temperature,
         });
 
         if !tool_schemas.is_empty() {
@@ -214,8 +234,26 @@ impl FlashLlmClient {
             .curl_post_json(&url, api_key, &body, eff_timeout, 2)
             .await;
 
-        // Graceful fallback if provider rejects reasoning_effort / enable_thinking / tool_choice="required"
+        // Graceful fallback if provider requires /v1/responses or rejects reasoning_effort / enable_thinking
         if let Err(ref e) = resp {
+            if e.contains("http_400") && e.contains("/v1/responses") {
+                self.log(
+                    "WARN",
+                    "llm_fallback_responses_api",
+                    "上游要求使用 /v1/responses 进行工具调用，自动切换至 OpenAI Responses API 重试",
+                    json!({ "model_id": profile.id, "url": url, "first_error": e }),
+                );
+                return self
+                    .call_openai_responses(
+                        profile,
+                        api_key,
+                        system_prompt,
+                        prompt_bundle,
+                        tool_schemas,
+                        opts,
+                    )
+                    .await;
+            }
             if e.contains("http_400") || e.contains("http_422") {
                 self.log(
                     "WARN",
@@ -288,6 +326,129 @@ impl FlashLlmClient {
         })
     }
 
+    async fn call_openai_responses(
+        &self,
+        profile: &ModelProfile,
+        api_key: Option<&str>,
+        system_prompt: &str,
+        prompt_bundle: &Value,
+        tool_schemas: &[Value],
+        opts: &StepOptions,
+    ) -> Result<LlmStepReply, String> {
+        let resolved_base = profile.effective_base_url();
+        let base = resolved_base.trim_end_matches('/');
+        if base.is_empty() {
+            return Err("llm_missing_base_url: 请配置 Base URL 或 AWS Region".to_string());
+        }
+        let url = if base.ends_with("/responses") {
+            base.to_string()
+        } else if let Some(prefix) = base.strip_suffix("/chat/completions") {
+            format!("{prefix}/responses")
+        } else {
+            format!("{base}/responses")
+        };
+
+        let (instructions, input) = build_openai_responses_input(system_prompt, prompt_bundle);
+        let input_count = input.len();
+        let (vis_turns, vis_images) = count_active_visuals(prompt_bundle);
+        let provider_label = match profile.provider {
+            ModelProvider::AmazonBedrock => "Amazon Bedrock (Responses API)",
+            _ => "OpenAI Responses API",
+        };
+        self.log(
+            "INFO",
+            "llm_request",
+            format!(
+                "发起 {provider_label} 推理: model={} url={} CoT={} items={} tools={} vision={}帧/{}图",
+                profile.model,
+                url,
+                opts.thinking_level.as_str(),
+                input_count,
+                tool_schemas.len(),
+                vis_turns,
+                vis_images,
+            ),
+            json!({
+                "model_id": profile.id,
+                "model": profile.model,
+                "provider": profile.provider.as_str(),
+                "aws_region": profile.aws_region,
+                "url": url,
+                "api_mode": "responses",
+                "thinking_level": opts.thinking_level.as_str(),
+                "input_count": input_count,
+                "tool_count": tool_schemas.len(),
+                "vision_window_turns": vis_turns,
+                "vision_image_count": vis_images,
+                "concise_tool_output": opts.action_only_mode,
+                "has_api_key": api_key.is_some(),
+            }),
+        );
+
+        let mut body = json!({
+            "model": profile.model,
+            "instructions": instructions,
+            "input": input,
+        });
+
+        let tools: Vec<Value> = tool_schemas
+            .iter()
+            .filter_map(|t| {
+                let f = t.get("function")?;
+                Some(json!({
+                    "type": "function",
+                    "name": f["name"],
+                    "description": f["description"],
+                    "parameters": f["parameters"],
+                }))
+            })
+            .collect();
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+            body["tool_choice"] = json!("auto");
+        }
+
+        let effort_opt = match opts.thinking_level {
+            ThinkingLevel::Off => None,
+            ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
+            ThinkingLevel::Medium => Some("medium"),
+            ThinkingLevel::High => Some("high"),
+        };
+        if let Some(effort) = effort_opt {
+            body["reasoning"] = json!({ "effort": effort });
+        }
+
+        let eff_timeout = effective_timeout_secs(profile.timeout_secs, &opts.thinking_level);
+        let mut resp = self
+            .curl_post_json(&url, api_key, &body, eff_timeout, 2)
+            .await;
+
+        if let Err(ref e) = resp {
+            if e.contains("http_400") || e.contains("http_422") {
+                if body.as_object().is_some_and(|o| o.contains_key("reasoning")) {
+                    self.log(
+                        "WARN",
+                        "llm_retry_compat",
+                        format!(
+                            "Responses API 返回 400/422，移除 reasoning 字段重试: {}",
+                            e.chars().take(180).collect::<String>()
+                        ),
+                        json!({ "model_id": profile.id, "url": url, "first_error": e }),
+                    );
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("reasoning");
+                    }
+                    resp = self
+                        .curl_post_json(&url, api_key, &body, eff_timeout, 1)
+                        .await;
+                }
+            }
+        }
+
+        let json_resp = resp?;
+        parse_openai_responses_reply(&json_resp, opts.thinking_level.clone())
+    }
+
     async fn call_gemini_native(
         &self,
         profile: &ModelProfile,
@@ -327,9 +488,7 @@ impl FlashLlmClient {
         );
 
         let (sys_full, contents) = build_gemini_contents(system_prompt, prompt_bundle);
-        let mut gen_cfg = json!({
-            "temperature": profile.temperature,
-        });
+        let mut gen_cfg = json!({});
 
         let thinking_cfg = match opts.thinking_level {
             ThinkingLevel::Off => json!({ "thinkingBudget": 0 }),
@@ -631,13 +790,269 @@ impl FlashLlmClient {
     }
 }
 
+fn should_use_openai_responses(profile: &ModelProfile, tool_schemas: &[Value]) -> bool {
+    let base_lower = profile.effective_base_url().trim_end_matches('/').to_ascii_lowercase();
+    if base_lower.ends_with("/responses") {
+        return true;
+    }
+    let model_lower = profile.model.to_ascii_lowercase();
+    let is_bedrock = profile.provider == ModelProvider::AmazonBedrock || base_lower.contains("bedrock");
+    is_bedrock
+        && !tool_schemas.is_empty()
+        && (model_lower.contains("openai") || model_lower.contains("gpt"))
+}
+
+fn append_responses_visual_parts(items: &mut Vec<Value>, caption: &str, frames: &[Value]) {
+    let mut parts = vec![json!({ "type": "input_text", "text": caption })];
+    for f in frames {
+        if let Some(b64) = f["b64"].as_str().filter(|s| !s.is_empty()) {
+            let mime = f["mime_type"].as_str().unwrap_or("image/jpeg");
+            parts.push(json!({
+                "type": "input_image",
+                "image_url": format!("data:{mime};base64,{b64}")
+            }));
+        }
+    }
+    if parts.len() <= 1 {
+        return;
+    }
+    if let Some(last) = items.last_mut() {
+        if last["role"].as_str() == Some("user") {
+            if let Some(arr) = last["content"].as_array_mut() {
+                arr.extend(parts);
+                return;
+            }
+        }
+    }
+    items.push(json!({ "role": "user", "content": parts }));
+}
+
+/// Convert `session_turns` into OpenAI Responses API `(instructions, input)` items.
+fn build_openai_responses_input(system_prompt: &str, bundle: &Value) -> (String, Vec<Value>) {
+    let instructions = build_system_context(system_prompt, bundle);
+    let active_visuals = bundle["active_visuals"].as_object();
+    let mut items: Vec<Value> = Vec::new();
+    let mut known_call_ids: Vec<String> = Vec::new();
+
+    if let Some(turns) = bundle["session_turns"].as_array() {
+        for turn in turns {
+            let kind = turn["kind"].as_str().unwrap_or("");
+            let p = &turn["payload"];
+            match kind {
+                "user_msg" => {
+                    if let Some(txt) = p["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                        items.push(json!({
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": txt }]
+                        }));
+                    }
+                }
+                "task_start" => {
+                    if let Some(goal) = p["goal"].as_str().filter(|s| !s.trim().is_empty()) {
+                        items.push(json!({
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": goal }]
+                        }));
+                    }
+                }
+                "harness_ready_pose" => {
+                    if let Some(note) = p["note"].as_str().filter(|s| !s.trim().is_empty()) {
+                        items.push(json!({
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": format!("[Harness 起始姿态] {note}") }]
+                        }));
+                    }
+                }
+                "visual_obs" => {
+                    if let Some(vid) = p["visual_id"].as_u64() {
+                        if let Some(snap) = active_visuals.and_then(|m| m.get(&vid.to_string())) {
+                            if let Some(frames) = snap["frames"].as_array().filter(|a| !a.is_empty()) {
+                                let caption = snap["caption"].as_str().unwrap_or("[实时视觉观测]");
+                                append_responses_visual_parts(&mut items, caption, frames);
+                            }
+                        }
+                    }
+                }
+                "assistant_reply" => {
+                    if let Some(txt) = p["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                        items.push(json!({
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": txt }]
+                        }));
+                    }
+                }
+                "assistant_tool_calls" => {
+                    if let Some(txt) = p["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                        items.push(json!({
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": txt }]
+                        }));
+                    }
+                    if let Some(tcs) = p["tool_calls"].as_array().filter(|a| !a.is_empty()) {
+                        for tc in tcs {
+                            let id = tc["id"].as_str().unwrap_or("call_0").to_string();
+                            known_call_ids.push(id.clone());
+                            let name = tc["name"].as_str().unwrap_or("");
+                            let args_str = serde_json::to_string(&tc["arguments"])
+                                .unwrap_or_else(|_| "{}".into());
+                            items.push(json!({
+                                "type": "function_call",
+                                "call_id": id,
+                                "name": name,
+                                "arguments": args_str,
+                            }));
+                        }
+                    }
+                }
+                "action_result" => {
+                    let call_id = p["call_id"].as_str().unwrap_or("");
+                    let tool_name = p["tool"].as_str().unwrap_or("tool");
+                    let res_str = serde_json::to_string(&p["result"])
+                        .unwrap_or_else(|_| "{}".into());
+                    if !call_id.is_empty() && known_call_ids.iter().any(|x| x == call_id) {
+                        items.push(json!({
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": res_str,
+                        }));
+                    } else {
+                        items.push(json!({
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": format!("[工具 {tool_name} 返回结果]: {res_str}") }]
+                        }));
+                    }
+                }
+                "interrupt" => {
+                    let reason = p["reason"].as_str().unwrap_or("stopped");
+                    items.push(json!({
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": format!("[系统事件] 上一动作已被打断并急停 ({reason})。") }]
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if items.is_empty() {
+        items.push(json!({
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "ping" }]
+        }));
+    }
+    (instructions, items)
+}
+
+fn parse_openai_responses_reply(
+    json_resp: &Value,
+    thinking_level: ThinkingLevel,
+) -> Result<LlmStepReply, String> {
+    if !json_resp["error"].is_null() {
+        return Err(format!("openai_responses_error:{}", json_resp["error"]));
+    }
+    let output = json_resp["output"]
+        .as_array()
+        .ok_or_else(|| format!("openai_responses_empty_output:{json_resp}"))?;
+
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+    for (idx, item) in output.iter().enumerate() {
+        match item["type"].as_str().unwrap_or("") {
+            "function_call" => {
+                let id = item["call_id"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("rcall_{idx}"));
+                let name = item["name"].as_str().unwrap_or("").to_string();
+                let raw_args = item["arguments"].as_str().unwrap_or("{}");
+                let arguments = serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| {
+                    if item["arguments"].is_object() {
+                        item["arguments"].clone()
+                    } else {
+                        json!({})
+                    }
+                });
+                if !name.is_empty() {
+                    tool_calls.push(ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
+            "message" => {
+                if let Some(contents) = item["content"].as_array() {
+                    for c in contents {
+                        if matches!(c["type"].as_str(), Some("output_text") | Some("text")) {
+                            if let Some(t) = c["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                                text_parts.push(t.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            "reasoning" => {
+                if let Some(summary) = item["summary"].as_array() {
+                    for s in summary {
+                        if let Some(t) = s["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                            reasoning_parts.push(t.trim().to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let text = if !text_parts.is_empty() {
+        text_parts.join("\n")
+    } else {
+        json_resp["output_text"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let reasoning = if reasoning_parts.is_empty() {
+        None
+    } else {
+        Some(reasoning_parts.join("\n"))
+    };
+
+    Ok(LlmStepReply {
+        text,
+        reasoning,
+        tool_calls,
+        model_id: String::new(),
+        model_name: String::new(),
+        thinking_level,
+        latency_ms: 0,
+        usage: json_resp.get("usage").cloned(),
+    })
+}
+
 fn escape_curl_cfg(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "")
 }
 
 fn apply_openai_thinking_params(body: &mut Value, profile: &ModelProfile, level: &ThinkingLevel) {
-    let base_lower = profile.base_url.to_ascii_lowercase();
+    let base_lower = profile.effective_base_url().to_ascii_lowercase();
     let model_lower = profile.model.to_ascii_lowercase();
+
+    // Amazon Bedrock OpenAI-compatible endpoints accept low/medium/high on reasoning models and reject "none"/"minimal"
+    if profile.provider == ModelProvider::AmazonBedrock || base_lower.contains("bedrock") {
+        let effort = match level {
+            ThinkingLevel::Off => return,
+            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+        };
+        body["reasoning_effort"] = json!(effort);
+        return;
+    }
 
     // DashScope / Qwen compatible mode supports enable_thinking + thinking_budget
     if base_lower.contains("dashscope") || model_lower.contains("qwen") {
@@ -1047,5 +1462,93 @@ mod tests {
         assert!(!is_retryable_llm_error("llm_http_401:invalid api key"));
         assert!(!is_retryable_llm_error("llm_http_400:bad request"));
         assert!(!is_retryable_llm_error("llm_html_response_not_api"));
+    }
+
+    #[test]
+    fn bedrock_thinking_params_omit_off_and_map_efforts() {
+        let profile = ModelProfile {
+            id: "bedrock-test".into(),
+            name: "Bedrock Test".into(),
+            provider: ModelProvider::AmazonBedrock,
+            aws_region: Some("us-east-1".into()),
+            base_url: String::new(),
+            model: "openai.gpt-oss-120b-1:0".into(),
+            api_key: None,
+            api_key_env: None,
+            default_thinking_level: ThinkingLevel::Low,
+            max_output_tokens: 512,
+            temperature: 0.1,
+            supports_vision: true,
+            timeout_secs: 45,
+        };
+        let mut body_off = json!({ "model": profile.model });
+        apply_openai_thinking_params(&mut body_off, &profile, &ThinkingLevel::Off);
+        assert!(body_off.get("reasoning_effort").is_none());
+
+        let mut body_min = json!({ "model": profile.model });
+        apply_openai_thinking_params(&mut body_min, &profile, &ThinkingLevel::Minimal);
+        assert_eq!(body_min["reasoning_effort"], json!("low"));
+
+        let mut body_high = json!({ "model": profile.model });
+        apply_openai_thinking_params(&mut body_high, &profile, &ThinkingLevel::High);
+        assert_eq!(body_high["reasoning_effort"], json!("high"));
+
+        let dummy_tools = vec![json!({
+            "type": "function",
+            "function": {"name": "ping", "description": "ping", "parameters": {"type": "object"}}
+        })];
+        assert!(should_use_openai_responses(&profile, &dummy_tools));
+        assert!(!should_use_openai_responses(&profile, &[]));
+    }
+
+    #[test]
+    fn openai_responses_input_and_reply_roundtrip() {
+        let bundle = json!({
+            "slam_always_injected": {},
+            "active_visuals": {
+                "1": {
+                    "caption": "front frame",
+                    "frames": [{"mime_type": "image/jpeg", "b64": "AAAA"}]
+                }
+            },
+            "session_turns": [
+                {"kind": "user_msg", "payload": {"text": "抓苹果"}},
+                {"kind": "visual_obs", "payload": {"visual_id": 1}},
+                {"kind": "assistant_tool_calls", "payload": {"tool_calls": [{"id": "call_1", "name": "x2_ik_locate_target", "arguments": {"target": "apple"}}]}},
+                {"kind": "action_result", "payload": {"call_id": "call_1", "tool": "x2_ik_locate_target", "result": {"ok": true}}}
+            ]
+        });
+        let (_inst, items) = build_openai_responses_input("sys", &bundle);
+        assert_eq!(items.len(), 3); // merged user+visual, function_call, function_call_output
+        assert_eq!(items[0]["content"][2]["type"], "input_image");
+        assert_eq!(items[1]["type"], "function_call");
+        assert_eq!(items[2]["type"], "function_call_output");
+        assert_eq!(items[2]["call_id"], "call_1");
+
+        let resp_tc = json!({
+            "error": null,
+            "output": [{
+                "type": "function_call",
+                "call_id": "call_f89",
+                "name": "get_ping",
+                "arguments": "{\"msg\":\"hi\"}"
+            }]
+        });
+        let r1 = parse_openai_responses_reply(&resp_tc, ThinkingLevel::Low).unwrap();
+        assert_eq!(r1.tool_calls.len(), 1);
+        assert_eq!(r1.tool_calls[0].id, "call_f89");
+        assert_eq!(r1.tool_calls[0].arguments["msg"], "hi");
+
+        let resp_msg = json!({
+            "error": null,
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "done"}]
+            }]
+        });
+        let r2 = parse_openai_responses_reply(&resp_msg, ThinkingLevel::Low).unwrap();
+        assert_eq!(r2.text, "done");
+        assert!(r2.tool_calls.is_empty());
     }
 }

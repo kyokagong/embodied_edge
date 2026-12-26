@@ -69,17 +69,22 @@
               <h2>多路视觉与 3D LiDAR 传感器阵</h2>
               <p class="x2-sensor-note" id="x2-media-status">正在建立单连接多路复用视觉与雷达实时流…</p>
             </div>
-            <label class="x2-fps-label">流帧率
-              <select id="x2-stream-fps">
-                <option value="5">5 FPS</option>
-                <option value="8" selected>8 FPS</option>
-                <option value="10">10 FPS</option>
-              </select>
-            </label>
+            <div class="x2-sensor-controls">
+              <span class="agent-chip" id="x2-yolo-overlay-chip">YOLO+3D: 待命</span>
+              <label class="x2-overlay-toggle"><input type="checkbox" id="x2-yolo-overlay-toggle" checked> 叠加 YOLO+3D</label>
+              <button type="button" id="x2-btn-scan-once" class="secondary x2-scan-btn">🔍 立即识图叠加</button>
+              <label class="x2-fps-label">流帧率
+                <select id="x2-stream-fps">
+                  <option value="5">5 FPS</option>
+                  <option value="8" selected>8 FPS</option>
+                  <option value="10">10 FPS</option>
+                </select>
+              </label>
+            </div>
           </div>
           <div class="x2-vision-grid" id="x2-vision-grid">
             <article class="x2-cam-card" data-x2-stream="rgbd_rgb"><header class="x2-cam-head"><span>1. 前视 RGB-D 彩色（避障/地面）</span><span class="x2-cam-meta" id="x2-meta-rgbd_rgb">—</span></header><div class="x2-cam-box"><img id="x2-img-rgbd_rgb" alt="前视 RGB-D 彩色" data-x2-zoom="rgbd_rgb"><canvas id="x2-vision-overlay-rgbd_rgb" class="x2-vision-overlay"></canvas></div></article>
-            <article class="x2-cam-card" data-x2-stream="front_center"><header class="x2-cam-head"><span>2. 头部前视居中 RGB（主识别眼）</span><span class="x2-cam-meta" id="x2-meta-front_center">—</span></header><div class="x2-cam-box"><img id="x2-img-front_center" alt="头部前视居中 RGB" data-x2-zoom="front_center"><canvas id="x2-vision-overlay-front_center" class="x2-vision-overlay"></canvas></div></article>
+            <article class="x2-cam-card" data-x2-stream="front_center"><header class="x2-cam-head"><span>2. 头部前视居中 RGB（主识别眼）</span><span class="x2-cam-meta" id="x2-meta-front_center">—</span></header><div class="x2-cam-box"><img id="x2-img-front_center" alt="头部前视居中 RGB" data-x2-zoom="front_center"><canvas id="x2-vision-overlay-front_center" class="x2-vision-overlay"></canvas><canvas id="x2-yolo-overlay-front_center" class="x2-vision-overlay"></canvas></div></article>
             <article class="x2-cam-card" data-x2-stream="rear"><header class="x2-cam-head"><span>3. 头部后视 RGB</span><span class="x2-cam-meta" id="x2-meta-rear">—</span></header><div class="x2-cam-box"><img id="x2-img-rear" alt="头部后视 RGB" data-x2-zoom="rear"></div></article>
             <article class="x2-cam-card" data-x2-stream="stereo_left"><header class="x2-cam-head"><span>4. 前视双目左 RGB（双目测距）</span><span class="x2-cam-meta" id="x2-meta-stereo_left">—</span></header><div class="x2-cam-box"><img id="x2-img-stereo_left" alt="前视双目左 RGB" data-x2-zoom="stereo_left"><canvas id="x2-vision-overlay-stereo_left" class="x2-vision-overlay"></canvas></div></article>
             <article class="x2-cam-card" data-x2-stream="stereo_right"><header class="x2-cam-head"><span>5. 前视双目右 RGB（双目测距）</span><span class="x2-cam-meta" id="x2-meta-stereo_right">—</span></header><div class="x2-cam-box"><img id="x2-img-stereo_right" alt="前视双目右 RGB" data-x2-zoom="stereo_right"><canvas id="x2-vision-overlay-stereo_right" class="x2-vision-overlay"></canvas></div></article>
@@ -96,6 +101,7 @@
                 <div><span>后 (-X)</span><strong id="x2-lid-rear">— m</strong></div>
                 <div><span>左 (+Y)</span><strong id="x2-lid-left">— m</strong></div>
                 <div><span>右 (-Y)</span><strong id="x2-lid-right">— m</strong></div>
+                <div><span>脚下 RGB-D</span><strong id="x2-lid-floor">— m</strong></div>
               </div>
             </div>
           </article>
@@ -181,8 +187,8 @@
             <div id="x2-speed-controls" data-console-capability="x2_highlevel" hidden>
               <div class="x2-speed-grid">
                 <label><span>前/后速度 (m/s) <strong id="x2-val-vx">0.25</strong></span><input type="range" id="x2-cfg-vx" min="0.15" max="0.40" step="0.05" value="0.25"></label>
-                <label><span>左/右速度 (m/s) <strong id="x2-val-vy">0.50</strong></span><input type="range" id="x2-cfg-vy" min="0.20" max="0.60" step="0.05" value="0.50"></label>
-                <label><span>转向速度 (rad/s) <strong id="x2-val-wz">0.30</strong></span><input type="range" id="x2-cfg-wz" min="0.10" max="0.50" step="0.05" value="0.30"></label>
+                <label><span>左/右横移速度 (m/s) <strong id="x2-val-vy">0.50</strong></span><input type="range" id="x2-cfg-vy" min="0.20" max="0.60" step="0.05" value="0.50"></label>
+                <label><span>原地转向速度 (rad/s) <strong id="x2-val-wz">0.60</strong></span><input type="range" id="x2-cfg-wz" min="0.15" max="0.90" step="0.05" value="0.60"></label>
               </div>
               <p class="x2-vel-readout" id="x2-vel-readout">请求: (0.00, 0.00, 0.00) · 发布: (0.00, 0.00, 0.00) · 计数: 0</p>
             </div>
@@ -235,6 +241,100 @@
           <p class="subpanel-hint" data-console-capability="q1_joint_stop">使能（准备）只建立控制准备状态。站起来会检查当前姿态，匹配后执行起身并持续保持站立。停止并回中立切换到垂手站姿参考；无阻尼失能与阻尼停止均保持驱动和关节反馈运行，执行前须确认可靠支撑已承重。</p>
         </section>
       </div>
+
+      <!-- 独立导航/建图/语义物体面板 (navi-core + visual-runner + yolo-runner) -->
+      <section class="card cyber-card x2-nav-panel" id="x2-nav-card" data-console-capability="x2_highlevel" hidden aria-label="X2 建图、重定位与自主导航">
+        <div class="x2-nav-topbar">
+          <h2>X2 建图、重定位与 3D 语义导航（navi-core）</h2>
+          <div class="x2-nav-badges">
+            <span class="agent-chip" id="x2-badge-navi">Navi: —</span>
+            <span class="agent-chip" id="x2-badge-visual">Visual: —</span>
+            <span class="agent-chip" id="x2-badge-yolo">YOLO: —</span>
+            <span class="agent-chip" id="x2-badge-slam">SLAM: —</span>
+            <span class="agent-chip" id="x2-badge-pnc">PNC: —</span>
+            <span class="agent-chip" id="x2-badge-owner">Owner: none</span>
+          </div>
+        </div>
+        <div class="x2-nav-grid">
+          <div class="x2-nav-map-col">
+            <div class="x2-nav-toolbar">
+              <select id="x2-nav-map-select" aria-label="选择已保存地图"><option value="">加载地图列表中…</option></select>
+              <button type="button" id="x2-nav-refresh-maps" class="secondary">刷新地图</button>
+              <button type="button" id="x2-nav-delete-map" class="secondary x2-nav-del-btn" title="永久删除当前选中的地图及其 3D 语义物体">删除地图</button>
+              <button type="button" id="x2-nav-reloc-origin" class="secondary">原点重定位</button>
+              <select id="x2-nav-click-mode" aria-label="画布点击模式">
+                <option value="navigate">点击画布 → 导航目标点</option>
+                <option value="relocalize">点击画布 → 像素重定位</option>
+              </select>
+            </div>
+            <div class="x2-nav-canvas-wrap">
+              <canvas id="x2-nav-map-canvas" width="480" height="480" aria-label="2D 占据栅格地图、机器人位姿与语义物体标记"></canvas>
+            </div>
+            <div class="x2-nav-readout" id="x2-nav-pose-readout">位姿: — · 点击模式: 导航目标点</div>
+          </div>
+          <div class="x2-nav-ctrl-col">
+            <div class="x2-subpanel x2-explore-split">
+              <div class="x2-explore-left">
+                <h3>1. 手动建图 / 自主探索封闭空间</h3>
+                <div class="x2-nav-form-row">
+                  <label>地图名 <input type="text" id="x2-nav-map-name" value="room_map_1" maxlength="48"></label>
+                  <label>围栏半宽 (m) <input type="number" id="x2-nav-fence-half" value="5" min="2" max="15" step="0.5"></label>
+                  <label>最长 (s) <input type="number" id="x2-nav-max-dur" value="600" min="60" max="1800" step="30"></label>
+                </div>
+                <div class="x2-btn-group">
+                  <button type="button" id="x2-nav-explore-start">启动自主探索 + 3D 识物</button>
+                  <button type="button" id="x2-nav-explore-resume" class="secondary" disabled>▶ 从中断点恢复</button>
+                </div>
+                <div class="x2-btn-group">
+                  <button type="button" id="x2-nav-explore-stop-save" class="secondary">停止探索并保存</button>
+                  <button type="button" id="x2-nav-explore-abort" class="secondary">暂停/中止探索</button>
+                </div>
+                <div class="x2-btn-group">
+                  <button type="button" id="x2-nav-map-start" class="secondary">手动开始建图</button>
+                  <button type="button" id="x2-nav-map-stop" class="secondary">停止建图并保存</button>
+                </div>
+                <p class="subpanel-hint" id="x2-nav-explore-progress">自主探索: 空闲</p>
+              </div>
+              <div class="x2-explore-tasks" id="x2-explore-task-box" aria-label="自主探索任务列表">
+                <div class="x2-task-head">
+                  <h3>探索任务清单与断点恢复</h3>
+                  <span class="agent-chip" id="x2-task-phase-chip">空闲</span>
+                </div>
+                <div class="x2-task-current">
+                  <div><strong>当前任务：</strong><span id="x2-task-cur-title">暂无运行中的探索任务</span></div>
+                  <div><strong>当前目标：</strong><span id="x2-task-cur-goal">—</span></div>
+                  <div><strong>正在执行：</strong><span id="x2-task-cur-doing">—</span></div>
+                </div>
+                <div class="x2-task-list" id="x2-explore-task-list">
+                  <div class="x2-task-empty">启动自主探索后将列出 360° 环视、前沿探索、回原点闭环与保存重投影各阶段任务；中断后可点任意任务恢复继续。</div>
+                </div>
+              </div>
+            </div>
+            <div class="x2-subpanel">
+              <h3>2. 点到点导航控制</h3>
+              <div class="x2-btn-group">
+                <button type="button" id="x2-nav-pause" class="secondary">暂停导航</button>
+                <button type="button" id="x2-nav-resume" class="secondary">恢复导航</button>
+                <button type="button" id="x2-nav-stop" class="x2-estop-btn">■ 停止导航</button>
+              </div>
+              <p class="subpanel-hint" id="x2-nav-op-status">等待建图或导航操作…</p>
+            </div>
+            <div class="x2-subpanel">
+              <h3>3. 3D 语义物体存储库（objects.sqlite）</h3>
+              <div class="x2-nav-toolbar">
+                <input type="text" id="x2-nav-obj-query" placeholder="过滤物体名称/类别/颜色…">
+                <button type="button" id="x2-nav-obj-refresh" class="secondary">查询</button>
+              </div>
+              <div class="control-data-scroll x2-nav-obj-scroll">
+                <table class="control-data-table" aria-label="3D 语义物体列表">
+                  <thead><tr><th>物体</th><th>坐标 (map m)</th><th>置信度/观测</th><th>操作</th></tr></thead>
+                  <tbody id="x2-nav-obj-tbody"><tr><td colspan="4">当前地图暂无语义物体记录</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
 
       <!-- System 2 Agent 对话与工具/动作可视化测试台 -->
       <section class="card cyber-card agent-workbench" id="agent-workbench-card" data-console-capability="agent" hidden aria-label="Agent 对话与工具动作可视化测试台">
@@ -521,10 +621,22 @@
               <select id="agent-m-provider">
                 <option value="openai_compat">OpenAI 兼容 (/chat/completions)</option>
                 <option value="gemini_native">Google Gemini 原生 (generateContent)</option>
+                <option value="amazon_bedrock">Amazon Bedrock (OpenAI 兼容)</option>
               </select>
             </label>
             <label>模型名 (model)<input type="text" id="agent-m-model" placeholder="如 gemini-2.5-flash / gpt-4o-mini / qwen-plus"></label>
-            <label class="span-2">API Base URL（百炼 OpenAI 兼容填 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code>，切勿填控制台网页地址）<input type="text" id="agent-m-base-url" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"></label>
+            <label id="agent-m-aws-region-wrap" class="span-2" hidden>AWS 区域 (Region，自动生成 Bedrock OpenAI 端点，留空则按 Base URL 推断)
+              <input type="text" id="agent-m-aws-region" list="agent-m-aws-region-list" placeholder="如 us-east-1 / us-west-2 / ap-northeast-1">
+              <datalist id="agent-m-aws-region-list">
+                <option value="us-east-1"></option>
+                <option value="us-west-2"></option>
+                <option value="eu-west-1"></option>
+                <option value="eu-central-1"></option>
+                <option value="ap-northeast-1"></option>
+                <option value="ap-southeast-1"></option>
+              </datalist>
+            </label>
+            <label class="span-2"><span id="agent-m-base-url-label">API Base URL（百炼 OpenAI 兼容填 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code>，切勿填控制台网页地址）</span><input type="text" id="agent-m-base-url" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"></label>
             <label>API Key（保存时加密权限 0600，编辑留空保留旧值）<input type="password" id="agent-m-api-key" autocomplete="off" placeholder="sk-... / AIza..."></label>
             <label>或环境变量名 (可选)<input type="text" id="agent-m-api-key-env" placeholder="如 GEMINI_API_KEY / OPENAI_API_KEY"></label>
             <label>默认 CoT 思考等级
@@ -713,7 +825,7 @@
           <strong id="x2-zoom-title">放大预览</strong>
           <button type="button" id="x2-zoom-close" class="secondary">关闭</button>
         </div>
-        <div class="x2-modal-body"><img id="x2-zoom-img" alt="放大实时画面"></div>
+        <div class="x2-modal-body"><div class="x2-zoom-stage"><img id="x2-zoom-img" alt="放大实时画面"><canvas id="x2-zoom-overlay" class="x2-vision-overlay"></canvas></div></div>
       </div>
     </div>
 

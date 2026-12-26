@@ -425,37 +425,10 @@ impl AgentLoop {
                 )
             };
 
-            // Harness pre-grasp starting posture enforcement:
-            // On step 1 of any grasping/manipulation request (live writable & non-dry-run), automatically enter
-            // the waist-level retracted-elbow horizontal neutral pose (READY_PICK_ARM_POSE + open claws)
-            // BEFORE Step 1 vision capture so wrist D405 faces forward and horizontal front grasp starts cleanly.
-            if steps_in_turn == 1 && !dry_run && is_grasp_task_intent(&last_user_text) {
-                let prepared = tokio::select! {
-                    biased;
-                    _ = wait_epoch_advanced(&mut epoch_rx, active_epoch) => {
-                        turn_active = false;
-                        pending_tool_calls = 0;
-                        continue;
-                    }
-                    r = self.ensure_waist_ready_start_pose(
-                        active_tid.as_deref(),
-                        &profile.id,
-                        turn_started_ms,
-                        max_steps,
-                    ) => r,
-                };
-                if let Some(note) = prepared {
-                    self.memory
-                        .append_session_event(
-                            "harness_ready_pose",
-                            json!({
-                                "preset": "ready_pick",
-                                "note": note,
-                            }),
-                        )
-                        .await;
-                }
-            }
+            // Do NOT force `UPPERBODY_REMOTE_SPLIT` / `ready_pick` on step 1 before knowing target distance:
+            // raising forearms in front of the chest E1R LiDAR creates a 0.23m self-occlusion false obstacle
+            // and blocks walking closer when the target is > 0.54m away. Locate in STAND_DEFAULT first,
+            // walk into reach (0.38..0.44m) via `x2_locomotion_move` if needed, then enter `ready_pick`.
 
             let vision_labels = tokio::select! {
                 biased;
@@ -1014,6 +987,7 @@ impl AgentLoop {
 
     /// Automatically move into waist-level retracted-elbow horizontal neutral pose (`READY_PICK_ARM_POSE`)
     /// at the beginning of a grasping task so both arms sit safely at waist height with wrist D405 facing forward.
+    #[allow(dead_code)]
     async fn ensure_waist_ready_start_pose(
         &self,
         task_id: Option<&str>,
@@ -1211,22 +1185,25 @@ impl AgentLoop {
         let left_tcp = compute_x2_tcp_base_m_with_offset(&joint_map, "left", left_tcp_z);
         let right_tcp = compute_x2_tcp_base_m_with_offset(&joint_map, "right", right_tcp_z);
 
+        let bev_val = self.executor.control_core().get_lidar_bev().await.ok();
         let lidar_nearest_val = tel
             .as_ref()
             .and_then(|t| t.get("lidar"))
             .and_then(|l| l.get("nearest_m"))
             .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| {
+                bev_val
+                    .as_ref()
+                    .and_then(|b| b.get("nearest_m"))
+                    .filter(|v| v.is_object())
+                    .cloned()
+            });
+        let floor_nearest_val = bev_val
+            .as_ref()
+            .and_then(|b| b.get("floor_nearest_m"))
+            .filter(|v| v.is_object())
             .cloned();
-        let lidar_nearest_val = match lidar_nearest_val {
-            Some(v) => Some(v),
-            None => self
-                .executor
-                .control_core()
-                .get_lidar_bev()
-                .await
-                .ok()
-                .and_then(|b| b.get("nearest_m").filter(|v| v.is_object()).cloned()),
-        };
 
         let mut cameras = if vc.cameras.is_empty() {
             vec![
@@ -1359,6 +1336,27 @@ impl AgentLoop {
             fmt_lidar_val("right"),
             fmt_lidar_val("rear"),
         );
+        let floor_str = match floor_nearest_val.as_ref() {
+            Some(fl) if !fl["stale"].as_bool().unwrap_or(true) => {
+                if fl["dropoff"].as_bool().unwrap_or(false) {
+                    "⚠落差/台阶!".to_string()
+                } else {
+                    let cf = fl["corridor_front"]
+                        .as_f64()
+                        .or_else(|| fl["front"].as_f64());
+                    match cf {
+                        Some(v) if v.is_finite() => format!("{v:.2}m"),
+                        _ => "空旷".to_string(),
+                    }
+                }
+            }
+            _ => "—".to_string(),
+        };
+        let arm_self_occ_hint = if runtime_state == "upper_body_active" {
+            "（注意：当前抬臂态下 chest_lidar 前向 <0.45m 多为自身前臂遮挡，前方真实地面空旷度请看 floor_rgbd_corridor；调用 x2_locomotion_move 会自动先收臂回 stand 再检测障碍）"
+        } else {
+            ""
+        };
         let locate_note = match last_locate_summary {
             Some(loc) if runtime_state == "upper_body_active" => format!(
                 "\n[上次有效定位锚点] {loc}（当前已抬臂：请结合上方 left_tcp/right_tcp 实测坐标与 wrist_rgb 绿色准星 GRASP(500,450) 判断相对偏差并用 x2_arm_reach_pose(delta_base=...) 微调，切勿在未核对当前 TCP 高度时盲目大步抬高）"
@@ -1368,7 +1366,7 @@ impl AgentLoop {
         };
         let caption = format!(
             "[实时视觉观测 | mode={runtime_state} | head=(yaw={head_yaw:.2}, pitch={head_pitch:.2})rad | claws=({claws_str})]\n\
-             [本体与激光雷达实测] left_tcp={} | right_tcp={} | chest_lidar_nearest=({lidar_str})m\n\
+             [本体与激光雷达实测] left_tcp={} | right_tcp={} | chest_lidar_nearest=({lidar_str})m | floor_rgbd_corridor={floor_str}{arm_self_occ_hint}\n\
              第一人称正置坐标系：画面左半边=机器人左手侧(+Y)，右半边=机器人右手侧(-Y)；腕部图 GRASP(500,450) 目标在准星右方→-Y、左方→+Y、上方→+Z、下方→-Z（近距 10~15cm 处约 100 网格 ≈ 2.2cm，推荐按 2~5cm 稳健渐进微调，确认瓶身进入两指正中央后再闭爪）。\n\
              {}{locate_note}",
             fmt_tcp(left_tcp),
@@ -1383,6 +1381,7 @@ impl AgentLoop {
             "left_tcp_base_m": left_tcp,
             "right_tcp_base_m": right_tcp,
             "lidar_nearest_m": lidar_nearest_val,
+            "floor_nearest_m": floor_nearest_val,
             "coord_grid": vc.coord_grid_overlay,
         });
         let keep = vc.history_window_frames.clamp(1, 6);
@@ -1396,6 +1395,7 @@ impl AgentLoop {
 
 /// Detect whether a user instruction is a grasping/picking/manipulation request that should
 /// start from the waist-level retracted-elbow horizontal neutral pose (`READY_PICK_ARM_POSE`).
+#[allow(dead_code)]
 fn is_grasp_task_intent(text: &str) -> bool {
     let t = text.trim().to_lowercase();
     if t.is_empty() {

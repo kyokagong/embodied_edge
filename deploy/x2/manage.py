@@ -16,8 +16,17 @@ import subprocess
 import time
 import urllib.request
 
-NAMES = ("runtime", "policy", "console", "agent")
-ROLE_MAP = {"sdk": "runtime", "policy": "policy", "console": "console", "agent": "agent"}
+NAMES = ("runtime", "media", "visual", "yolo", "policy", "navi", "console", "agent")
+ROLE_MAP = {
+    "sdk": "runtime",
+    "media": "media",
+    "visual": "visual",
+    "yolo": "yolo",
+    "policy": "policy",
+    "navi": "navi",
+    "console": "console",
+    "agent": "agent",
+}
 ACTIONS = (
     "start",
     "stop",
@@ -27,8 +36,16 @@ ACTIONS = (
     "set-writable",
     "start-sdk",
     "stop-sdk",
+    "start-media",
+    "stop-media",
+    "start-visual",
+    "stop-visual",
+    "start-yolo",
+    "stop-yolo",
     "start-policy",
     "stop-policy",
+    "start-navi",
+    "stop-navi",
     "start-console",
     "stop-console",
     "start-agent",
@@ -136,7 +153,9 @@ def best_effort_stop_and_stand(active: dict):
 def make_commands(release: Path, active: dict) -> dict:
     listen = active.get("listen", "0.0.0.0:8772")
     media_listen = active.get("media_listen", "127.0.0.1:9741")
+    stereo_listen = active.get("stereo_listen", "127.0.0.1:9745")
     agent_listen = active.get("agent_listen", "127.0.0.1:8780")
+    media_host, media_port = media_listen.rsplit(":", 1)
     port = listen.rsplit(":", 1)[-1]
     data_dir = active.get("agent_data_dir", str(Path(active["log_dir"]).parent / "data"))
     agent_cfg = active.get("agent_config", str(Path(active["runtime_config"]).parent / "agent-config.json"))
@@ -151,6 +170,10 @@ def make_commands(release: Path, active: dict) -> dict:
         "--allow-loopback-forwarding",
         "--x2-media-url",
         f"http://{media_listen}",
+        "--x2-stereo-url",
+        f"http://{stereo_listen}",
+        "--x2-navi-socket",
+        active["navi_socket"],
         "--x2-agent-url",
         f"http://{agent_listen}",
         "--x2-log-dir",
@@ -167,6 +190,27 @@ def make_commands(release: Path, active: dict) -> dict:
             "--socket",
             active["runtime_socket"],
         ],
+        "media": [
+            str(release / "bin/x2-media-server"),
+            "--host",
+            media_host,
+            "--port",
+            media_port,
+            "--lidar-topic",
+            "/aima/hal/sensor/lidar_chest_front/lidar_pointcloud_down_sampling",
+            "--maps-dir",
+            "/agibot/data/var/MapManagerModule",
+        ],
+        "visual": [
+            str(release / "bin/visual-runner"),
+            "--config",
+            active["visual_config"],
+        ],
+        "yolo": [
+            str(release / "bin/yolo-runner"),
+            "--config",
+            active["yolo_config"],
+        ],
         "policy": [
             str(release / "bin/policy-runner"),
             "--adapter",
@@ -175,6 +219,11 @@ def make_commands(release: Path, active: dict) -> dict:
             active["policy_config"],
             "--socket",
             active["policy_socket"],
+        ],
+        "navi": [
+            str(release / "bin/navi-core"),
+            "--config",
+            active["navi_config"],
         ],
         "console": console_cmd,
         "agent": [
@@ -200,10 +249,28 @@ def make_commands(release: Path, active: dict) -> dict:
 def start_one(name: str, command: list, release: Path, config_digest: str, log_dir: Path, active_path: Path | None = None) -> dict:
     env = os.environ.copy()
     env.pop("LD_PRELOAD", None)
+    # Normalize proxy variables (mirror lower/upper case, drop empty overrides, keep loopback in no_proxy)
+    for lo, up in (("http_proxy", "HTTP_PROXY"), ("https_proxy", "HTTPS_PROXY"), ("all_proxy", "ALL_PROXY")):
+        val = (env.get(lo) or env.get(up) or "").strip()
+        if val:
+            env[lo] = val
+            env[up] = val
+        else:
+            env.pop(lo, None)
+            env.pop(up, None)
+    if any(k in env for k in ("http_proxy", "https_proxy", "all_proxy")):
+        raw_np = (env.get("no_proxy") or env.get("NO_PROXY") or "").replace(" ", "")
+        parts = [p for p in raw_np.split(",") if p]
+        for loop in ("localhost", "127.0.0.1", "::1"):
+            if loop not in parts:
+                parts.append(loop)
+        np_val = ",".join(parts)
+        env["no_proxy"] = np_val
+        env["NO_PROXY"] = np_val
     if active_path is not None:
         env["EMBODIED_EDGE_X2_ACTIVE"] = str(active_path)
-    if name == "runtime":
-        # Native Rust r2r in x2-sdk-server links librcl + libaimdk_msgs__*.so and uses
+    if name in ("runtime", "media"):
+        # Native Rust r2r in x2-sdk-server & x2-media-server links librcl + libaimdk_msgs__*.so and uses
         # pure UDPv4 FastDDS profile on 10.0.1.41 to avoid cross-user SHM mutex stalls.
         ld_parts = []
         aimdk_lib = release / "aimdk_msgs/lib"
@@ -246,8 +313,9 @@ def start_one(name: str, command: list, release: Path, config_digest: str, log_d
 def config_digest_for(active: dict) -> str:
     h = hashlib.sha256()
     h.update(json.dumps(active, sort_keys=True).encode())
-    h.update(Path(active["runtime_config"]).read_bytes())
-    h.update(Path(active["policy_config"]).read_bytes())
+    for key in ("runtime_config", "policy_config", "visual_config", "yolo_config", "navi_config"):
+        if active.get(key) and Path(active[key]).is_file():
+            h.update(Path(active[key]).read_bytes())
     return h.hexdigest()
 
 
@@ -290,7 +358,50 @@ def do_start(active: dict, state_file: Path, active_path: Path | None = None):
         if not matches(records["runtime"]) or not Path(active["runtime_socket"]).exists():
             raise RuntimeError(f"x2-sdk-server failed readiness; see {log_dir}/runtime.log")
 
-        # 2. Start policy-runner (--adapter x2-passthrough) and wait for x2-policy.sock
+        # Stagger >= 0.7s before starting second FastDDS participant (x2-media-server)
+        time.sleep(0.7)
+
+        # 2. Start pure-Rust x2-media-server (read-only RGB/Depth/LiDAR/Map HTTP & SSE)
+        media_listen = active.get("media_listen", "127.0.0.1:9741")
+        records["media"] = start_one("media", commands["media"], release, digest, log_dir)
+        atomic_json(state_file, records)
+        until = time.monotonic() + 8.0
+        media_ok = False
+        while time.monotonic() < until and matches(records["media"]):
+            try:
+                with urllib.request.urlopen(f"http://{media_listen}/health", timeout=0.8) as resp:
+                    if json.loads(resp.read()).get("ok") is True:
+                        media_ok = True
+                        break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        if not media_ok:
+            raise RuntimeError(f"x2-media-server failed readiness; see {log_dir}/media.log")
+
+        # 3. Start visual-runner (TRT stereo + 3D projection) and wait for x2-visual.sock
+        records["visual"] = start_one("visual", commands["visual"], release, digest, log_dir)
+        atomic_json(state_file, records)
+        until = time.monotonic() + 8.0
+        while time.monotonic() < until and matches(records["visual"]):
+            if Path(active["visual_socket"]).exists():
+                break
+            time.sleep(0.1)
+        if not matches(records["visual"]) or not Path(active["visual_socket"]).exists():
+            raise RuntimeError(f"visual-runner failed readiness; see {log_dir}/visual.log")
+
+        # 4. Start yolo-runner (2D open-vocab detector) and wait for x2-yolo.sock
+        records["yolo"] = start_one("yolo", commands["yolo"], release, digest, log_dir)
+        atomic_json(state_file, records)
+        until = time.monotonic() + 8.0
+        while time.monotonic() < until and matches(records["yolo"]):
+            if Path(active["yolo_socket"]).exists():
+                break
+            time.sleep(0.1)
+        if not matches(records["yolo"]) or not Path(active["yolo_socket"]).exists():
+            raise RuntimeError(f"yolo-runner failed readiness; see {log_dir}/yolo.log")
+
+        # 5. Start policy-runner (--adapter x2-passthrough) and wait for x2-policy.sock
         records["policy"] = start_one("policy", commands["policy"], release, digest, log_dir)
         atomic_json(state_file, records)
         until = time.monotonic() + 8.0
@@ -301,14 +412,25 @@ def do_start(active: dict, state_file: Path, active_path: Path | None = None):
         if not matches(records["policy"]) or not Path(active["policy_socket"]).exists():
             raise RuntimeError(f"policy-runner failed readiness; see {log_dir}/policy.log")
 
-        # 3. Start control-core (--robot x2) and wait for /health
+        # 6. Start navi-core (SLAM/Exploration/Semantic Mapping/Nav) and wait for x2-navi.sock
+        records["navi"] = start_one("navi", commands["navi"], release, digest, log_dir)
+        atomic_json(state_file, records)
+        until = time.monotonic() + 8.0
+        while time.monotonic() < until and matches(records["navi"]):
+            if Path(active["navi_socket"]).exists():
+                break
+            time.sleep(0.1)
+        if not matches(records["navi"]) or not Path(active["navi_socket"]).exists():
+            raise RuntimeError(f"navi-core failed readiness; see {log_dir}/navi.log")
+
+        # 7. Start control-core (--robot x2) and wait for /health
         records["console"] = start_one("console", commands["console"], release, digest, log_dir, active_path=active_path)
         atomic_json(state_file, records)
         until = time.monotonic() + 12.0
         last_health = None
         console_ready = False
         while time.monotonic() < until:
-            if not all(matches(records[n]) for n in ("runtime", "policy", "console")):
+            if not all(matches(records[n]) for n in ("runtime", "media", "visual", "yolo", "policy", "navi", "console")):
                 raise RuntimeError(f"process exited during startup; see {log_dir}")
             try:
                 req = urllib.request.Request(
@@ -446,7 +568,7 @@ def run(active_path: Path, action: str):
         elif action == "restart":
             do_stop(active, state_file)
             do_start(active, state_file, active_path=active_path)
-        elif action in ("start-sdk", "stop-sdk", "start-policy", "stop-policy", "start-console", "stop-console", "start-agent", "stop-agent"):
+        elif action.startswith(("start-", "stop-")) and action.split("-", 1)[1] in ROLE_MAP:
             op, role = action.split("-", 1)
             do_role(active, state_file, active_path, op, role)
         elif action in ("set-readonly", "set-writable"):

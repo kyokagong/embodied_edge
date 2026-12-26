@@ -96,17 +96,28 @@ def deploy(args):
 
     if not args.stage_only:
         rel = info["release"]
-        start_out = remote(
-            [
-                "su",
-                "-",
-                args.run_user,
-                "-c",
-                f"python3 {shlex.quote(rel + '/tools/manage.py')} --active {shlex.quote(active)} start",
-            ],
-            capture_output=True,
-            text=True,
-        ).stdout
+        # Preserve proxy env vars configured in /home/<run_user>/.bashrc or /root/.bashrc
+        # (non-interactive `su -` otherwise drops them, causing LLM/VLM calls to miss local v2ray).
+        proxy_bootstrap = (
+            f"for rc in /root/.bashrc /home/{shlex.quote(args.run_user)}/.bashrc; do "
+            "[ -r \"$rc\" ] && eval \"$(grep -E '^export (proxy|http_proxy|https_proxy|all_proxy|no_proxy|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)=' \"$rc\" 2>/dev/null)\"; "
+            "done; "
+            "CLEAN_NO_PROXY=\"$(printf '%s' \"${no_proxy:-$NO_PROXY}\" | tr -d ' ')\"; "
+            "for loop in localhost 127.0.0.1 ::1; do "
+            "case \",$CLEAN_NO_PROXY,\" in *\",$loop,\"*) ;; *) CLEAN_NO_PROXY=\"${CLEAN_NO_PROXY:+$CLEAN_NO_PROXY,}$loop\" ;; esac; "
+            "done; "
+            f"su -s /bin/bash {shlex.quote(args.run_user)} -c \""
+            "export http_proxy=\\\"${http_proxy:-$HTTP_PROXY}\\\" "
+            "https_proxy=\\\"${https_proxy:-$HTTPS_PROXY}\\\" "
+            "all_proxy=\\\"${all_proxy:-$ALL_PROXY}\\\" "
+            "no_proxy=\\\"$CLEAN_NO_PROXY\\\" "
+            "HTTP_PROXY=\\\"${http_proxy:-$HTTP_PROXY}\\\" "
+            "HTTPS_PROXY=\\\"${https_proxy:-$HTTPS_PROXY}\\\" "
+            "ALL_PROXY=\\\"${all_proxy:-$ALL_PROXY}\\\" "
+            "NO_PROXY=\\\"$CLEAN_NO_PROXY\\\"; "
+            f"python3 {shlex.quote(rel + '/tools/manage.py')} --active {shlex.quote(active)} start\""
+        )
+        start_out = remote(["bash", "-c", proxy_bootstrap], capture_output=True, text=True).stdout
         info["start"] = json.loads(start_out)
 
         # Prune superseded old releases under <base_dir>/releases/ ONLY after the new release starts healthy.

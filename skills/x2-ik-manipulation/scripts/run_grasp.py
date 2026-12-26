@@ -399,7 +399,10 @@ def main() -> None:
     ap.add_argument("--control-core-url", default=None)
     ap.add_argument("--mode", choices=["grasp", "place", "reach", "gesture"], default="grasp")
     ap.add_argument("--target", default=None, help="Semantic object description, e.g. '矿泉水'")
+    ap.add_argument("--camera", choices=["front_center", "stereo_left", "stereo_right", "rgbd_rgb"], default="stereo_left")
     ap.add_argument("--pixel", nargs=2, type=int, default=None, help="Optional RGB pixel (u v) override")
+    ap.add_argument("--norm1000-point", nargs=2, type=float, default=None, help="Optional upright 0..1000 [u v]")
+    ap.add_argument("--norm1000-bbox", nargs=4, type=float, default=None, help="Optional upright 0..1000 [x1 y1 x2 y2]")
     ap.add_argument("--point-base", nargs=3, type=float, default=None, help="Direct base_link [x y z] target (m)")
     ap.add_argument("--delta-base", nargs=3, type=float, default=None, help="Relative [dx dy dz] shift (m) for reach")
     ap.add_argument("--gesture", default=None, help="Named gesture for --mode gesture")
@@ -533,8 +536,28 @@ def main() -> None:
         else:
             if not args.target:
                 raise SystemExit("--target or --point-base is required for grasp mode")
-            loc = locate_target(cfg, args.target, tuple(args.pixel) if args.pixel else None)
-            if not loc["reachable"]:
+            loc = locate_target(
+                cfg,
+                args.target,
+                pixel_override=tuple(args.pixel) if args.pixel else None,
+                norm1000_point=tuple(args.norm1000_point) if args.norm1000_point else None,
+                norm1000_bbox=tuple(args.norm1000_bbox) if args.norm1000_bbox else None,
+                camera=args.camera,
+            )
+            if not loc.get("ok"):
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "stage": "vision_locate",
+                            "reason": loc.get("error", "vision_locate_failed"),
+                            "loc": loc,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return
+            if not loc.get("reachable"):
                 print(
                     json.dumps(
                         {
@@ -549,6 +572,8 @@ def main() -> None:
                 return
         arm = args.arm or loc["recommended_arm"]
         obs = ObstacleMap.from_live_sensors(cfg, cc, tel, target_point_base=loc["point_base_m"], active_arm=arm) if use_obs else None
+        if obs is not None and obs.z_surface_m is None and isinstance(loc.get("shelf_plane"), dict) and loc["shelf_plane"].get("ok"):
+            obs.z_surface_m = float(loc["shelf_plane"]["z_mean_m"])
         plan = plan_grasp_sequence(
             cfg,
             arm=arm,

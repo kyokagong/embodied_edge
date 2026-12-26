@@ -1,14 +1,21 @@
-//! Lingxi X2 Phase 1 runtime server (`x2-sdk-server`).
+//! Lingxi X2 runtime server (`x2-sdk-server`).
 //! Owns the exclusive writer flock lock, read-only/writable config gate,
+//! multi-upstream `motion_owner` arbitration (`PolicyRunner` vs `NaviCore`),
 //! deterministic 50 Hz state machine, Fail-Closed safety checks, structured JSONL journals,
-//! and managed ROS 2 I/O + read-only vision/LiDAR media worker subprocesses.
+//! and 100% native Rust ROS 2 (`r2r`) AimDK I/O.
+//! High-bandwidth read-only media streaming runs in the independent `x2-media-server` process.
+pub mod media_codec;
+#[cfg(feature = "x2-ros2")]
+pub mod media_server;
 #[cfg(feature = "x2-ros2")]
 pub mod ros2_native;
 pub mod state_machine;
+pub mod v4l2_capture;
 
 use edge_core::{
     policy_rpc::{clock_ns, read_frame, write_frame},
     x2::*,
+    x2_nav::MotionOwner,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,22 +32,15 @@ use std::{
             ffi::OsStrExt,
             fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             net::{SocketAddr as UnixSocketAddr, UnixDatagram, UnixListener, UnixStream},
-            process::CommandExt,
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
-};
-#[cfg(not(feature = "x2-ros2"))]
-use std::{
-    io::{BufRead, BufReader},
-    process::ChildStdin,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -57,8 +57,6 @@ pub struct X2RuntimeConfig {
     pub firmware_version: String,
     #[serde(default = "default_python")]
     pub python: PathBuf,
-    #[serde(default)]
-    pub ros_bridge: Option<PathBuf>,
     #[serde(default)]
     pub media_bridge: Option<PathBuf>,
     #[serde(default)]
@@ -113,14 +111,6 @@ fn default_claw_vel() -> f64 {
 
 fn now_mono_ms() -> u64 {
     clock_ns().unwrap_or(0) / 1_000_000
-}
-
-struct ManagedChild(std::process::Child);
-impl Drop for ManagedChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 struct SocketGuard {
@@ -200,8 +190,6 @@ enum RosActionSink {
     None,
     #[cfg(feature = "x2-ros2")]
     Native(std::sync::mpsc::Sender<RosAction>),
-    #[cfg(not(feature = "x2-ros2"))]
-    Subprocess(ChildStdin),
 }
 
 fn send_ros_actions(
@@ -223,13 +211,6 @@ fn send_ros_actions(
             #[cfg(feature = "x2-ros2")]
             RosActionSink::Native(tx) => {
                 let _ = tx.send(action.clone());
-            }
-            #[cfg(not(feature = "x2-ros2"))]
-            RosActionSink::Subprocess(stdin) => {
-                if let Ok(line) = serde_json::to_string(action) {
-                    let _ = writeln!(stdin, "{line}");
-                    let _ = stdin.flush();
-                }
             }
         }
         let should_log = match action {
@@ -261,58 +242,6 @@ fn send_ros_actions(
                 }),
             );
         }
-    }
-}
-
-fn configure_ros_env(cmd: &mut Command, cfg: &X2RuntimeConfig) {
-    let ros_py = "/opt/ros/humble/lib/python3.10/site-packages:/opt/ros/humble/local/lib/python3.10/dist-packages";
-    let mut py_parts: Vec<String> = Vec::new();
-    if let Some(dir) = &cfg.aimdk_python_dir {
-        py_parts.push(dir.display().to_string());
-    }
-    py_parts.push(ros_py.into());
-    if let Ok(existing) = std::env::var("PYTHONPATH") {
-        if !existing.is_empty() {
-            py_parts.push(existing);
-        }
-    }
-    cmd.env("PYTHONPATH", py_parts.join(":"));
-
-    let mut ld_parts: Vec<String> = Vec::new();
-    if let Some(dir) = &cfg.aimdk_lib_dir {
-        ld_parts.push(dir.display().to_string());
-    }
-    ld_parts.push("/opt/ros/humble/lib/aarch64-linux-gnu".into());
-    ld_parts.push("/opt/ros/humble/lib".into());
-    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
-        if !existing.is_empty() {
-            ld_parts.push(existing);
-        }
-    }
-    cmd.env("LD_LIBRARY_PATH", ld_parts.join(":"));
-    cmd.env("ROS_DISTRO", "humble");
-    cmd.env("ROS_VERSION", "2");
-    cmd.env("ROS_PYTHON_VERSION", "3");
-    cmd.env("ROS_LOCALHOST_ONLY", "0");
-    cmd.env("RMW_IMPLEMENTATION", "rmw_fastrtps_cpp");
-    if let Some(dds) = &cfg.dds_profile {
-        cmd.env("FASTRTPS_DEFAULT_PROFILES_FILE", dds);
-    }
-    cmd.env_remove("LD_PRELOAD");
-}
-
-fn attach_pdeathsig(cmd: &mut Command) {
-    let parent = std::process::id() as libc::pid_t;
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent {
-                return Err(std::io::Error::other("x2_runtime_parent_exited"));
-            }
-            Ok(())
-        });
     }
 }
 
@@ -446,44 +375,17 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
     let ros_stdin: Arc<Mutex<RosActionSink>> = Arc::new(Mutex::new(RosActionSink::None));
     #[cfg(feature = "x2-ros2")]
     let mut native_ros_handle: Option<ros2_native::NativeRosHandle> = None;
-    #[cfg(not(feature = "x2-ros2"))]
-    let mut _ros_child: Option<ManagedChild> = None;
-    let mut _media_child: Option<ManagedChild> = None;
-    #[cfg(not(feature = "x2-ros2"))]
-    let mut ros_reader_handle: Option<thread::JoinHandle<()>> = None;
 
     if !cfg.mock_mode {
-        // Spawn isolated Pipeline B + C read-only media worker BEFORE initializing native
-        // FastDDS sockets in this process so x2_media_bridge.py never inherits open DDS FDs.
-        if let Some(media_bridge) = &cfg.media_bridge {
-            let media_addr: SocketAddr = cfg
-                .media_listen
-                .parse()
-                .map_err(|_| "x2_invalid_media_listen")?;
-            let mut cmd = Command::new(&cfg.python);
-            cmd.arg("-u")
-                .arg(media_bridge)
-                .arg("--host")
-                .arg(media_addr.ip().to_string())
-                .arg("--port")
-                .arg(media_addr.port().to_string())
-                .arg("--lidar-topic")
-                .arg(&cfg.lidar_topic);
-            configure_ros_env(&mut cmd, &cfg);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit());
-            attach_pdeathsig(&mut cmd);
-            let child = ManagedChild(
-                cmd.spawn()
-                    .map_err(|e| format!("x2_spawn_media_bridge: {e}"))?,
-            );
-            _media_child = Some(child);
+        #[cfg(not(feature = "x2-ros2"))]
+        {
+            return Err("x2_ros2_feature_required_for_live_mode".into());
         }
 
         #[cfg(feature = "x2-ros2")]
         {
             // Native Rust r2r ROS 2 I/O (aligned with Q1; zero Python bridge subprocess).
+            // Media streaming is served independently by pure-Rust `x2-media-server` on `cfg.media_listen`.
             let sm_cb = sm.clone();
             let sink_cb = ros_stdin.clone();
             let cmd_log_cb = cmd_log.clone();
@@ -514,106 +416,6 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
             *ros_stdin.lock().unwrap() = RosActionSink::Native(handle.action_tx.clone());
             native_ros_handle = Some(handle);
         }
-
-        #[cfg(not(feature = "x2-ros2"))]
-        // Fallback: legacy Python ROS 2 bridge when compiled without `x2-ros2` feature
-        if let Some(ros_bridge) = &cfg.ros_bridge {
-            let mut cmd = Command::new(&cfg.python);
-            cmd.arg("-u").arg(ros_bridge);
-            if cfg.writable {
-                cmd.arg("--writable");
-            }
-            configure_ros_env(&mut cmd, &cfg);
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit());
-            attach_pdeathsig(&mut cmd);
-            let mut child = ManagedChild(
-                cmd.spawn()
-                    .map_err(|e| format!("x2_spawn_ros_bridge: {e}"))?,
-            );
-            if let Some(st) = child.0.stdin.take() {
-                *ros_stdin.lock().unwrap() = RosActionSink::Subprocess(st);
-            }
-            let stdout = child.0.stdout.take().ok_or("x2_ros_bridge_stdout_missing")?;
-            let sm_r = sm.clone();
-            let stdin_r = ros_stdin.clone();
-            let cmd_log_r = cmd_log.clone();
-            let fault_log_r = fault_log.clone();
-            ros_reader_handle = Some(thread::spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                let mut last_vel_log = 0u64;
-                let mut last_upper_log = 0u64;
-                loop {
-                    let mut line = String::new();
-                    match reader.by_ref().take(262_144).read_line(&mut line) {
-                        Ok(0) => {
-                            append_journal(
-                                &fault_log_r,
-                                &json!({"event": "ros_bridge_eof", "mono_ms": now_mono_ms()}),
-                            );
-                            break;
-                        }
-                        Ok(_) => {
-                            let Ok(val) = serde_json::from_str::<Value>(&line) else {
-                                continue;
-                            };
-                            let now_ms = now_mono_ms();
-                            match val["kind"].as_str() {
-                                Some("telemetry") => {
-                                    if let Ok(frame) =
-                                        serde_json::from_value::<RosTelemetryFrame>(val["frame"].clone())
-                                    {
-                                        sm_r.lock().unwrap().update_telemetry(frame, now_ms);
-                                    }
-                                }
-                                Some("service_result") => {
-                                    if let Ok(res) =
-                                        serde_json::from_value::<ServiceResult>(val["result"].clone())
-                                    {
-                                        append_journal(
-                                            &cmd_log_r,
-                                            &json!({
-                                                "event": "aimdk_service_result",
-                                                "mono_ms": now_ms,
-                                                "op": res.op,
-                                                "req_id": res.req_id,
-                                                "ok": res.ok,
-                                                "code": res.code,
-                                                "status": res.status,
-                                                "message": res.message,
-                                            }),
-                                        );
-                                        let (actions, epoch) = {
-                                            let mut g = sm_r.lock().unwrap();
-                                            let acts = g.on_service_result(res, now_ms);
-                                            (acts, g.execution_epoch)
-                                        };
-                                        send_ros_actions(
-                                            &stdin_r,
-                                            &cmd_log_r,
-                                            &actions,
-                                            epoch,
-                                            &mut last_vel_log,
-                                            &mut last_upper_log,
-                                        );
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(e) => {
-                            append_journal(
-                                &fault_log_r,
-                                &json!({"event": "ros_bridge_read_error", "error": e.to_string(), "mono_ms": now_mono_ms()}),
-                            );
-                            break;
-                        }
-                    }
-                }
-            }));
-            _ros_child = Some(child);
-        }
     } else {
         // Seed mock telemetry in mock_mode for deterministic local testing
         let now_ms = now_mono_ms();
@@ -622,33 +424,36 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
         g.update_telemetry(mock_telemetry_frame(now_ms), now_ms);
     }
 
-    // Background media health polling thread (4 Hz)
+    // Background media health polling thread (4 Hz against independent `x2-media-server`)
     let media_stop = Arc::new(AtomicBool::new(false));
-    let media_thread = if !cfg.mock_mode && cfg.media_bridge.is_some() {
-        let media_addr: SocketAddr = cfg.media_listen.parse().unwrap();
-        let sm_m = sm.clone();
-        let stop_m = media_stop.clone();
-        Some(thread::spawn(move || {
-            while !stop_m.load(Ordering::Acquire) {
-                if let Some(health) = fetch_media_health(media_addr) {
-                    let mut g = sm_m.lock().unwrap();
-                    g.media_connected = true;
-                    if let Ok(vis) =
-                        serde_json::from_value::<Vec<X2VisionStreamHealth>>(health["vision"].clone())
-                    {
-                        g.vision_health = vis;
+    let media_thread = if !cfg.mock_mode {
+        if let Ok(media_addr) = cfg.media_listen.parse::<SocketAddr>() {
+            let sm_m = sm.clone();
+            let stop_m = media_stop.clone();
+            Some(thread::spawn(move || {
+                while !stop_m.load(Ordering::Acquire) {
+                    if let Some(health) = fetch_media_health(media_addr) {
+                        let mut g = sm_m.lock().unwrap();
+                        g.media_connected = true;
+                        if let Ok(vis) =
+                            serde_json::from_value::<Vec<X2VisionStreamHealth>>(health["vision"].clone())
+                        {
+                            g.vision_health = vis;
+                        }
+                        if let Ok(lid) =
+                            serde_json::from_value::<X2LidarHealth>(health["lidar"].clone())
+                        {
+                            g.lidar_health = lid;
+                        }
+                    } else {
+                        sm_m.lock().unwrap().media_connected = false;
                     }
-                    if let Ok(lid) =
-                        serde_json::from_value::<X2LidarHealth>(health["lidar"].clone())
-                    {
-                        g.lidar_health = lid;
-                    }
-                } else {
-                    sm_m.lock().unwrap().media_connected = false;
+                    thread::sleep(Duration::from_millis(250));
                 }
-                thread::sleep(Duration::from_millis(250));
-            }
-        }))
+            }))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -688,6 +493,7 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
                                         code: 0,
                                         status: 1,
                                         message: "mock_ok".into(),
+                                        payload: None,
                                     },
                                     now_ms,
                                 ));
@@ -701,6 +507,7 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
                                         code: 0,
                                         status: 1,
                                         message: "mock_ok".into(),
+                                        payload: None,
                                     },
                                     now_ms,
                                 ));
@@ -766,9 +573,13 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
                             let res = (|| -> Result<Value, String> {
                                 let cmd: X2Command = serde_json::from_value(req["command"].clone())
                                     .map_err(|e| format!("x2_invalid_command: {e}"))?;
+                                let caller = req
+                                    .get("caller")
+                                    .and_then(|v| serde_json::from_value::<MotionOwner>(v.clone()).ok())
+                                    .unwrap_or(MotionOwner::PolicyRunner);
                                 let (actions, epoch, snap) = {
                                     let mut g = sm.lock().unwrap();
-                                    let mut acts = g.handle_command(cmd, now_ms)?;
+                                    let mut acts = g.handle_command_from(caller, cmd, now_ms)?;
                                     if mock_mode {
                                         let mut extra = Vec::new();
                                         for a in &acts {
@@ -782,6 +593,7 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
                                                             code: 0,
                                                             status: 1,
                                                             message: "mock_ok".into(),
+                                                            payload: None,
                                                         },
                                                         now_ms,
                                                     ));
@@ -795,6 +607,7 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
                                                             code: 0,
                                                             status: 1,
                                                             message: "mock_ok".into(),
+                                                            payload: None,
                                                         },
                                                         now_ms,
                                                     ));
@@ -833,6 +646,10 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
                                 }
                             };
                             let _ = write_frame(&mut stream, &reply);
+                        }
+                        Some("last_stored_map_query") => {
+                            let val = sm.lock().unwrap().last_stored_map_query.clone();
+                            let _ = write_frame(&mut stream, &json!({"ok": true, "result": val}));
                         }
                         _ => {
                             let _ =
@@ -881,14 +698,6 @@ pub fn run(config_path: &Path, socket: &Path, shutdown: &'static AtomicBool) -> 
     if let Some(mut h) = native_ros_handle {
         h.stop_and_join();
     }
-    #[cfg(not(feature = "x2-ros2"))]
-    {
-        drop(_ros_child);
-        if let Some(t) = ros_reader_handle {
-            let _ = t.join();
-        }
-    }
-    drop(_media_child);
     drop(owner_lock);
     Ok(())
 }
@@ -1030,5 +839,9 @@ fn mock_telemetry_frame(now_ms: u64) -> RosTelemetryFrame {
                 })
                 .collect(),
         }),
+        task_master: None,
+        lidar_odom: None,
+        mapping_odom: None,
+        pnc_response: None,
     }
 }

@@ -22,5 +22,6 @@ pub mod policy_rpc;
 pub mod bumi;
 
 pub mod x2;
+pub mod x2_nav;
 
 pub mod controller;

@@ -451,10 +451,13 @@
             ? `<span class="agent-chip ok">${escHtml(m.api_key_masked || '已存')}</span>`
             : `<span class="agent-chip blue">ENV:${escHtml(m.api_key_env || '')}</span>`
           : '<span class="agent-chip warn">未配置 Key</span>';
+        const providerCell = m.provider === 'amazon_bedrock'
+          ? `<code>amazon_bedrock</code>${m.aws_region ? `<br><small style="color:#7e9bb5">${escHtml(m.aws_region)}</small>` : ''}`
+          : `<code>${escHtml(m.provider)}</code>`;
         tr.innerHTML =
           `<td><code>${escHtml(m.id)}</code>${isDef ? ' <span class="agent-chip ok">默认</span>' : ''}</td>` +
           `<td>${escHtml(m.name)}<br><small style="color:#7e9bb5">${escHtml(m.model)}</small></td>` +
-          `<td><code>${escHtml(m.provider)}</code></td>` +
+          `<td>${providerCell}</td>` +
           `<td><code>${escHtml(m.default_thinking_level || 'low')}</code></td>` +
           `<td>${keyInfo}</td>` +
           `<td class="agent-model-actions">` +
@@ -486,11 +489,83 @@
     setVal('agent-cfg-safety-keywords', (cfg.safety_keywords || []).join(', '));
   }
 
+  function bedrockBaseUrlForRegion(region) {
+    const r = String(region || '').trim();
+    return r ? `https://bedrock-runtime.${r}.amazonaws.com/openai/v1` : '';
+  }
+
+  function inferBedrockRegionFromUrl(url) {
+    const m = String(url || '').trim().match(/^https?:\/\/bedrock-(?:runtime|mantle)\.([a-z0-9-]+)\./i);
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  function isDefaultOrAutoBaseUrl(url) {
+    const u = String(url || '').trim();
+    if (!u) return true;
+    return u === 'https://api.openai.com/v1'
+      || u === 'https://generativelanguage.googleapis.com/v1beta'
+      || /^https:\/\/bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com\/openai\/v1$/i.test(u);
+  }
+
+  function syncProviderFormUI(autoFillBaseUrl = false, defaultEmptyRegion = false) {
+    const provider = $('agent-m-provider')?.value || 'openai_compat';
+    const regionWrap = $('agent-m-aws-region-wrap');
+    const regionInput = $('agent-m-aws-region');
+    const baseInput = $('agent-m-base-url');
+    const baseLabel = $('agent-m-base-url-label');
+    const modelInput = $('agent-m-model');
+    const keyInput = $('agent-m-api-key');
+    const envInput = $('agent-m-api-key-env');
+    const isBedrock = provider === 'amazon_bedrock';
+
+    if (regionWrap) regionWrap.hidden = !isBedrock;
+
+    if (isBedrock) {
+      if (defaultEmptyRegion && regionInput && !regionInput.value.trim()) {
+        regionInput.value = inferBedrockRegionFromUrl(baseInput?.value) || 'us-east-1';
+      }
+      const region = regionInput?.value.trim() || '';
+      if (autoFillBaseUrl && baseInput && region && isDefaultOrAutoBaseUrl(baseInput.value)) {
+        baseInput.value = bedrockBaseUrlForRegion(region);
+      }
+      if (baseLabel) {
+        baseLabel.innerHTML = 'API Base URL（默认按 AWS 区域生成 <code>https://bedrock-runtime.&lt;region&gt;.amazonaws.com/openai/v1</code>，也可改填 Mantle 端点 <code>https://bedrock-mantle.&lt;region&gt;.api.aws/v1</code>）';
+      }
+      if (baseInput) baseInput.placeholder = 'https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1';
+      if (modelInput) modelInput.placeholder = '如 openai.gpt-oss-120b-1:0 / us.anthropic.claude-sonnet-4-20250514-v1:0';
+      if (keyInput) keyInput.placeholder = 'Amazon Bedrock API Key (Bearer Token)';
+      if (envInput) envInput.placeholder = '默认可留空自动读 AWS_BEARER_TOKEN_BEDROCK';
+    } else if (provider === 'gemini_native') {
+      if (autoFillBaseUrl && baseInput && isDefaultOrAutoBaseUrl(baseInput.value)) {
+        baseInput.value = 'https://generativelanguage.googleapis.com/v1beta';
+      }
+      if (baseLabel) {
+        baseLabel.innerHTML = 'API Base URL（Google Gemini 原生填 <code>https://generativelanguage.googleapis.com/v1beta</code>）';
+      }
+      if (baseInput) baseInput.placeholder = 'https://generativelanguage.googleapis.com/v1beta';
+      if (modelInput) modelInput.placeholder = '如 gemini-2.5-flash / gemini-2.5-pro';
+      if (keyInput) keyInput.placeholder = 'AIza...';
+      if (envInput) envInput.placeholder = '如 GEMINI_API_KEY';
+    } else {
+      if (autoFillBaseUrl && baseInput && /^https:\/\/bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com\/openai\/v1$/i.test(baseInput.value.trim())) {
+        baseInput.value = 'https://api.openai.com/v1';
+      }
+      if (baseLabel) {
+        baseLabel.innerHTML = 'API Base URL（百炼 OpenAI 兼容填 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code>，切勿填控制台网页地址）';
+      }
+      if (baseInput) baseInput.placeholder = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+      if (modelInput) modelInput.placeholder = '如 gemini-2.5-flash / gpt-4o-mini / qwen-plus';
+      if (keyInput) keyInput.placeholder = 'sk-... / AIza...';
+      if (envInput) envInput.placeholder = '如 GEMINI_API_KEY / OPENAI_API_KEY';
+    }
+  }
+
   function fillModelEditor(m) {
     const setVal = (id, v) => { const el = $(id); if (el) el.value = v ?? ''; };
     setVal('agent-m-id', m.id);
     setVal('agent-m-name', m.name);
     setVal('agent-m-provider', m.provider || 'openai_compat');
+    setVal('agent-m-aws-region', m.aws_region || inferBedrockRegionFromUrl(m.base_url) || '');
     setVal('agent-m-base-url', m.base_url);
     setVal('agent-m-model', m.model);
     setVal('agent-m-api-key', '');
@@ -500,8 +575,9 @@
     setVal('agent-m-temp', String(m.temperature ?? 0.1));
     const vis = $('agent-m-vision');
     if (vis) vis.checked = m.supports_vision !== false;
+    syncProviderFormUI(false);
     const msg = $('agent-cfg-status');
-    if (msg) msg.textContent = `正在编辑模型 ${m.id}（API Key 留空将保留已保存密钥）`;
+    if (msg) msg.textContent = m.id ? `正在编辑模型 ${m.id}（API Key 留空将保留已保存密钥）` : '正在新建模型配置';
   }
 
   async function refreshAgent() {
@@ -1395,20 +1471,44 @@
       }
     });
 
+    // Config Page: Provider / AWS Region auto-fill
+    $('agent-m-provider')?.addEventListener('change', () => {
+      syncProviderFormUI(true, true);
+    });
+    $('agent-m-aws-region')?.addEventListener('input', () => {
+      if ($('agent-m-provider')?.value === 'amazon_bedrock') {
+        syncProviderFormUI(true, false);
+      }
+    });
+    syncProviderFormUI(false, false);
+
     // Config Page: Save Model
     $('agent-m-save-btn')?.addEventListener('click', async () => {
       const status = $('agent-cfg-status');
       const id = $('agent-m-id')?.value.trim() || '';
-      const base_url = $('agent-m-base-url')?.value.trim() || '';
+      const provider = $('agent-m-provider')?.value || 'openai_compat';
+      const aws_region = provider === 'amazon_bedrock'
+        ? ($('agent-m-aws-region')?.value.trim() || null)
+        : null;
+      let base_url = $('agent-m-base-url')?.value.trim() || '';
+      if (!base_url && provider === 'amazon_bedrock' && aws_region) {
+        base_url = bedrockBaseUrlForRegion(aws_region);
+        if ($('agent-m-base-url')) $('agent-m-base-url').value = base_url;
+      }
       const model = $('agent-m-model')?.value.trim() || '';
       if (!id || !base_url || !model) {
-        if (status) status.textContent = '✗ 请填写模型 ID、Base URL 和模型名';
+        if (status) {
+          status.textContent = provider === 'amazon_bedrock'
+            ? '✗ 请填写模型 ID、AWS 区域（或 Base URL）和模型名'
+            : '✗ 请填写模型 ID、Base URL 和模型名';
+        }
         return;
       }
       const patch = {
         id,
         name: $('agent-m-name')?.value.trim() || id,
-        provider: $('agent-m-provider')?.value || 'openai_compat',
+        provider,
+        aws_region,
         base_url,
         model,
         api_key: $('agent-m-api-key')?.value.trim() || null,
@@ -1437,6 +1537,7 @@
         id: '',
         name: '',
         provider: 'openai_compat',
+        aws_region: '',
         base_url: 'https://api.openai.com/v1',
         model: '',
         api_key_env: '',

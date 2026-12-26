@@ -508,6 +508,9 @@
   font-size: 12px;
   color: #b5cfe3;
 }
+.agent-cfg-form label[hidden] {
+  display: none;
+}
 .agent-cfg-form input,
 .agent-cfg-form select,
 .agent-cfg-form textarea {

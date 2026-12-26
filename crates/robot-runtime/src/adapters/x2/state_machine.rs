@@ -1,7 +1,8 @@
 //! Deterministic state machine, fail-closed safety gates, bounds/URDF clamping,
 //! bumpless transfer, dead-man switch, and 6-step StopAndStand convergence for Lingxi X2.
-use edge_core::x2::*;
+use edge_core::{x2::*, x2_nav::*};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const CONTROL_DT_S: f64 = 0.02; // 50 Hz
 pub const ZERO_VEL_TAIL_FRAMES: u32 = 10; // 200 ms at 50 Hz
@@ -10,6 +11,11 @@ pub const STOP_RETRY_INTERVAL_MS: u64 = 250;
 pub const MODE_TRANSITION_TIMEOUT_MS: u64 = 4000;
 pub const IPC_LOCOMOTION_WATCHDOG_MS: u64 = 300;
 pub const IPC_UPPER_WATCHDOG_MS: u64 = 1500;
+/// Grace window for AimDK MC to switch from a sticky timed-out external source (`app_proxy`/`rc`)
+/// to `embodied_edge.x2` after we register and publish non-zero velocity.
+pub const SOURCE_TAKEOVER_GRACE_MS: u64 = 1200;
+/// Cooldown duration after confirmed active external preemption before commands may retry takeover.
+pub const ACTIVE_PREEMPT_COOLDOWN_MS: u64 = 1500;
 
 /// AimDK SetMcAction transient busy codes that allow bounded retry during StopAndStand.
 pub fn is_retryable_mc_busy(code: i64) -> bool {
@@ -113,6 +119,31 @@ pub struct RawJointTempGroup {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawTaskMasterState {
+    pub received_mono_ms: u64,
+    pub main_state: u8,
+    pub sub_state: u8,
+    pub slam_state: u8,
+    pub loc_map_id: u64,
+    pub loc_map_name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawOdometry {
+    pub received_mono_ms: u64,
+    pub pose: MapWorldPose,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawPncResponse {
+    pub received_mono_ms: u64,
+    pub task_type: u8,
+    pub task_id: u64,
+    pub map_id: u64,
+    pub task_status: u8,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct RosTelemetryFrame {
     #[serde(default)]
     pub arm: Option<RawJointGroup>,
@@ -140,6 +171,14 @@ pub struct RosTelemetryFrame {
     pub pmu: Option<RawPmuState>,
     #[serde(default)]
     pub hds: Option<RawHdsState>,
+    #[serde(default)]
+    pub task_master: Option<RawTaskMasterState>,
+    #[serde(default)]
+    pub lidar_odom: Option<RawOdometry>,
+    #[serde(default)]
+    pub mapping_odom: Option<RawOdometry>,
+    #[serde(default)]
+    pub pnc_response: Option<RawPncResponse>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -150,6 +189,13 @@ pub enum RosAction {
         name: String,
         priority: u32,
         timeout_ms: u32,
+    },
+    SetInputSourceEnabled {
+        req_id: u64,
+        name: String,
+        priority: u32,
+        timeout_ms: u32,
+        enable: bool,
     },
     SetMcAction {
         req_id: u64,
@@ -169,7 +215,28 @@ pub enum RosAction {
         arm_pos: [f64; 14],
         hand_pos: Vec<f64>,
     },
-    PubPncStop,
+    PubIntegratedCommand {
+        data: String,
+    },
+    PubRelocalizationPose {
+        u: f64,
+        v: f64,
+        yaw_rad: f64,
+    },
+    PubPncTaskRequest {
+        task_type: u8,
+        task_request: u8,
+        pnc_mode: u8,
+        task_id: u64,
+        map_id: u64,
+        target: MapWorldPose,
+        radius_m: f64,
+        max_forward_speed: f32,
+    },
+    QueryStoredMap {
+        req_id: u64,
+        map_name: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -181,6 +248,8 @@ pub struct ServiceResult {
     pub status: i32,
     #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub payload: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,9 +272,15 @@ pub struct X2StateMachine {
     pub default_max_claw_vel_per_s: f64,
 
     pub state: X2RuntimeState,
+    pub motion_owner: MotionOwner,
     pub execution_epoch: u64,
     pub input_source_registered: bool,
     pub input_source_inflight: Option<u64>,
+    pub input_source_disabled_for_pnc: bool,
+    mc_source_acquired: bool,
+    takeover_started_ms: Option<u64>,
+    active_preempt_source: Option<String>,
+    active_preempt_until_ms: u64,
     pub stop_state: StopState,
     pub stop_error: Option<String>,
     pub published_velocity_count: u64,
@@ -244,6 +319,14 @@ pub struct X2StateMachine {
     stop_deadline_ms: u64,
     last_stop_mc_error: Option<String>,
     last_fault_error: Option<String>,
+
+    // Navigation & SLAM runtime tracking
+    pub active_nav_task_id: Option<u64>,
+    pub active_nav_map_id: Option<u64>,
+    pub requested_nav_target: Option<MapWorldPose>,
+    pending_reloc_pose: Option<(u64, MapPixelPose)>,
+    pub last_nav_error: Option<String>,
+    pub last_stored_map_query: Option<(u64, Value)>,
 }
 
 impl X2StateMachine {
@@ -281,9 +364,15 @@ impl X2StateMachine {
             default_max_arm_vel_rad_s,
             default_max_claw_vel_per_s,
             state: initial_state,
+            motion_owner: MotionOwner::None,
             execution_epoch: 0,
             input_source_registered: false,
             input_source_inflight: None,
+            input_source_disabled_for_pnc: false,
+            mc_source_acquired: false,
+            takeover_started_ms: None,
+            active_preempt_source: None,
+            active_preempt_until_ms: 0,
             stop_state: initial_stop,
             stop_error: None,
             published_velocity_count: 0,
@@ -318,6 +407,12 @@ impl X2StateMachine {
             stop_deadline_ms: 0,
             last_stop_mc_error: None,
             last_fault_error: None,
+            active_nav_task_id: None,
+            active_nav_map_id: None,
+            requested_nav_target: None,
+            pending_reloc_pose: None,
+            last_nav_error: None,
+            last_stored_map_query: None,
         }
     }
 
@@ -350,8 +445,31 @@ impl X2StateMachine {
         if frame.imu_chest.is_some() {
             self.telemetry.imu_chest = frame.imu_chest;
         }
-        if frame.mc.is_some() {
-            self.telemetry.mc = frame.mc;
+        if let Some(mc) = frame.mc {
+            let src = mc.input_source_name.as_str();
+            if src == INPUT_SOURCE_NAME {
+                self.mc_source_acquired = true;
+                self.takeover_started_ms = None;
+                self.active_preempt_source = None;
+                self.active_preempt_until_ms = 0;
+            } else if src == "linkswarm" {
+                self.mc_source_acquired = false;
+                self.takeover_started_ms = None;
+            } else if EXTERNAL_PREEMPT_SOURCES.contains(&src) {
+                // AimDK MC retains the last input_source_name even after timeout (>1000ms).
+                // Only treat as immediate live preemption when we ALREADY held MC ownership
+                // and MC switched back to `rc` / `app_proxy` mid-motion.
+                if self.mc_source_acquired {
+                    self.mc_source_acquired = false;
+                    self.takeover_started_ms = None;
+                    self.active_preempt_source = Some(src.to_string());
+                    self.active_preempt_until_ms = now_ms + ACTIVE_PREEMPT_COOLDOWN_MS;
+                }
+            } else {
+                self.mc_source_acquired = false;
+                self.takeover_started_ms = None;
+            }
+            self.telemetry.mc = Some(mc);
         }
         if frame.sm.is_some() {
             self.telemetry.sm = frame.sm;
@@ -361,6 +479,37 @@ impl X2StateMachine {
         }
         if frame.hds.is_some() {
             self.telemetry.hds = frame.hds;
+        }
+        if frame.task_master.is_some() {
+            self.telemetry.task_master = frame.task_master;
+        }
+        if frame.lidar_odom.is_some() {
+            self.telemetry.lidar_odom = frame.lidar_odom;
+        }
+        if frame.mapping_odom.is_some() {
+            self.telemetry.mapping_odom = frame.mapping_odom;
+        }
+        if let Some(pnc) = frame.pnc_response {
+            if matches!(
+                pnc.task_status,
+                PNC_STATUS_FINISHED | PNC_STATUS_FAILED | PNC_STATUS_RECOVERY_TIMEOUT
+            ) && self.active_nav_task_id == Some(pnc.task_id)
+            {
+                if pnc.task_status != PNC_STATUS_FINISHED {
+                    self.last_nav_error = Some(format!(
+                        "pnc_task_{}:task_id={}",
+                        pnc_status_label(pnc.task_status).to_ascii_lowercase(),
+                        pnc.task_id
+                    ));
+                }
+                self.active_nav_task_id = None;
+                if self.motion_owner == MotionOwner::NaviCore
+                    && self.state != X2RuntimeState::Locomotion
+                {
+                    self.motion_owner = MotionOwner::None;
+                }
+            }
+            self.telemetry.pnc_response = Some(pnc);
         }
     }
 
@@ -386,11 +535,19 @@ impl X2StateMachine {
         if now_ms.saturating_sub(mc.received_mono_ms) > MC_STALE_MS {
             return None;
         }
-        if EXTERNAL_PREEMPT_SOURCES.contains(&mc.input_source_name.as_str()) {
-            Some(mc.input_source_name.clone())
-        } else {
-            None
+        // `linkswarm` (priority 90) is exclusive per official AimDK spec and cannot be taken over.
+        if mc.input_source_name == "linkswarm" {
+            return Some("linkswarm".into());
         }
+        // For `app_proxy` (60) and `rc` (80), MC keeps the name forever after timeout until
+        // another registered source sends a non-zero command. Report preemption only when active
+        // preemption was confirmed (either mid-motion switch-back or takeover grace timeout).
+        if let Some(src) = &self.active_preempt_source {
+            if now_ms < self.active_preempt_until_ms && mc.input_source_name == *src {
+                return Some(src.clone());
+            }
+        }
+        None
     }
 
     pub fn is_hds_fatal(&self) -> bool {
@@ -621,7 +778,22 @@ impl X2StateMachine {
     }
 
     pub fn ensure_input_source(&mut self, actions: &mut Vec<RosAction>) {
-        if !self.writable || self.input_source_registered || self.input_source_inflight.is_some() {
+        if !self.writable {
+            return;
+        }
+        if self.input_source_disabled_for_pnc {
+            self.input_source_disabled_for_pnc = false;
+            let req_id = self.alloc_req_id();
+            actions.push(RosAction::SetInputSourceEnabled {
+                req_id,
+                name: INPUT_SOURCE_NAME.into(),
+                priority: INPUT_SOURCE_PRIORITY,
+                timeout_ms: INPUT_SOURCE_TIMEOUT_MS,
+                enable: true,
+            });
+            return;
+        }
+        if self.input_source_registered || self.input_source_inflight.is_some() {
             return;
         }
         let req_id = self.alloc_req_id();
@@ -634,13 +806,44 @@ impl X2StateMachine {
         });
     }
 
-    /// Handle an incoming high-level command from policy-runner.
+    fn ensure_owner_allowed(&mut self, caller: MotionOwner) -> Result<(), String> {
+        if self.motion_owner != MotionOwner::None && self.motion_owner != caller {
+            return Err(match self.motion_owner {
+                MotionOwner::NaviCore => "motion_owned_by_navi_core".into(),
+                MotionOwner::PolicyRunner => "motion_owned_by_policy_runner".into(),
+                MotionOwner::None => unreachable!(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Handle an incoming high-level command from `policy-runner` (default caller).
     pub fn handle_command(
         &mut self,
         cmd: X2Command,
         now_ms: u64,
     ) -> Result<Vec<RosAction>, String> {
+        self.handle_command_from(MotionOwner::PolicyRunner, cmd, now_ms)
+    }
+
+    /// Handle an incoming high-level command with explicit multi-upstream `MotionOwner` arbitration.
+    pub fn handle_command_from(
+        &mut self,
+        caller: MotionOwner,
+        cmd: X2Command,
+        now_ms: u64,
+    ) -> Result<Vec<RosAction>, String> {
         self.touch_ipc_activity(now_ms);
+        if let X2Command::Nav(X2RuntimeNavCommand::QueryStoredMap { map_name, .. }) = &cmd {
+            if !valid_map_name(map_name) {
+                return Err("invalid_map_name".into());
+            }
+            let req_id = self.alloc_req_id();
+            return Ok(vec![RosAction::QueryStoredMap {
+                req_id,
+                map_name: map_name.clone(),
+            }]);
+        }
         if !self.writable {
             return Err("runtime_read_only".into());
         }
@@ -648,6 +851,10 @@ impl X2StateMachine {
         match cmd {
             X2Command::StopAndStand { .. } => {
                 self.begin_stop_and_stand(now_ms, &mut actions);
+                Ok(actions)
+            }
+            X2Command::Nav(nav_cmd) => {
+                self.handle_nav_command(caller, nav_cmd, now_ms, &mut actions)?;
                 Ok(actions)
             }
             X2Command::SetMode(req) => {
@@ -662,6 +869,7 @@ impl X2StateMachine {
                         Ok(actions)
                     }
                     X2Mode::UpperBody => {
+                        self.ensure_owner_allowed(caller)?;
                         if self.state == X2RuntimeState::UpperBodyActive {
                             return Ok(actions);
                         }
@@ -671,12 +879,14 @@ impl X2StateMachine {
                             return Err("must_stop_locomotion_before_upper_body".into());
                         }
                         if self.is_upper_body_running(now_ms) {
+                            self.motion_owner = caller;
                             self.attach_upper_body_bumpless(&mut actions)?;
                             return Ok(actions);
                         }
                         if !self.is_stand_stable(now_ms) {
                             return Err("robot_must_be_stand_stable_before_upper_body".into());
                         }
+                        self.motion_owner = caller;
                         self.execution_epoch = self.execution_epoch.saturating_add(1);
                         self.upper_initialized = false;
                         let req_id = self.alloc_req_id();
@@ -693,6 +903,7 @@ impl X2StateMachine {
                         Ok(actions)
                     }
                     X2Mode::HeadOnly => {
+                        self.ensure_owner_allowed(caller)?;
                         if self.state == X2RuntimeState::HeadOnly {
                             return Ok(actions);
                         }
@@ -702,9 +913,11 @@ impl X2StateMachine {
                             return Err("must_stop_locomotion_before_head_only".into());
                         }
                         if self.is_head_only_running(now_ms) {
+                            self.motion_owner = caller;
                             self.attach_head_only_bumpless(&mut actions)?;
                             return Ok(actions);
                         }
+                        self.motion_owner = caller;
                         self.execution_epoch = self.execution_epoch.saturating_add(1);
                         self.head_initialized = false;
                         let req_id = self.alloc_req_id();
@@ -728,6 +941,7 @@ impl X2StateMachine {
                 if let Some(ext) = self.preempted_external_source(now_ms) {
                     return Err(format!("preempted_by_external_source:{ext}"));
                 }
+                self.ensure_owner_allowed(caller)?;
                 let bounds = self.effective_speed_bounds();
                 let (vx, vy, wz) = bounds.clamp(req.vx_m_s, req.vy_m_s, req.wz_rad_s);
                 let is_zero = vx.abs() < 1e-6 && vy.abs() < 1e-6 && wz.abs() < 1e-6;
@@ -775,14 +989,31 @@ impl X2StateMachine {
                 if is_zero {
                     self.vel_published = [0.0; 3];
                     self.locomotion_deadline_ms = 0;
+                    self.takeover_started_ms = None;
+                    self.mc_source_acquired = false;
                     if self.state == X2RuntimeState::Locomotion {
                         self.zero_vel_tail_remaining = ZERO_VEL_TAIL_FRAMES;
                     }
                     self.state = X2RuntimeState::IdleStand;
+                    if self.motion_owner == caller && self.active_nav_task_id.is_none() {
+                        self.motion_owner = MotionOwner::None;
+                    }
                 } else {
                     if self.state != X2RuntimeState::Locomotion {
                         self.execution_epoch = self.execution_epoch.saturating_add(1);
                     }
+                    if let Some(mc) = &self.telemetry.mc {
+                        if mc.input_source_name == INPUT_SOURCE_NAME {
+                            self.mc_source_acquired = true;
+                            self.takeover_started_ms = None;
+                        } else if EXTERNAL_PREEMPT_SOURCES.contains(&mc.input_source_name.as_str())
+                            && self.takeover_started_ms.is_none()
+                        {
+                            self.takeover_started_ms = Some(now_ms);
+                            self.mc_source_acquired = false;
+                        }
+                    }
+                    self.motion_owner = caller;
                     self.vel_published = [vx, vy, wz];
                     self.locomotion_deadline_ms =
                         now_ms + req.ttl_ms.min(LOCOMOTION_DEADMAN_MS.max(req.ttl_ms)).min(LOCOMOTION_TTL_MAX_MS);
@@ -799,6 +1030,7 @@ impl X2StateMachine {
                 if let Some(ext) = self.preempted_external_source(now_ms) {
                     return Err(format!("preempted_by_external_source:{ext}"));
                 }
+                self.ensure_owner_allowed(caller)?;
                 if matches!(
                     self.state,
                     X2RuntimeState::IdleStand | X2RuntimeState::FaultBlocked
@@ -898,18 +1130,321 @@ impl X2StateMachine {
         Ok(())
     }
 
+    fn handle_nav_command(
+        &mut self,
+        caller: MotionOwner,
+        nav_cmd: X2RuntimeNavCommand,
+        now_ms: u64,
+        actions: &mut Vec<RosAction>,
+    ) -> Result<(), String> {
+        match nav_cmd {
+            X2RuntimeNavCommand::ReleaseOwner { .. } => {
+                if self.motion_owner == caller {
+                    self.motion_owner = MotionOwner::None;
+                }
+                if self.input_source_disabled_for_pnc {
+                    self.input_source_disabled_for_pnc = false;
+                    let req_id = self.alloc_req_id();
+                    actions.push(RosAction::SetInputSourceEnabled {
+                        req_id,
+                        name: INPUT_SOURCE_NAME.into(),
+                        priority: INPUT_SOURCE_PRIORITY,
+                        timeout_ms: INPUT_SOURCE_TIMEOUT_MS,
+                        enable: true,
+                    });
+                }
+                Ok(())
+            }
+            X2RuntimeNavCommand::StartMapping { autonomous, .. } => {
+                self.check_write_gates(now_ms)?;
+                if matches!(
+                    self.state,
+                    X2RuntimeState::UpperBodyActive
+                        | X2RuntimeState::TransitionToUpper
+                        | X2RuntimeState::HeadOnly
+                        | X2RuntimeState::TransitionToHead
+                ) {
+                    return Err(format!("mapping_rejected_in_state:{:?}", self.state));
+                }
+                if autonomous {
+                    self.ensure_owner_allowed(caller)?;
+                    self.motion_owner = caller;
+                }
+                self.last_nav_error = None;
+                actions.push(RosAction::PubIntegratedCommand {
+                    data: "start_mapping".into(),
+                });
+                Ok(())
+            }
+            X2RuntimeNavCommand::StopMapping { map_name, .. } => {
+                if !valid_map_name(&map_name) {
+                    return Err("invalid_map_name".into());
+                }
+                self.check_write_gates(now_ms)?;
+                actions.push(RosAction::PubIntegratedCommand {
+                    data: format!("stop_mapping:{map_name}"),
+                });
+                if self.motion_owner == caller && self.state != X2RuntimeState::Locomotion {
+                    self.motion_owner = MotionOwner::None;
+                }
+                Ok(())
+            }
+            X2RuntimeNavCommand::Relocalize {
+                map_id, pixel_pose, ..
+            } => {
+                if map_id == 0 {
+                    return Err("invalid_map_id".into());
+                }
+                pixel_pose.validate()?;
+                self.check_write_gates(now_ms)?;
+                self.last_nav_error = None;
+                actions.push(RosAction::PubIntegratedCommand {
+                    data: format!("start_relocalization:{map_id}"),
+                });
+                // Official AimDK 5.5.2 requires ~1s delay before publishing pixel /relocalization_pose
+                self.pending_reloc_pose = Some((now_ms + 1000, pixel_pose));
+                Ok(())
+            }
+            X2RuntimeNavCommand::PncStart {
+                task_id,
+                map_id,
+                target,
+                radius_m,
+                max_forward_speed,
+                pnc_mode,
+                ..
+            } => {
+                target.validate()?;
+                if map_id == 0 || task_id == 0 {
+                    return Err("invalid_pnc_task_or_map_id".into());
+                }
+                if !radius_m.is_finite() || radius_m < MIN_NAV_TARGET_RADIUS_M {
+                    return Err("invalid_radius_m".into());
+                }
+                self.check_write_gates(now_ms)?;
+                if let Some(ext) = self.preempted_external_source(now_ms) {
+                    return Err(format!("preempted_by_external_source:{ext}"));
+                }
+                self.ensure_owner_allowed(caller)?;
+                if matches!(
+                    self.state,
+                    X2RuntimeState::UpperBodyActive
+                        | X2RuntimeState::TransitionToUpper
+                        | X2RuntimeState::HeadOnly
+                        | X2RuntimeState::TransitionToHead
+                        | X2RuntimeState::StoppingToStand
+                        | X2RuntimeState::FaultBlocked
+                ) {
+                    return Err(format!("pnc_rejected_in_state:{:?}", self.state));
+                }
+                if !self.is_locomotion_mc_ready(now_ms) {
+                    return Err("pnc_requires_stand_or_locomotion_mode".into());
+                }
+                let tm = self
+                    .telemetry
+                    .task_master
+                    .as_ref()
+                    .ok_or("task_master_state_unavailable")?;
+                if now_ms.saturating_sub(tm.received_mono_ms) >= TASK_MASTER_STALE_MS {
+                    return Err("task_master_state_stale".into());
+                }
+                if tm.slam_state != SLAM_STATE_LOCALIZATION {
+                    return Err(format!(
+                        "pnc_requires_localization:slam_state={}",
+                        slam_state_label(tm.slam_state)
+                    ));
+                }
+                if tm.loc_map_id != map_id {
+                    return Err(format!(
+                        "pnc_map_id_mismatch:requested={map_id},localized={}",
+                        tm.loc_map_id
+                    ));
+                }
+                if let Some(odom) = &self.telemetry.lidar_odom {
+                    if now_ms.saturating_sub(odom.received_mono_ms) >= LIDAR_ODOM_STALE_MS {
+                        return Err("lidar_odom_stale".into());
+                    }
+                } else {
+                    return Err("lidar_odom_unavailable".into());
+                }
+
+                // Yield MC input source embodied_edge.x2 (priority 55) so AimDK pnc (priority 40) can drive cleanly
+                self.vel_requested = [0.0; 3];
+                self.vel_published = [0.0; 3];
+                self.locomotion_deadline_ms = 0;
+                self.zero_vel_tail_remaining = 0;
+                self.takeover_started_ms = None;
+                self.mc_source_acquired = false;
+                if self.state == X2RuntimeState::Locomotion {
+                    self.state = X2RuntimeState::IdleStand;
+                }
+                if self.input_source_registered && !self.input_source_disabled_for_pnc {
+                    self.input_source_disabled_for_pnc = true;
+                    let req_id = self.alloc_req_id();
+                    actions.push(RosAction::SetInputSourceEnabled {
+                        req_id,
+                        name: INPUT_SOURCE_NAME.into(),
+                        priority: INPUT_SOURCE_PRIORITY,
+                        timeout_ms: INPUT_SOURCE_TIMEOUT_MS,
+                        enable: false,
+                    });
+                }
+
+                let clamped_speed = (max_forward_speed as f64)
+                    .clamp(0.1, self.effective_speed_bounds().forward.max.min(MAX_ALLOWED_NAV_SPEED_M_S).max(0.1))
+                    as f32;
+                self.motion_owner = caller;
+                self.execution_epoch = self.execution_epoch.saturating_add(1);
+                self.active_nav_task_id = Some(task_id);
+                self.active_nav_map_id = Some(map_id);
+                self.requested_nav_target = Some(target);
+                self.last_nav_error = None;
+                actions.push(RosAction::PubPncTaskRequest {
+                    task_type: PNC_TASK_TYPE_NAVI_TO_POSE_2D,
+                    task_request: PNC_TASK_REQ_START,
+                    pnc_mode,
+                    task_id,
+                    map_id,
+                    target,
+                    radius_m,
+                    max_forward_speed: clamped_speed,
+                });
+                Ok(())
+            }
+            X2RuntimeNavCommand::PncPause {
+                task_id, map_id, ..
+            } => {
+                self.check_write_gates(now_ms)?;
+                let tid = if task_id != 0 {
+                    task_id
+                } else {
+                    self.active_nav_task_id.unwrap_or(0)
+                };
+                let mid = if map_id != 0 {
+                    map_id
+                } else {
+                    self.active_nav_map_id.unwrap_or(0)
+                };
+                actions.push(RosAction::PubPncTaskRequest {
+                    task_type: PNC_TASK_TYPE_NAVI_TO_POSE_2D,
+                    task_request: PNC_TASK_REQ_PAUSE,
+                    pnc_mode: PNC_MODE_NORMAL,
+                    task_id: tid,
+                    map_id: mid,
+                    target: MapWorldPose::default(),
+                    radius_m: 0.0,
+                    max_forward_speed: 0.5,
+                });
+                Ok(())
+            }
+            X2RuntimeNavCommand::PncResume {
+                task_id, map_id, ..
+            } => {
+                self.check_write_gates(now_ms)?;
+                let tid = if task_id != 0 {
+                    task_id
+                } else {
+                    self.active_nav_task_id.unwrap_or(0)
+                };
+                let mid = if map_id != 0 {
+                    map_id
+                } else {
+                    self.active_nav_map_id.unwrap_or(0)
+                };
+                actions.push(RosAction::PubPncTaskRequest {
+                    task_type: PNC_TASK_TYPE_NAVI_TO_POSE_2D,
+                    task_request: PNC_TASK_REQ_RESUME,
+                    pnc_mode: PNC_MODE_NORMAL,
+                    task_id: tid,
+                    map_id: mid,
+                    target: MapWorldPose::default(),
+                    radius_m: 0.0,
+                    max_forward_speed: 0.5,
+                });
+                Ok(())
+            }
+            X2RuntimeNavCommand::PncStop {
+                task_id, map_id, ..
+            } => {
+                let tid = task_id.or(self.active_nav_task_id).unwrap_or(0);
+                let mid = map_id.or(self.active_nav_map_id).unwrap_or(0);
+                actions.push(RosAction::PubPncTaskRequest {
+                    task_type: PNC_TASK_TYPE_NAVI_TO_POSE_2D,
+                    task_request: PNC_TASK_REQ_STOP,
+                    pnc_mode: PNC_MODE_NORMAL,
+                    task_id: tid,
+                    map_id: mid,
+                    target: MapWorldPose::default(),
+                    radius_m: 0.0,
+                    max_forward_speed: 0.5,
+                });
+                self.active_nav_task_id = None;
+                self.requested_nav_target = None;
+                if self.motion_owner == caller {
+                    self.motion_owner = MotionOwner::None;
+                }
+                if self.input_source_disabled_for_pnc {
+                    self.input_source_disabled_for_pnc = false;
+                    let req_id = self.alloc_req_id();
+                    actions.push(RosAction::SetInputSourceEnabled {
+                        req_id,
+                        name: INPUT_SOURCE_NAME.into(),
+                        priority: INPUT_SOURCE_PRIORITY,
+                        timeout_ms: INPUT_SOURCE_TIMEOUT_MS,
+                        enable: true,
+                    });
+                }
+                Ok(())
+            }
+            X2RuntimeNavCommand::QueryStoredMap { map_name, .. } => {
+                if !valid_map_name(&map_name) {
+                    return Err("invalid_map_name".into());
+                }
+                let req_id = self.alloc_req_id();
+                actions.push(RosAction::QueryStoredMap { req_id, map_name });
+                Ok(())
+            }
+        }
+    }
+
     /// 6-step deterministic StopAndStand convergence (Section 5.3.3).
     pub fn begin_stop_and_stand(&mut self, now_ms: u64, actions: &mut Vec<RosAction>) {
-        // Step 1: immediately increment execution_epoch to invalidate all in-flight commands
+        // Step 1: immediately increment execution_epoch to invalidate all in-flight commands and release owner
         self.execution_epoch = self.execution_epoch.saturating_add(1);
+        self.motion_owner = MotionOwner::None;
         let was_moving = self.state == X2RuntimeState::Locomotion
             || self.vel_published.iter().any(|v| v.abs() > 1e-6);
         let was_upper_streaming =
             matches!(self.state, X2RuntimeState::UpperBodyActive | X2RuntimeState::HeadOnly)
                 && (self.upper_initialized || self.head_initialized);
 
-        // Step 2: send PNC TASK_REQUEST_STOP best-effort cancel
-        actions.push(RosAction::PubPncStop);
+        // Step 2: send PNC TASK_REQUEST_STOP carrying tracked task_type=2, active_nav_task_id, active_nav_map_id
+        actions.push(RosAction::PubPncTaskRequest {
+            task_type: PNC_TASK_TYPE_NAVI_TO_POSE_2D,
+            task_request: PNC_TASK_REQ_STOP,
+            pnc_mode: PNC_MODE_NORMAL,
+            task_id: self.active_nav_task_id.unwrap_or(0),
+            map_id: self
+                .active_nav_map_id
+                .or_else(|| self.telemetry.task_master.as_ref().map(|t| t.loc_map_id))
+                .unwrap_or(0),
+            target: MapWorldPose::default(),
+            radius_m: 0.0,
+            max_forward_speed: 0.5,
+        });
+        self.active_nav_task_id = None;
+        self.requested_nav_target = None;
+        if self.input_source_disabled_for_pnc {
+            self.input_source_disabled_for_pnc = false;
+            let req_id = self.alloc_req_id();
+            actions.push(RosAction::SetInputSourceEnabled {
+                req_id,
+                name: INPUT_SOURCE_NAME.into(),
+                priority: INPUT_SOURCE_PRIORITY,
+                timeout_ms: INPUT_SOURCE_TIMEOUT_MS,
+                enable: true,
+            });
+        }
 
         // If a StopAndStand convergence is ALREADY in flight and hasn't timed out yet,
         // do NOT reset stop_deadline_ms or wipe last_stop_mc_error/stop_error.
@@ -925,6 +1460,8 @@ impl X2StateMachine {
         self.vel_published = [0.0; 3];
         self.locomotion_deadline_ms = 0;
         self.zero_vel_tail_remaining = 0;
+        self.takeover_started_ms = None;
+        self.mc_source_acquired = false;
         self.upper_initialized = false;
         self.head_initialized = false;
         self.mode_transition_req_id = None;
@@ -1090,6 +1627,19 @@ impl X2StateMachine {
                     }
                 }
             }
+            "query_stored_map" => {
+                if let Some(payload) = res.payload {
+                    self.last_stored_map_query = Some((res.req_id, payload));
+                }
+            }
+            "set_input_source_enabled" => {
+                if !res.ok {
+                    self.last_nav_error = Some(format!(
+                        "set_input_source_enabled_failed:code={} msg={}",
+                        res.code, res.message
+                    ));
+                }
+            }
             _ => {}
         }
         actions
@@ -1118,6 +1668,18 @@ impl X2StateMachine {
             return actions;
         }
 
+        // Fire delayed /relocalization_pose (~1s after start_relocalization:<map_id>)
+        if let Some((due_ms, pose)) = self.pending_reloc_pose {
+            if now_ms >= due_ms {
+                self.pending_reloc_pose = None;
+                actions.push(RosAction::PubRelocalizationPose {
+                    u: pose.u,
+                    v: pose.v,
+                    yaw_rad: pose.yaw_rad,
+                });
+            }
+        }
+
         // Fail-closed watchdog if external source preempted or write gates broke during active motion
         if matches!(
             self.state,
@@ -1137,6 +1699,10 @@ impl X2StateMachine {
         match self.state {
             X2RuntimeState::ReadOnly => {}
             X2RuntimeState::IdleStand | X2RuntimeState::FaultBlocked => {
+                if self.active_preempt_source.is_some() && now_ms >= self.active_preempt_until_ms {
+                    self.active_preempt_source = None;
+                    self.active_preempt_until_ms = 0;
+                }
                 if self.state == X2RuntimeState::FaultBlocked
                     && self.stop_state == StopState::StopFailed
                 {
@@ -1165,6 +1731,27 @@ impl X2StateMachine {
                 }
             }
             X2RuntimeState::Locomotion => {
+                // Expire active preemption cooldown cleanly once elapsed
+                if self.active_preempt_source.is_some() && now_ms >= self.active_preempt_until_ms {
+                    self.active_preempt_source = None;
+                    self.active_preempt_until_ms = 0;
+                }
+                // Check whether a takeover attempt from sticky `app_proxy`/`rc` failed to acquire MC
+                // within SOURCE_TAKEOVER_GRACE_MS (meaning the higher-priority source is actively driven).
+                if let Some(started_ms) = self.takeover_started_ms {
+                    if now_ms.saturating_sub(started_ms) >= SOURCE_TAKEOVER_GRACE_MS {
+                        if let Some(mc) = &self.telemetry.mc {
+                            if now_ms.saturating_sub(mc.received_mono_ms) <= MC_STALE_MS
+                                && EXTERNAL_PREEMPT_SOURCES.contains(&mc.input_source_name.as_str())
+                            {
+                                self.active_preempt_source = Some(mc.input_source_name.clone());
+                                self.active_preempt_until_ms = now_ms + ACTIVE_PREEMPT_COOLDOWN_MS;
+                                self.takeover_started_ms = None;
+                                self.mc_source_acquired = false;
+                            }
+                        }
+                    }
+                }
                 let ipc_silent = self.last_ipc_activity_ms > 0
                     && now_ms.saturating_sub(self.last_ipc_activity_ms)
                         > IPC_LOCOMOTION_WATCHDOG_MS;
@@ -1174,7 +1761,12 @@ impl X2StateMachine {
                     self.vel_requested = [0.0; 3];
                     self.vel_published = [0.0; 3];
                     self.zero_vel_tail_remaining = ZERO_VEL_TAIL_FRAMES;
+                    self.takeover_started_ms = None;
+                    self.mc_source_acquired = false;
                     self.state = X2RuntimeState::IdleStand;
+                    if self.active_nav_task_id.is_none() {
+                        self.motion_owner = MotionOwner::None;
+                    }
                     self.published_velocity_count =
                         self.published_velocity_count.saturating_add(1);
                     actions.push(RosAction::PubVelocity {
@@ -1710,6 +2302,54 @@ impl X2StateMachine {
             0
         };
 
+        let slam = {
+            let tm = self.telemetry.task_master.as_ref();
+            let tm_age = tm.map(|t| now_ms.saturating_sub(t.received_mono_ms));
+            let tm_stale = tm_age.is_none_or(|a| a >= TASK_MASTER_STALE_MS);
+            let lo = self.telemetry.lidar_odom.as_ref();
+            let lo_age = lo.map(|o| now_ms.saturating_sub(o.received_mono_ms));
+            let lo_stale = lo_age.is_none_or(|a| a >= LIDAR_ODOM_STALE_MS);
+            let mo = self.telemetry.mapping_odom.as_ref();
+            let mo_age = mo.map(|o| now_ms.saturating_sub(o.received_mono_ms));
+            let mo_stale = mo_age.is_none_or(|a| a >= MAPPING_ODOM_STALE_MS);
+            let main_state = tm.map(|t| t.main_state).unwrap_or(TM_MAIN_STATE_IDLE);
+            let slam_state = tm.map(|t| t.slam_state).unwrap_or(SLAM_STATE_IDLE);
+            X2SlamTelemetry {
+                main_state,
+                main_state_label: tm_main_state_label(main_state).into(),
+                sub_state: tm.map(|t| t.sub_state).unwrap_or(0),
+                slam_state,
+                slam_state_label: slam_state_label(slam_state).into(),
+                loc_map_id: tm.map(|t| t.loc_map_id).unwrap_or(0),
+                loc_map_name: tm.map(|t| t.loc_map_name.clone()).unwrap_or_default(),
+                task_master_age_ms: tm_age,
+                task_master_stale: tm_stale,
+                pose_map: lo.map(|o| o.pose),
+                lidar_odom_age_ms: lo_age,
+                lidar_odom_stale: lo_stale,
+                mapping_pose: mo.map(|o| o.pose),
+                mapping_odom_age_ms: mo_age,
+                mapping_odom_stale: mo_stale,
+            }
+        };
+
+        let nav = {
+            let pnc = self.telemetry.pnc_response.as_ref();
+            let status = pnc.map(|p| p.task_status).unwrap_or(PNC_STATUS_UNKNOWN);
+            X2NavRuntimeTelemetry {
+                active_task_id: self.active_nav_task_id,
+                active_map_id: self.active_nav_map_id,
+                pnc_task_status: status,
+                pnc_status_label: pnc_status_label(status).into(),
+                pnc_response_task_id: pnc.map(|p| p.task_id),
+                pnc_response_map_id: pnc.map(|p| p.map_id),
+                pnc_response_age_ms: pnc.map(|p| now_ms.saturating_sub(p.received_mono_ms)),
+                requested_target: self.requested_nav_target,
+                input_source_disabled_for_pnc: self.input_source_disabled_for_pnc,
+                last_error: self.last_nav_error.clone(),
+            }
+        };
+
         X2RuntimeSnapshot {
             schema: RUNTIME_SNAPSHOT_SCHEMA.into(),
             robot_family: "x2".into(),
@@ -1720,6 +2360,7 @@ impl X2StateMachine {
             runtime_read_only: !self.writable,
             writable: self.writable,
             state: self.state,
+            motion_owner: self.motion_owner,
             execution_epoch: self.execution_epoch,
             input_source_registered: self.input_source_registered,
             input_source_name: INPUT_SOURCE_NAME.into(),
@@ -1747,6 +2388,8 @@ impl X2StateMachine {
             imu,
             vision: self.vision_health.clone(),
             lidar: self.lidar_health.clone(),
+            slam,
+            nav,
             blockers,
             faults,
             error: self.last_fault_error.clone(),
@@ -2104,6 +2747,7 @@ mod tests {
                 code: 0,
                 status: 1,
                 message: String::new(),
+                payload: None,
             },
             1050,
         );
@@ -2175,7 +2819,13 @@ mod tests {
             )
             .unwrap();
         assert!(sm.execution_epoch > epoch_before);
-        assert!(matches!(stop_actions.first(), Some(RosAction::PubPncStop)));
+        assert!(matches!(
+            stop_actions.first(),
+            Some(RosAction::PubPncTaskRequest {
+                task_request: PNC_TASK_REQ_STOP,
+                ..
+            })
+        ));
         assert_eq!(sm.stop_state, StopState::Stopping);
 
         // 10 zero-velocity tail frames -> then SetMcAction(STAND_DEFAULT)
@@ -2201,6 +2851,7 @@ mod tests {
                 code: 8,
                 status: 2,
                 message: "MovingBusy".into(),
+                payload: None,
             },
             1240,
         );
@@ -2221,6 +2872,7 @@ mod tests {
                 code: 0,
                 status: 1,
                 message: String::new(),
+                payload: None,
             },
             retry_t + 20,
         );
@@ -2231,15 +2883,148 @@ mod tests {
     }
 
     #[test]
-    fn rc_preemption_blocks_commands() {
+    fn sticky_app_proxy_allows_takeover_and_succeeds_when_mc_switches() {
+        let mut sm = make_sm(true);
+        let mut frame = fresh_telemetry(1000, STOW_ARM_POSE, [0.0, 0.0]);
+        frame.mc.as_mut().unwrap().input_source_name = "app_proxy".into();
+        sm.update_telemetry(frame, 1000);
+        // Sticky historical app_proxy must NOT deadlock idle state or reject initial command
+        assert_eq!(sm.snapshot(1000).preempted_by_external_source, None);
+        let acts = sm
+            .handle_command(
+                X2Command::Locomotion(X2LocomotionRequest {
+                    request_id: "l-takeover".into(),
+                    vx_m_s: 0.0,
+                    vy_m_s: 0.0,
+                    wz_rad_s: 0.3,
+                    ttl_ms: 400,
+                }),
+                1000,
+            )
+            .expect("sticky app_proxy should allow takeover attempt");
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, RosAction::RegisterInputSource { .. })));
+        assert_eq!(sm.state, X2RuntimeState::Locomotion);
+
+        // Within grace window, MC switches to embodied_edge.x2 after receiving non-zero velocity
+        let mut frame2 = fresh_telemetry(1150, STOW_ARM_POSE, [0.0, 0.0]);
+        frame2.mc.as_mut().unwrap().input_source_name = INPUT_SOURCE_NAME.into();
+        sm.update_telemetry(frame2, 1150);
+        let tick_acts = sm.tick_50hz(1150);
+        assert!(tick_acts.iter().any(|a| matches!(
+            a,
+            RosAction::PubVelocity {
+                angular_velocity,
+                ..
+            } if (*angular_velocity - 0.3).abs() < 1e-6
+        )));
+        assert_eq!(sm.state, X2RuntimeState::Locomotion);
+        assert_eq!(sm.snapshot(1150).preempted_by_external_source, None);
+    }
+
+    #[test]
+    fn active_rc_blocks_after_takeover_grace_and_mid_motion_preempts_immediately() {
+        // Part A: Active RC holding control rejects takeover after SOURCE_TAKEOVER_GRACE_MS
         let mut sm = make_sm(true);
         let mut frame = fresh_telemetry(1000, STOW_ARM_POSE, [0.0, 0.0]);
         frame.mc.as_mut().unwrap().input_source_name = "rc".into();
         sm.update_telemetry(frame, 1000);
+        sm.handle_command(
+            X2Command::Locomotion(X2LocomotionRequest {
+                request_id: "l1".into(),
+                vx_m_s: 0.2,
+                vy_m_s: 0.0,
+                wz_rad_s: 0.0,
+                ttl_ms: 400,
+            }),
+            1000,
+        )
+        .expect("initial takeover attempt accepted");
+        // Keep refreshing locomotion + RC telemetry past SOURCE_TAKEOVER_GRACE_MS
+        for step in 1..=7 {
+            let t = 1000 + step * 200;
+            let mut f = fresh_telemetry(t, STOW_ARM_POSE, [0.0, 0.0]);
+            f.mc.as_mut().unwrap().input_source_name = "rc".into();
+            sm.update_telemetry(f, t);
+            if t < 1000 + SOURCE_TAKEOVER_GRACE_MS {
+                let _ = sm.handle_command(
+                    X2Command::Locomotion(X2LocomotionRequest {
+                        request_id: format!("l-{step}"),
+                        vx_m_s: 0.2,
+                        vy_m_s: 0.0,
+                        wz_rad_s: 0.0,
+                        ttl_ms: 400,
+                    }),
+                    t,
+                );
+            }
+            let _ = sm.tick_50hz(t);
+        }
+        let t_after = 1000 + SOURCE_TAKEOVER_GRACE_MS + 200;
+        assert_eq!(sm.state, X2RuntimeState::IdleStand);
+        assert_eq!(
+            sm.snapshot(t_after).preempted_by_external_source.as_deref(),
+            Some("rc")
+        );
         let err = sm
             .handle_command(
                 X2Command::Locomotion(X2LocomotionRequest {
-                    request_id: "l1".into(),
+                    request_id: "l-blocked".into(),
+                    vx_m_s: 0.2,
+                    vy_m_s: 0.0,
+                    wz_rad_s: 0.0,
+                    ttl_ms: 300,
+                }),
+                t_after,
+            )
+            .unwrap_err();
+        assert!(err.contains("preempted_by_external_source:rc"));
+
+        // Part B: Mid-motion RC takeover after embodied_edge.x2 acquired preempts IMMEDIATELY (0ms grace)
+        let mut sm2 = make_sm(true);
+        let mut f0 = fresh_telemetry(2000, STOW_ARM_POSE, [0.0, 0.0]);
+        f0.mc.as_mut().unwrap().input_source_name = INPUT_SOURCE_NAME.into();
+        sm2.update_telemetry(f0, 2000);
+        sm2.handle_command(
+            X2Command::Locomotion(X2LocomotionRequest {
+                request_id: "l-run".into(),
+                vx_m_s: 0.2,
+                vy_m_s: 0.0,
+                wz_rad_s: 0.0,
+                ttl_ms: 400,
+            }),
+            2000,
+        )
+        .unwrap();
+        let mut f_rc = fresh_telemetry(2040, STOW_ARM_POSE, [0.0, 0.0]);
+        f_rc.mc.as_mut().unwrap().input_source_name = "rc".into();
+        sm2.update_telemetry(f_rc, 2040);
+        let acts = sm2.tick_50hz(2040);
+        assert_eq!(sm2.state, X2RuntimeState::IdleStand);
+        assert_eq!(
+            sm2.snapshot(2040).preempted_by_external_source.as_deref(),
+            Some("rc")
+        );
+        assert!(acts.iter().any(|a| matches!(
+            a,
+            RosAction::PubVelocity {
+                forward_velocity,
+                ..
+            } if forward_velocity.abs() < 1e-9
+        )));
+    }
+
+    #[test]
+    fn linkswarm_exclusive_always_blocks_immediately() {
+        let mut sm = make_sm(true);
+        let mut frame = fresh_telemetry(1000, STOW_ARM_POSE, [0.0, 0.0]);
+        frame.mc.as_mut().unwrap().input_source_name = "linkswarm".into();
+        sm.update_telemetry(frame, 1000);
+        let err = sm
+            .handle_command(
+                X2Command::Locomotion(X2LocomotionRequest {
+                    request_id: "l-ls".into(),
                     vx_m_s: 0.2,
                     vy_m_s: 0.0,
                     wz_rad_s: 0.0,
@@ -2248,9 +3033,11 @@ mod tests {
                 1000,
             )
             .unwrap_err();
-        assert!(err.contains("preempted_by_external_source:rc"));
-        let snap = sm.snapshot(1000);
-        assert_eq!(snap.preempted_by_external_source.as_deref(), Some("rc"));
+        assert!(err.contains("preempted_by_external_source:linkswarm"));
+        assert_eq!(
+            sm.snapshot(1000).preempted_by_external_source.as_deref(),
+            Some("linkswarm")
+        );
     }
 
     #[test]
@@ -2365,6 +3152,7 @@ mod tests {
                 code: 9,
                 status: 2,
                 message: "MotionBusy".into(),
+                payload: None,
             },
             1620,
         );
@@ -2468,5 +3256,171 @@ mod tests {
         )
         .expect("mid-walk locomotion renewal must succeed in LOCOMOTION_DEFAULT + MOVING");
         assert_eq!(sm.state, X2RuntimeState::Locomotion);
+    }
+
+    #[test]
+    fn motion_owner_arbitration_and_nav_pnc_stop_semantics() {
+        use edge_core::x2_nav::{MapPixelPose, MapWorldPose, MotionOwner, X2RuntimeNavCommand};
+
+        let mut sm = make_sm(true);
+        sm.input_source_registered = true;
+        sm.update_telemetry(fresh_telemetry(1000, STOW_ARM_POSE, [0.0, 0.0]), 1000);
+
+        // 1) PolicyRunner acquires ownership via Locomotion
+        sm.handle_command_from(
+            MotionOwner::PolicyRunner,
+            X2Command::Locomotion(X2LocomotionRequest {
+                request_id: "p1".into(),
+                vx_m_s: 0.15,
+                vy_m_s: 0.0,
+                wz_rad_s: 0.0,
+                ttl_ms: 300,
+            }),
+            1000,
+        )
+        .expect("policy runner acquires motion ownership");
+        assert_eq!(sm.motion_owner, MotionOwner::PolicyRunner);
+
+        // 2) NaviCore locomotion must be rejected while PolicyRunner holds ownership
+        let err = sm
+            .handle_command_from(
+                MotionOwner::NaviCore,
+                X2Command::Locomotion(X2LocomotionRequest {
+                    request_id: "n1".into(),
+                    vx_m_s: 0.1,
+                    vy_m_s: 0.0,
+                    wz_rad_s: 0.0,
+                    ttl_ms: 300,
+                }),
+                1020,
+            )
+            .unwrap_err();
+        assert!(err.contains("motion_owned_by_policy_runner"), "unexpected err: {err}");
+
+        // 3) StopAndStand clears ownership and lets NaviCore start relocalize & PNC navigation
+        let _ = sm
+            .handle_command_from(
+                MotionOwner::PolicyRunner,
+                X2Command::StopAndStand {
+                    request_id: "s1".into(),
+                    reason: Some("release".into()),
+                },
+                1040,
+            )
+            .unwrap();
+        sm.state = X2RuntimeState::IdleStand;
+        sm.stop_state = StopState::StoodStable;
+        assert_eq!(sm.motion_owner, MotionOwner::None);
+
+        // Relocalize schedules delayed /relocalization_pose at t + 1000ms
+        sm.update_telemetry(fresh_telemetry(2000, STOW_ARM_POSE, [0.0, 0.0]), 2000);
+        let reloc_acts = sm
+            .handle_command_from(
+                MotionOwner::NaviCore,
+                X2Command::Nav(X2RuntimeNavCommand::Relocalize {
+                    request_id: "r1".into(),
+                    map_id: 1797853597084,
+                    pixel_pose: MapPixelPose {
+                        u: 220.0,
+                        v: 180.0,
+                        yaw_rad: 0.5,
+                    },
+                }),
+                2000,
+            )
+            .unwrap();
+        assert!(reloc_acts
+            .iter()
+            .any(|a| matches!(a, RosAction::PubIntegratedCommand { .. })));
+        let tick_early = sm.tick_50hz(2500);
+        assert!(!tick_early
+            .iter()
+            .any(|a| matches!(a, RosAction::PubRelocalizationPose { .. })));
+        let tick_ready = sm.tick_50hz(3050);
+        assert!(tick_ready
+            .iter()
+            .any(|a| matches!(a, RosAction::PubRelocalizationPose { .. })));
+
+        // PncStart yields input source priority & publishes PncTaskRequest (requires localized task_master)
+        let mut loc_frame = fresh_telemetry(3100, STOW_ARM_POSE, [0.0, 0.0]);
+        loc_frame.task_master = Some(RawTaskMasterState {
+            received_mono_ms: 3100,
+            main_state: 1,
+            sub_state: 0,
+            slam_state: 3,
+            loc_map_id: 1797853597084,
+            loc_map_name: "Tmp1".into(),
+        });
+        loc_frame.lidar_odom = Some(RawOdometry {
+            received_mono_ms: 3100,
+            pose: MapWorldPose {
+                x_m: 1.0,
+                y_m: 1.0,
+                z_m: 0.0,
+                yaw_rad: 0.0,
+            },
+        });
+        sm.update_telemetry(loc_frame, 3100);
+        let nav_acts = sm
+            .handle_command_from(
+                MotionOwner::NaviCore,
+                X2Command::Nav(X2RuntimeNavCommand::PncStart {
+                    request_id: "nav1".into(),
+                    task_id: 777,
+                    map_id: 1797853597084,
+                    target: MapWorldPose {
+                        x_m: 3.0,
+                        y_m: 4.0,
+                        z_m: 0.0,
+                        yaw_rad: 0.0,
+                    },
+                    radius_m: 0.3,
+                    max_forward_speed: 0.4,
+                    pnc_mode: 0,
+                }),
+                3100,
+            )
+            .unwrap();
+        assert_eq!(sm.motion_owner, MotionOwner::NaviCore);
+        assert!(nav_acts.iter().any(|a| matches!(
+            a,
+            RosAction::SetInputSourceEnabled { enable: false, .. }
+        )));
+        assert!(nav_acts.iter().any(|a| matches!(
+            a,
+            RosAction::PubPncTaskRequest {
+                task_request: PNC_TASK_REQ_START,
+                task_id: 777,
+                map_id: 1797853597084,
+                ..
+            }
+        )));
+
+        // StopAndStand emits STOP carrying task_id=777, map_id=1797853597084, task_type=2 & re-enables input source
+        let stop_acts = sm
+            .handle_command_from(
+                MotionOwner::NaviCore,
+                X2Command::StopAndStand {
+                    request_id: "s2".into(),
+                    reason: Some("estop".into()),
+                },
+                3200,
+            )
+            .unwrap();
+        assert!(stop_acts.iter().any(|a| matches!(
+            a,
+            RosAction::PubPncTaskRequest {
+                task_request: PNC_TASK_REQ_STOP,
+                task_type: 2,
+                task_id: 777,
+                map_id: 1797853597084,
+                ..
+            }
+        )));
+        assert!(stop_acts.iter().any(|a| matches!(
+            a,
+            RosAction::SetInputSourceEnabled { enable: true, .. }
+        )));
+        assert_eq!(sm.motion_owner, MotionOwner::None);
     }
 }

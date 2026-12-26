@@ -399,7 +399,7 @@ async function controllerAction(kind){
 let x2JogTimer=null,x2JogDir=null;
 function isX2Active(){return current?.metrics?.robot?.id==='x2'||current?.metrics?.active_adapter==='x2_passthrough';}
 function x2VelFor(dir){
- const vx=Number($('x2-cfg-vx')?.value||0.25),vy=Number($('x2-cfg-vy')?.value||0.50),wz=Number($('x2-cfg-wz')?.value||0.30);
+ const vx=Number($('x2-cfg-vx')?.value||0.25),vy=Number($('x2-cfg-vy')?.value||0.50),wz=Number($('x2-cfg-wz')?.value||0.60);
  if(dir==='walk_forward')return [vx,0,0];
  if(dir==='walk_backward')return [-vx,0,0];
  if(dir==='walk_left')return [0,vy,0];

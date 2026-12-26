@@ -509,7 +509,7 @@ impl SkillRegistry {
                             "items": { "type": "number" },
                             "minItems": 3,
                             "maxItems": 3,
-                            "description": "base_link(骨盆系)绝对目标点 [x, y, z]（米），x∈[0.10,0.54], y∈[-0.55,0.55], z∈[-0.12,0.72]"
+                            "description": "base_link(骨盆系)绝对目标点 [x, y, z]（米），参考范围 x∈[0.10,0.595], y∈[-0.55,0.55], z∈[-0.12,0.72]"
                         },
                         "delta_base": {
                             "type": "array",
@@ -559,13 +559,13 @@ impl SkillRegistry {
             ),
             fn_schema(
                 "x2_locomotion_move",
-                "平地移动或原地转向原语（自动切 stand 模式并在指定时间后零速停稳）。+vx 前进、+vy 左移、+wz 左转。注意：X2 运控存在迈步启动门限，前后行走建议 |vx|>=0.20（推荐 0.25 m/s），侧移建议 |vy|>=0.50 m/s，转向建议 |wz|>=0.25 rad/s。",
+                "平地移动或原地转向原语（自动先切回 stand 收臂，内置 20Hz LiDAR+RGB-D 前向自动刹车 AEB，遇障提前留出安全抓取净空并等待双足停稳回 STAND_DEFAULT；后退/侧移/转向随时可用不受前障拦截）。+vx 前进、-vx 后退、+vy 左移、+wz 左转。实测步进参数：前进/后退 |vx|=0.25~0.35 m/s，侧移 |vy|>=0.50 m/s，原地转向 |wz|=0.75~0.85 rad/s。",
                 json!({
                     "type": "object",
                     "properties": {
-                        "vx_m_s": { "type": "number", "description": "前后速度 m/s，范围 [-0.4, 0.4]（迈步建议 |vx|>=0.20，推荐 0.25）" },
-                        "vy_m_s": { "type": "number", "description": "左右速度 m/s，范围 [-0.6, 0.6]（迈步建议 |vy|>=0.50）" },
-                        "wz_rad_s": { "type": "number", "description": "转向角速度 rad/s，范围 [-0.5, 0.5]（转向建议 |wz|>=0.25）" },
+                        "vx_m_s": { "type": "number", "description": "前后速度 m/s，范围 [-0.4, 0.4]（前进推荐 0.25~0.35）" },
+                        "vy_m_s": { "type": "number", "description": "左右速度 m/s，范围 [-0.6, 0.6]（侧移推荐 |vy|>=0.50）" },
+                        "wz_rad_s": { "type": "number", "description": "转向角速度 rad/s，范围 [-0.90, 0.90]（原地转向实测需 |wz|=0.75~0.85 才转动）" },
                         "duration_s": { "type": "number", "description": "持续时长（秒），范围 [0.2, 6.0]" }
                     },
                     "required": ["duration_s"]
@@ -575,6 +575,73 @@ impl SkillRegistry {
                 "x2_get_robot_state",
                 "读取灵犀 X2 当前模式、可写权限、阻塞项、14 维手臂关节与夹爪实时反馈。",
                 json!({ "type": "object", "properties": {} }),
+            ),
+            fn_schema(
+                "x2_list_maps",
+                "列出灵犀 X2 本地已保存的 3D/2D 地图列表（map_id、map_name、语义物体数量、是否已定位）。",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            fn_schema(
+                "x2_query_map_objects",
+                "查询指定地图中通过视觉+激光雷达构建并存储的 3D 语义物体清单，支持按名称/类别/属性过滤。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "map_id": { "type": "integer", "description": "地图 ID（可从 x2_list_maps 获取）" },
+                        "query": { "type": "string", "description": "可选：关键词过滤，例如 chair / 饮水机 / sofa" }
+                    },
+                    "required": ["map_id"]
+                }),
+            ),
+            fn_schema(
+                "x2_navigate_to_pose",
+                "使用 AimDK Business PNC 自主避障导航到已定位地图中的指定 2D 位姿 (x_m, y_m, yaw_rad)。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "map_id": { "type": "integer", "description": "当前已重定位的地图 ID" },
+                        "x_m": { "type": "number", "description": "目标 map 坐标系 X（米）" },
+                        "y_m": { "type": "number", "description": "目标 map 坐标系 Y（米）" },
+                        "yaw_rad": { "type": "number", "description": "目标朝向角（弧度），默认 0" },
+                        "radius_m": { "type": "number", "description": "到点容差半径 [0.25, 5.0]，默认 0.35" },
+                        "max_speed_m_s": { "type": "number", "description": "最大导航速度 [0.1, 0.8]，默认 0.5" }
+                    },
+                    "required": ["map_id", "x_m", "y_m"]
+                }),
+            ),
+            fn_schema(
+                "x2_navigate_to_object",
+                "在指定地图的 3D 语义物体库中检索目标物体并自主导航至其安全接近点。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "map_id": { "type": "integer", "description": "当前已重定位的地图 ID" },
+                        "object_id": { "type": "string", "description": "可选：精确物体 ID" },
+                        "query": { "type": "string", "description": "可选：物体名称或属性关键词" },
+                        "max_speed_m_s": { "type": "number", "description": "最大导航速度 [0.1, 0.8]，默认 0.5" }
+                    },
+                    "required": ["map_id"]
+                }),
+            ),
+            fn_schema(
+                "x2_start_explore_mapping",
+                "启动封闭空间自主探索建图与 3D 语义物体标注，探索完毕自动返回原点闭环保存地图。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "map_name": { "type": "string", "description": "要保存的地图名称（仅字母数字下划线短横线）" },
+                        "fence_bounds_m": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "description": "探索安全电子围栏 [min_x, max_x, min_y, max_y]（米），默认 [-6,6,-6,6]"
+                        },
+                        "max_duration_s": { "type": "integer", "description": "最大探索时长（秒），默认 600" },
+                        "enable_object_mapping": { "type": "boolean", "description": "是否启用 RGB+LiDAR 3D 物体识别入库，默认 true" }
+                    },
+                    "required": ["map_name"]
+                }),
             ),
             fn_schema(
                 "robot_stop",

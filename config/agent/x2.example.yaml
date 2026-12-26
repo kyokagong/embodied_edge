@@ -19,7 +19,7 @@ default_model_id: "gemini-flash"
 models:
   - id: "gemini-flash"
     name: "Gemini 2.5 Flash (OpenAI 兼容)"
-    provider: "openai_compat" # "openai_compat" | "gemini_native"
+    provider: "openai_compat" # "openai_compat" | "gemini_native" | "amazon_bedrock"
     base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
     model: "gemini-2.5-flash"
     api_key_env: "GEMINI_API_KEY"
@@ -27,3 +27,14 @@ models:
     max_output_tokens: 512
     temperature: 0.1
     supports_vision: true
+  # - id: "bedrock-gpt"
+  #   name: "Amazon Bedrock (OpenAI 兼容)"
+  #   provider: "amazon_bedrock"
+  #   aws_region: "us-east-1"
+  #   base_url: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+  #   model: "openai.gpt-oss-120b-1:0"
+  #   api_key_env: "AWS_BEARER_TOKEN_BEDROCK"
+  #   default_thinking_level: "low"
+  #   max_output_tokens: 512
+  #   temperature: 0.1
+  #   supports_vision: true

@@ -164,6 +164,47 @@ impl ControlCoreClient {
         .await
     }
 
+    pub async fn list_maps(&self) -> Result<Value, String> {
+        self.request_json(Method::GET, "/v1/x2/maps", None).await
+    }
+
+    pub async fn query_map_objects(&self, map_id: u64, query: Option<&str>) -> Result<Value, String> {
+        let path = match query.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => {
+                let enc: String = q
+                    .bytes()
+                    .map(|b| {
+                        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                            (b as char).to_string()
+                        } else {
+                            format!("%{b:02X}")
+                        }
+                    })
+                    .collect();
+                format!("/v1/x2/maps/{map_id}/objects?query={enc}")
+            }
+            None => format!("/v1/x2/maps/{map_id}/objects"),
+        };
+        self.request_json(Method::GET, &path, None).await
+    }
+
+    pub async fn navigate_to_pose(&self, payload: &Value) -> Result<Value, String> {
+        self.post_json("/v1/skills/navigate", payload).await
+    }
+
+    pub async fn navigate_to_object(&self, payload: &Value) -> Result<Value, String> {
+        self.post_json("/v1/skills/navigate/object", payload).await
+    }
+
+    pub async fn start_explore_mapping(&self, payload: &Value) -> Result<Value, String> {
+        self.post_json("/v1/x2/slam/explore/start", payload).await
+    }
+
+    pub async fn stop_explore_mapping(&self, save_map: bool) -> Result<Value, String> {
+        self.post_json("/v1/x2/slam/explore/stop", &json!({ "save_map": save_map }))
+            .await
+    }
+
     pub async fn neutral_stand(&self) -> Result<Value, String> {
         // Neutral stand can take up to ~10s (arm stow + STAND_DEFAULT settle)
         let full = format!("{}/v1/x2/neutral_stand", self.base_url);
