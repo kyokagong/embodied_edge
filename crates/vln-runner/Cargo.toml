@@ -1,0 +1,40 @@
+[package]
+name = "vln-runner"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+apxinf-cuda = [
+    "dep:apxinf-core",
+    "dep:apxinf-cuda",
+    "dep:apxinf-model",
+    "dep:apxinf-tokenizer",
+    "dep:half",
+    "dep:zune-jpeg",
+]
+
+[dependencies]
+edge-core = { path = "../edge-core", features = ["q1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "io-util", "sync"] }
+futures-util = "0.3"
+clap = { version = "4", features = ["derive"] }
+base64 = "0.23"
+sha2 = "0.10"
+
+apxinf-core = { path = "../../../APXinf-robo/apxinf/crates/apxinf-core", optional = true }
+apxinf-cuda = { path = "../../../APXinf-robo/apxinf/crates/apxinf-cuda", optional = true, default-features = false }
+apxinf-model = { path = "../../../APXinf-robo/apxinf/crates/apxinf-model", optional = true, features = ["cuda"] }
+apxinf-tokenizer = { path = "../../../APXinf-robo/apxinf/crates/apxinf-tokenizer", optional = true }
+half = { version = "2", optional = true }
+zune-jpeg = { version = "0.4", optional = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tungstenite = "0.28"

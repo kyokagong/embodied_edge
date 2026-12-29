@@ -245,6 +245,7 @@ pub enum X2NavState {
     Relocalizing,
     Localized,
     Navigating,
+    VlnNavigating,
     NavPaused,
     NavFault,
 }
@@ -806,6 +807,10 @@ pub struct X2NaviSnapshot {
     pub current_semantic_object_count: usize,
     pub visual_service: VisualServiceStatus,
     pub yolo_service: YoloServiceStatus,
+    #[serde(default)]
+    pub vln_service: crate::vln::VlnServiceStatus,
+    #[serde(default)]
+    pub vln_progress: Option<crate::vln::VlnNavigationProgress>,
     #[serde(default)]
     pub latest_perception: Option<LatestPerceptionOverlay>,
     pub blockers: Vec<String>,

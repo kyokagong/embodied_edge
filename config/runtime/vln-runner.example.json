@@ -1,0 +1,19 @@
+{
+  "schema": "embodied.vln_runner/v1",
+  "listen_addr": "0.0.0.0:9750",
+  "socket": null,
+  "auth_token_env": null,
+  "backend": "apxinf_cuda",
+  "model_dir": "/home/kyoka/models/LightNav-0.5",
+  "quant_mode": "bf16",
+  "task_name": "vlnce",
+  "device_id": 0,
+  "max_sessions": 2,
+  "idle_ttl_s": 60,
+  "max_image_bytes": 524288,
+  "step_watchdog_ms": 5000,
+  "max_new_tokens": 32,
+  "vit_cache_entries": 96,
+  "max_seq_len": 4096,
+  "log_dir": "/var/log/embodied_edge/vln"
+}

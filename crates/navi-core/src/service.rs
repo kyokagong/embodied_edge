@@ -778,6 +778,8 @@ impl NaviState {
             current_semantic_object_count: current_obj_count,
             visual_service: self.visual_status.clone(),
             yolo_service: self.yolo_status.clone(),
+            vln_service: Default::default(),
+            vln_progress: None,
             latest_perception: self.latest_perception.clone(),
             blockers,
             faults,
