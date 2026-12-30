@@ -30,18 +30,39 @@ use std::{
 const MAX_CMD_BODY_BYTES: usize = 16 * 1024;
 const MAX_SEQ_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AGENT_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Forward AEB hard brake threshold in `base_link` meters (pelvis to front obstacle).
-/// Accounts for ~10-14 cm bipedal stopping step inertia + ~20 cm toe extension so the robot
-/// halts with a clean ~18-22 cm physical gap before boxes/tables while keeping box-top objects
-/// within X2's 0.595 m OmniPicker arm reach.
-const AEB_HARD_BRAKE_M: f64 = 0.52;
-/// Approach deceleration zone: smoothly cap forward speed to 0.22 m/s inside 0.74 m.
-const AEB_SLOW_ZONE_M: f64 = 0.74;
-const AEB_SLOW_MAX_VX_M_S: f64 = 0.22;
+/// Base forward AEB hard-brake standoff in `base_link` (pelvis) meters for creep (`vx <= 0.08 m/s`).
+/// Accounting for bipedal stride leading-toe reach (~0.32-0.35 m ahead of pelvis), stopping at
+/// 0.45 m guarantees >= 10 cm physical toe clearance before boxes/tables while keeping box-top
+/// objects inside X2's 0.595 m arm reach.
+const AEB_BASE_BRAKE_M: f64 = 0.45;
+const AEB_REAR_BRAKE_M: f64 = 0.40;
+const AEB_SIDE_BRAKE_M: f64 = 0.38;
+const AEB_TURN_PROXIMITY_M: f64 = 0.44;
+const AEB_TURN_MAX_WZ_NEAR: f64 = 0.35;
+/// Additional dynamic braking margin per (m/s) above 0.08 m/s to absorb bipedal stopping-step glide.
+const AEB_SPEED_MARGIN_S: f64 = 0.35;
+/// Continuous linear deceleration zone: smoothly ramp max forward speed down from 0.24 m/s at 0.95 m
+/// to 0.06 m/s as obstacle distance approaches 0.45 m, shrinking stopping glide to < 2 cm.
+const AEB_SLOW_ZONE_M: f64 = 0.95;
+
+fn aeb_max_vx_for_distance(d_m: f64) -> f64 {
+    if d_m >= AEB_SLOW_ZONE_M {
+        return 0.40;
+    }
+    ((d_m - AEB_BASE_BRAKE_M) * 0.45).clamp(0.06, 0.24)
+}
+
+fn aeb_hard_brake_distance_m(vx_m_s: f64) -> f64 {
+    AEB_BASE_BRAKE_M + AEB_SPEED_MARGIN_S * (vx_m_s - 0.08).max(0.0)
+}
 
 #[derive(Clone, Debug)]
 struct AebSnapshot {
     corridor_front_m: Option<f64>,
+    corridor_rear_m: Option<f64>,
+    corridor_left_m: Option<f64>,
+    corridor_right_m: Option<f64>,
+    nearest_footprint_m: Option<f64>,
     lidar_corridor_front_m: Option<f64>,
     floor_rgbd_front_m: Option<f64>,
     floor_dropoff: bool,
@@ -128,12 +149,18 @@ impl X2ApiState {
             .route("/v1/x2/media/stream", get(media_stream))
             .route("/v1/x2/vision/rgbd_depth/raw", get(vision_depth_raw))
             .route("/v1/x2/vision/rgbd_depth/info", get(vision_depth_info))
+            .route("/v1/x2/vision/wrist_left_depth/raw", get(vision_wrist_left_depth_raw))
+            .route("/v1/x2/vision/wrist_left_depth/info", get(vision_wrist_left_depth_info))
+            .route("/v1/x2/vision/wrist_right_depth/raw", get(vision_wrist_right_depth_raw))
+            .route("/v1/x2/vision/wrist_right_depth/info", get(vision_wrist_right_depth_info))
             .route("/v1/x2/vision/head_cameras/info", get(vision_head_cameras_info))
             .route("/v1/x2/vision/llm_snapshot", get(vision_llm_snapshot))
+            .route("/v1/x2/vision/duplex_frame.jpg", get(vision_duplex_frame))
             .route("/v1/x2/vision/{stream}/stream.mjpeg", get(vision_mjpeg))
             .route("/v1/x2/vision/{stream}/frame.jpg", get(vision_frame))
             .route("/v1/x2/lidar/stream", get(lidar_stream))
             .route("/v1/x2/lidar/bev", get(lidar_bev))
+            .route("/v1/x2/odom", get(x2_odom))
             .route("/v1/x2/lidar/obstacles_3d", get(lidar_obstacles_3d))
             .route("/v1/x2/lidar/dense_3d", get(lidar_dense_3d))
             .route("/v1/x2/perception/stereo/status", get(perception_stereo_status))
@@ -535,7 +562,7 @@ async fn fetch_aeb_snapshot(s: &X2ApiState) -> Option<AebSnapshot> {
     {
         if let Ok(g) = s.aeb_cache.lock() {
             if let Some((ts, snap)) = g.as_ref() {
-                if ts.elapsed() < Duration::from_millis(55) {
+                if ts.elapsed() < Duration::from_millis(25) {
                     return Some(snap.clone());
                 }
             }
@@ -597,9 +624,21 @@ async fn fetch_aeb_snapshot(s: &X2ApiState) -> Option<AebSnapshot> {
         (None, Some(b)) => Some(b),
         (None, None) => v["corridor_front_m"].as_f64(),
     };
+    let corridor_rear_m = if v["stale"].as_bool().unwrap_or(true) {
+        None
+    } else {
+        v["corridor_rear_m"].as_f64()
+    };
+    let corridor_left_m = v["corridor_left_m"].as_f64();
+    let corridor_right_m = v["corridor_right_m"].as_f64();
+    let nearest_footprint_m = v["nearest_footprint_m"].as_f64();
     let stale = v["stale"].as_bool().unwrap_or(true) && fl_stale;
     let snap = AebSnapshot {
         corridor_front_m,
+        corridor_rear_m,
+        corridor_left_m,
+        corridor_right_m,
+        nearest_footprint_m,
         lidar_corridor_front_m,
         floor_rgbd_front_m,
         floor_dropoff,
@@ -623,26 +662,79 @@ async fn locomotion(State(s): State<X2ApiState>, req: Request<Body>) -> Response
         return err_resp(StatusCode::UNPROCESSABLE_ENTITY, e);
     }
 
-    // Unified Forward Automatic Emergency Brake (AEB) fusing chest 3D LiDAR + downward RGB-D:
-    // Applies to ANY forward command (`vx > 0`) while keeping backward/strafe/turn unblocked for escape.
+    // Unified 360-deg Omni-Directional Automatic Emergency Brake (AEB) fusing chest 3D LiDAR + RGB-D:
+    // Checks whichever direction has commanded velocity (front/rear/left/right) and caps in-place turn
+    // rate when close to an obstacle so feet never swing into boxes or tables.
     let mut aeb_braked = false;
     let mut aeb_clamped = false;
     let mut aeb_reason: Option<String> = None;
     let mut aeb_snap_out: Option<AebSnapshot> = None;
-    if body.vx_m_s > 0.0 {
+    let any_motion = body.vx_m_s.abs() > 1e-4 || body.vy_m_s.abs() > 1e-4 || body.wz_rad_s.abs() > 1e-4;
+    if any_motion {
         if let Some(aeb) = fetch_aeb_snapshot(&s).await {
             if !aeb.stale {
-                if aeb.floor_dropoff {
-                    aeb_braked = true;
-                    aeb_reason = Some("rgbd_floor_dropoff".into());
-                } else if let Some(d) = aeb.corridor_front_m {
-                    if d < AEB_HARD_BRAKE_M {
+                if body.vx_m_s > 0.0 {
+                    if aeb.floor_dropoff {
                         aeb_braked = true;
-                        aeb_reason = Some(format!(
-                            "forward_obstacle_aeb:corridor_front_m={d:.3}<{AEB_HARD_BRAKE_M:.2}"
-                        ));
-                    } else if d < AEB_SLOW_ZONE_M && body.vx_m_s > AEB_SLOW_MAX_VX_M_S {
-                        body.vx_m_s = AEB_SLOW_MAX_VX_M_S;
+                        aeb_reason = Some("rgbd_floor_dropoff".into());
+                    } else if let Some(d) = aeb.corridor_front_m {
+                        let v_cap = aeb_max_vx_for_distance(d);
+                        if body.vx_m_s > v_cap {
+                            body.vx_m_s = v_cap;
+                            aeb_clamped = true;
+                        }
+                        let hard_brake_m = aeb_hard_brake_distance_m(body.vx_m_s);
+                        if d < hard_brake_m {
+                            aeb_braked = true;
+                            aeb_reason = Some(format!(
+                                "forward_obstacle_aeb:corridor_front_m={d:.3}<{hard_brake_m:.2}"
+                            ));
+                        }
+                    }
+                }
+                if !aeb_braked && body.vx_m_s < 0.0 {
+                    if let Some(d) = aeb.corridor_rear_m {
+                        if d < AEB_REAR_BRAKE_M {
+                            aeb_braked = true;
+                            aeb_reason = Some(format!(
+                                "rear_obstacle_aeb:corridor_rear_m={d:.3}<{AEB_REAR_BRAKE_M:.2}"
+                            ));
+                        }
+                    }
+                }
+                if !aeb_braked && body.vy_m_s > 0.0 {
+                    if let Some(d) = aeb.corridor_left_m {
+                        if d < AEB_SIDE_BRAKE_M {
+                            aeb_braked = true;
+                            aeb_reason = Some(format!(
+                                "left_obstacle_aeb:corridor_left_m={d:.3}<{AEB_SIDE_BRAKE_M:.2}"
+                            ));
+                        }
+                    }
+                }
+                if !aeb_braked && body.vy_m_s < 0.0 {
+                    if let Some(d) = aeb.corridor_right_m {
+                        if d < AEB_SIDE_BRAKE_M {
+                            aeb_braked = true;
+                            aeb_reason = Some(format!(
+                                "right_obstacle_aeb:corridor_right_m={d:.3}<{AEB_SIDE_BRAKE_M:.2}"
+                            ));
+                        }
+                    }
+                }
+                if !aeb_braked && body.wz_rad_s.abs() > AEB_TURN_MAX_WZ_NEAR {
+                    let near_front = aeb
+                        .corridor_front_m
+                        .map(|d| d < AEB_TURN_PROXIMITY_M)
+                        .unwrap_or(false);
+                    let near_any = aeb
+                        .nearest_footprint_m
+                        .map(|d| d < AEB_SIDE_BRAKE_M)
+                        .unwrap_or(false);
+                    if near_front || near_any {
+                        body.wz_rad_s = body
+                            .wz_rad_s
+                            .clamp(-AEB_TURN_MAX_WZ_NEAR, AEB_TURN_MAX_WZ_NEAR);
                         aeb_clamped = true;
                     }
                 }
@@ -690,6 +782,9 @@ async fn locomotion(State(s): State<X2ApiState>, req: Request<Body>) -> Response
                 "aeb_clamped": aeb_clamped,
                 "aeb_reason": aeb_reason,
                 "corridor_front_m": aeb_snap_out.as_ref().and_then(|a| a.corridor_front_m),
+                "corridor_rear_m": aeb_snap_out.as_ref().and_then(|a| a.corridor_rear_m),
+                "corridor_left_m": aeb_snap_out.as_ref().and_then(|a| a.corridor_left_m),
+                "corridor_right_m": aeb_snap_out.as_ref().and_then(|a| a.corridor_right_m),
                 "lidar_corridor_front_m": aeb_snap_out.as_ref().and_then(|a| a.lidar_corridor_front_m),
                 "floor_rgbd_front_m": aeb_snap_out.as_ref().and_then(|a| a.floor_rgbd_front_m),
             }),
@@ -917,6 +1012,10 @@ async fn proxy_media_request(
         .unwrap_or_else(|| "application/octet-stream".parse().unwrap());
     let frame_seq = resp.headers().get("x-frame-seq").cloned();
     let frame_age = resp.headers().get("x-frame-age-ms").cloned();
+    let frame_w = resp.headers().get("x-frame-width").cloned();
+    let frame_h = resp.headers().get("x-frame-height").cloned();
+    let head_cam = resp.headers().get("x-head-camera").cloned();
+    let cam_status = resp.headers().get("x-camera-status").cloned();
 
     let mut builder = axum::http::Response::builder()
         .status(status)
@@ -928,6 +1027,18 @@ async fn proxy_media_request(
     }
     if let Some(v) = frame_age {
         builder = builder.header("x-frame-age-ms", v);
+    }
+    if let Some(v) = frame_w {
+        builder = builder.header("x-frame-width", v);
+    }
+    if let Some(v) = frame_h {
+        builder = builder.header("x-frame-height", v);
+    }
+    if let Some(v) = head_cam {
+        builder = builder.header("x-head-camera", v);
+    }
+    if let Some(v) = cam_status {
+        builder = builder.header("x-camera-status", v);
     }
 
     let body = if streaming {
@@ -1030,6 +1141,15 @@ async fn lidar_bev(State(s): State<X2ApiState>, headers: HeaderMap) -> Response 
         return err_resp(StatusCode::FORBIDDEN, "forbidden");
     }
     match proxy_media_request(&s.media_base, "/v1/x2/lidar/bev", false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn x2_odom(State(s): State<X2ApiState>, headers: HeaderMap) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match proxy_media_request(&s.media_base, "/v1/x2/odom", false).await {
         Ok(r) | Err(r) => r,
     }
 }
@@ -1658,6 +1778,42 @@ async fn vision_depth_raw(State(s): State<X2ApiState>, headers: HeaderMap) -> Re
     }
 }
 
+async fn vision_wrist_left_depth_raw(State(s): State<X2ApiState>, headers: HeaderMap) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match proxy_media_request(&s.media_base, "/v1/x2/vision/wrist_left_depth/raw", false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn vision_wrist_left_depth_info(State(s): State<X2ApiState>, headers: HeaderMap) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match proxy_media_request(&s.media_base, "/v1/x2/vision/wrist_left_depth/info", false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn vision_wrist_right_depth_raw(State(s): State<X2ApiState>, headers: HeaderMap) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match proxy_media_request(&s.media_base, "/v1/x2/vision/wrist_right_depth/raw", false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn vision_wrist_right_depth_info(State(s): State<X2ApiState>, headers: HeaderMap) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match proxy_media_request(&s.media_base, "/v1/x2/vision/wrist_right_depth/info", false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct NeutralStandBody {
     #[serde(default)]
@@ -1814,7 +1970,7 @@ async fn neutral_stand(State(s): State<X2ApiState>, req: Request<Body>) -> Respo
     })
     .await;
 
-    let dl_stand = std::time::Instant::now() + Duration::from_millis(9000);
+    let dl_stand = std::time::Instant::now() + Duration::from_millis(13500);
     while std::time::Instant::now() < dl_stand {
         tokio::time::sleep(Duration::from_millis(200)).await;
         if let (_, Some(sp)) = s.policy.cached_snapshot() {
@@ -1927,10 +2083,69 @@ async fn vision_llm_snapshot(
             }
         }
     }
+    if let Some(obs_cam) = params.get("obs_cam") {
+        if !obs_cam.is_empty()
+            && obs_cam
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            parts.push(format!("obs_cam={obs_cam}"));
+        }
+    }
+    for key in ["obs_axes", "obs_tcp"] {
+        if let Some(val) = params.get(key) {
+            if !val.is_empty()
+                && val.len() <= 128
+                && val
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'.' | b'-'))
+            {
+                parts.push(format!("{key}={val}"));
+            }
+        }
+    }
     let pq = if parts.is_empty() {
         "/v1/x2/vision/llm_snapshot".to_string()
     } else {
         format!("/v1/x2/vision/llm_snapshot?{}", parts.join("&"))
+    };
+    match proxy_media_request(&s.media_base, &pq, false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn vision_duplex_frame(
+    State(s): State<X2ApiState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !s.service.host_ok(&headers) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let mut parts = Vec::new();
+    for key in ["profile", "layout", "head"] {
+        if let Some(val) = params.get(key) {
+            if !val.is_empty()
+                && val.len() <= 48
+                && val
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                parts.push(format!("{key}={val}"));
+            }
+        }
+    }
+    for key in ["grid", "quality"] {
+        if let Some(val) = params.get(key) {
+            if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) {
+                parts.push(format!("{key}={val}"));
+            }
+        }
+    }
+    let pq = if parts.is_empty() {
+        "/v1/x2/vision/duplex_frame.jpg".to_string()
+    } else {
+        format!("/v1/x2/vision/duplex_frame.jpg?{}", parts.join("&"))
     };
     match proxy_media_request(&s.media_base, &pq, false).await {
         Ok(r) | Err(r) => r,
@@ -2060,5 +2275,21 @@ async fn proxy_agent(
     builder
         .body(body)
         .unwrap_or_else(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aeb_hard_brake_distance_scales_with_speed() {
+        assert!((aeb_hard_brake_distance_m(0.0) - 0.45).abs() < 1e-6);
+        assert!((aeb_hard_brake_distance_m(0.08) - 0.45).abs() < 1e-6);
+        assert!((aeb_hard_brake_distance_m(0.18) - 0.485).abs() < 1e-6);
+        assert!((aeb_hard_brake_distance_m(0.28) - 0.520).abs() < 1e-6);
+        assert!((aeb_max_vx_for_distance(0.95) - 0.40).abs() < 1e-6);
+        assert!((aeb_max_vx_for_distance(0.60) - 0.0675).abs() < 1e-4);
+        assert!((aeb_max_vx_for_distance(0.45) - 0.06).abs() < 1e-6);
+    }
 }
 

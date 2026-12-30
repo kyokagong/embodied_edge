@@ -9,12 +9,12 @@ method: "nominal_d405_mount"
 left:
   parent_frame: "left_wrist_roll_link"
   translation_m: [0.045, 0.0, -0.055]
-  rpy_rad: [0.0, 0.0, -1.5707963267948966]
+  rpy_rad: [3.141592653589793, 0.0, -1.5707963267948966]
   aim_uv_norm: [0.50, 0.45]
   fov_deg_h: 84.0
 right:
   parent_frame: "right_wrist_roll_link"
   translation_m: [0.045, 0.0, -0.055]
-  rpy_rad: [0.0, 0.0, -1.5707963267948966]
+  rpy_rad: [3.141592653589793, 0.0, -1.5707963267948966]
   aim_uv_norm: [0.50, 0.45]
   fov_deg_h: 84.0

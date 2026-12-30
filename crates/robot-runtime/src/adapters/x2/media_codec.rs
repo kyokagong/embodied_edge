@@ -1276,7 +1276,7 @@ fn blend_px(rgb: &mut [u8], w: usize, h: usize, x: i32, y: i32, color: [u8; 3], 
     }
 }
 
-/// Tiny 3x5 digit glyphs ('0'..'9') for crisp zero-dependency grid labels.
+/// Tiny 3x5 glyphs for crisp zero-dependency overlays (digits, punctuation, and uppercase ASCII).
 fn draw_digit(rgb: &mut [u8], w: usize, h: usize, x0: i32, y0: i32, ch: char, color: [u8; 3]) {
     let rows: [u8; 5] = match ch {
         '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
@@ -1289,6 +1289,37 @@ fn draw_digit(rgb: &mut [u8], w: usize, h: usize, x0: i32, y0: i32, ch: char, co
         '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
         '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
         '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+        '=' => [0b000, 0b111, 0b000, 0b111, 0b000],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        'A' | 'a' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' | 'b' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' | 'c' => [0b111, 0b100, 0b100, 0b100, 0b111],
+        'D' | 'd' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' | 'e' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' | 'f' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' | 'g' => [0b111, 0b100, 0b101, 0b101, 0b111],
+        'H' | 'h' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' | 'i' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'K' | 'k' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' | 'l' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'm' | 'M' => [0b000, 0b101, 0b111, 0b101, 0b101],
+        'N' | 'n' => [0b110, 0b101, 0b101, 0b101, 0b101],
+        'O' | 'o' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        'P' | 'p' => [0b111, 0b101, 0b111, 0b100, 0b100],
+        'R' | 'r' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' | 's' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        'T' | 't' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' | 'u' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' | 'v' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' | 'w' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' | 'x' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' | 'y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' | 'z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        ' ' => return,
         _ => return,
     };
     for (ry, bits) in rows.iter().enumerate() {
@@ -1299,6 +1330,123 @@ fn draw_digit(rgb: &mut [u8], w: usize, h: usize, x0: i32, y0: i32, ch: char, co
             }
         }
     }
+}
+
+fn draw_label(rgb: &mut [u8], w: usize, h: usize, mut x: i32, y: i32, text: &str, color: [u8; 3]) {
+    for ch in text.chars() {
+        draw_digit(rgb, w, h, x, y, ch, color);
+        x += 4;
+    }
+}
+
+fn draw_thick_line(
+    rgb: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 3],
+    thickness: i32,
+) {
+    let dx = (x1 - x0).abs();
+    let dy = (y1 - y0).abs();
+    let steps = dx.max(dy).max(1);
+    let r = (thickness / 2).max(0);
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let x = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
+        let y = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
+        for oy in -r..=r {
+            for ox in -r..=r {
+                blend_px(rgb, w, h, x + ox, y + oy, color, 0.95);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ObserverOverlaySpec {
+    /// `[origin, +X_tip, +Y_tip, +Z_tip]` in normalized `0..1000` image coordinates.
+    pub axes_norm1000: Option<[(f32, f32); 4]>,
+    /// Active arm TCP projected into observer camera in normalized `0..1000` image coordinates.
+    pub tcp_norm1000: Option<(f32, f32)>,
+    /// Optional center D405 live depth readout in millimeters (`D=142mm`) drawn near the grasp center.
+    pub center_depth_mm: Option<u32>,
+}
+
+/// Draw Phase-2 third-person observer 3D `base_link` RGB axes (+X red, +Y green, +Z blue)
+/// and projected active-arm TCP crosshair directly onto the observer wrist image.
+pub fn draw_observer_overlay(rgb: &mut [u8], w: usize, h: usize, spec: &ObserverOverlaySpec) {
+    let to_px = |u_n: f32, v_n: f32| -> (i32, i32) {
+        (
+            ((u_n / 1000.0) * w as f32).round() as i32,
+            ((v_n / 1000.0) * h as f32).round() as i32,
+        )
+    };
+    if let Some([orig, x_tip, y_tip, z_tip]) = spec.axes_norm1000 {
+        let (ox, oy) = to_px(orig.0, orig.1);
+        let (xx, xy) = to_px(x_tip.0, x_tip.1);
+        let (yx, yy) = to_px(y_tip.0, y_tip.1);
+        let (zx, zy) = to_px(z_tip.0, z_tip.1);
+        // Subtle dark circular backdrop behind compass for high contrast against cluttered scenes
+        let rad = ((w.min(h) as f32 * 0.13).round() as i32).clamp(24, 56);
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                if dx * dx + dy * dy <= rad * rad {
+                    blend_px(rgb, w, h, ox + dx, oy + dy, [12, 16, 22], 0.55);
+                }
+            }
+        }
+        draw_thick_line(rgb, w, h, ox, oy, xx, xy, [255, 70, 70], 2);
+        draw_thick_line(rgb, w, h, ox, oy, yx, yy, [70, 255, 95], 2);
+        draw_thick_line(rgb, w, h, ox, oy, zx, zy, [80, 175, 255], 2);
+        draw_label(rgb, w, h, (xx + 3).clamp(2, w as i32 - 12), (xy - 3).clamp(2, h as i32 - 8), "+X", [255, 100, 100]);
+        draw_label(rgb, w, h, (yx + 3).clamp(2, w as i32 - 12), (yy - 3).clamp(2, h as i32 - 8), "+Y", [95, 255, 115]);
+        draw_label(rgb, w, h, (zx + 3).clamp(2, w as i32 - 12), (zy - 3).clamp(2, h as i32 - 8), "+Z", [110, 200, 255]);
+    }
+    if let Some((tu, tv)) = spec.tcp_norm1000 {
+        if (0.0..=1000.0).contains(&tu) && (0.0..=1000.0).contains(&tv) {
+            let (tx, ty) = to_px(tu, tv);
+            let arm = ((w.min(h) as f32 * 0.045).round() as i32).clamp(10, 24);
+            let cyan = [0, 255, 255];
+            let dark = [0, 0, 0];
+            // Outer diamond + crosshair for unmistakable active-arm TCP anchor
+            draw_thick_line(rgb, w, h, tx - arm, ty, tx + arm, ty, dark, 3);
+            draw_thick_line(rgb, w, h, tx, ty - arm, tx, ty + arm, dark, 3);
+            draw_thick_line(rgb, w, h, tx - arm, ty, tx + arm, ty, cyan, 1);
+            draw_thick_line(rgb, w, h, tx, ty - arm, tx, ty + arm, cyan, 1);
+            draw_label(
+                rgb,
+                w,
+                h,
+                (tx + 6).clamp(2, w as i32 - 16),
+                (ty - 9).clamp(2, h as i32 - 8),
+                "TCP",
+                cyan,
+            );
+        }
+    }
+    if let Some(d_mm) = spec.center_depth_mm {
+        draw_wrist_center_depth_badge(rgb, w, h, d_mm);
+    }
+}
+
+/// Draw a compact live center-reticle D405 depth badge (`D=142mm`) on wrist frames so both
+/// VLM and human operators can read physical range directly inside the image.
+pub fn draw_wrist_center_depth_badge(rgb: &mut [u8], w: usize, h: usize, depth_mm: u32) {
+    let text = format!("D={depth_mm}mm");
+    let bx = ((w as f32 * 0.50).round() as i32 + 8).clamp(4, (w as i32 - 44).max(4));
+    let by = ((h as f32 * 0.45).round() as i32 - 12).clamp(14, (h as i32 - 12).max(14));
+    let pill_w = (text.len() as i32) * 4 + 6;
+    let pill_h = 9;
+    for dy in 0..pill_h {
+        for dx in 0..pill_w {
+            blend_px(rgb, w, h, bx - 3 + dx, by - 2 + dy, [10, 18, 28], 0.78);
+        }
+    }
+    draw_label(rgb, w, h, bx, by, &text, [120, 255, 160]);
 }
 
 fn draw_number(rgb: &mut [u8], w: usize, h: usize, mut x: i32, y: i32, num: usize, color: [u8; 3]) {
@@ -1380,12 +1528,74 @@ pub fn maybe_resize_jpeg(jpeg: &[u8], target_width: usize, quality: u8) -> Vec<u
     }
 }
 
+pub fn prepare_llm_crop_zoom(
+    jpeg: &[u8],
+    x0_frac: f32,
+    y0_frac: f32,
+    x1_frac: f32,
+    y1_frac: f32,
+    max_width: usize,
+    coord_grid: bool,
+    quality: u8,
+) -> (Vec<u8>, usize, usize) {
+    // Decode at full resolution (or high enough resolution) before cropping so the zoomed ROI stays crisp
+    let decode_target = if max_width > 0 {
+        (max_width as f32 / (x1_frac - x0_frac).clamp(0.2, 1.0)).ceil() as usize
+    } else {
+        1920
+    };
+    let Some((rgb, w, h)) = decode_jpeg_rgb_scaled(jpeg, decode_target.clamp(640, 1920)) else {
+        let (dw, dh) = jpeg_dimensions(jpeg).unwrap_or((0, 0));
+        return (jpeg.to_vec(), dw as usize, dh as usize);
+    };
+    let x0 = ((w as f32 * x0_frac.clamp(0.0, 0.9)).round() as usize).min(w.saturating_sub(2));
+    let y0 = ((h as f32 * y0_frac.clamp(0.0, 0.9)).round() as usize).min(h.saturating_sub(2));
+    let x1 = ((w as f32 * x1_frac.clamp(0.1, 1.0)).round() as usize).clamp(x0 + 2, w);
+    let y1 = ((h as f32 * y1_frac.clamp(0.1, 1.0)).round() as usize).clamp(y0 + 2, h);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut cropped = vec![0u8; cw * ch * 3];
+    for row in 0..ch {
+        let src_start = ((y0 + row) * w + x0) * 3;
+        let dst_start = row * cw * 3;
+        cropped[dst_start..dst_start + cw * 3]
+            .copy_from_slice(&rgb[src_start..src_start + cw * 3]);
+    }
+    let (mut out_rgb, out_w, out_h) = if max_width > 0 && cw != max_width {
+        let nh = ((ch as f32 * max_width as f32 / cw as f32).round() as usize).max(1);
+        (resize_rgb_bilinear(&cropped, cw, ch, max_width, nh), max_width, nh)
+    } else {
+        (cropped, cw, ch)
+    };
+    if coord_grid {
+        draw_norm1000_grid(&mut out_rgb, out_w, out_h);
+    }
+    let enc = encode_jpeg_rgb(&out_rgb, out_w, out_h, quality);
+    if enc.is_empty() {
+        (jpeg.to_vec(), out_w, out_h)
+    } else {
+        (enc, out_w, out_h)
+    }
+}
+
 pub fn prepare_llm_frame(
     jpeg: &[u8],
     max_width: usize,
     rotate_180: bool,
     coord_grid: bool,
     wrist_reticle: bool,
+    quality: u8,
+) -> (Vec<u8>, usize, usize) {
+    prepare_llm_frame_with_overlay(jpeg, max_width, rotate_180, coord_grid, wrist_reticle, None, quality)
+}
+
+pub fn prepare_llm_frame_with_overlay(
+    jpeg: &[u8],
+    max_width: usize,
+    rotate_180: bool,
+    coord_grid: bool,
+    wrist_reticle: bool,
+    observer_overlay: Option<&ObserverOverlaySpec>,
     quality: u8,
 ) -> (Vec<u8>, usize, usize) {
     let Some((mut rgb, mut w, mut h)) = decode_jpeg_rgb_scaled(jpeg, max_width) else {
@@ -1407,11 +1617,301 @@ pub fn prepare_llm_frame(
     if wrist_reticle {
         draw_wrist_grasp_reticle(&mut rgb, w, h);
     }
+    if let Some(ov) = observer_overlay {
+        draw_observer_overlay(&mut rgb, w, h, ov);
+    }
     let enc = encode_jpeg_rgb(&rgb, w, h, quality);
     if enc.is_empty() {
         (jpeg.to_vec(), w, h)
     } else {
         (enc, w, h)
+    }
+}
+
+/// Draw a dark translucent badge pill with crisp 3x5 text at `(x, y)` (top-left).
+fn draw_badge_pill(rgb: &mut [u8], w: usize, h: usize, x: i32, y: i32, text: &str, color: [u8; 3]) {
+    if text.is_empty() {
+        return;
+    }
+    let pill_w = (text.len() as i32) * 4 + 6;
+    let pill_h = 9;
+    for dy in 0..pill_h {
+        for dx in 0..pill_w {
+            blend_px(rgb, w, h, x + dx, y + dy, [10, 14, 22], 0.78);
+        }
+    }
+    draw_label(rgb, w, h, x + 3, y + 2, text, color);
+}
+
+/// Center-crop or top-biased-crop an RGB buffer to match `dst_w / dst_h` aspect ratio, then resize
+/// to exact `(dst_w, dst_h)` without stretching.
+fn fit_cover_rgb(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst_w: usize,
+    dst_h: usize,
+    vertical_bias: f32, // 0.0 = keep top, 0.5 = center, 1.0 = keep bottom
+) -> Vec<u8> {
+    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 || src.len() < sw * sh * 3 {
+        return vec![18u8; dst_w * dst_h * 3];
+    }
+    let target_aspect = dst_w as f32 / dst_h as f32;
+    let src_aspect = sw as f32 / sh as f32;
+    let (cx, cy, cw, ch) = if (src_aspect - target_aspect).abs() < 0.02 {
+        (0, 0, sw, sh)
+    } else if src_aspect > target_aspect {
+        // Source is wider: crop horizontally around center
+        let cw = ((sh as f32 * target_aspect).round() as usize).clamp(1, sw);
+        let cx = (sw - cw) / 2;
+        (cx, 0, cw, sh)
+    } else {
+        // Source is taller: crop vertically using vertical_bias (0.0=top, 0.5=center)
+        let ch = ((sw as f32 / target_aspect).round() as usize).clamp(1, sh);
+        let max_y = sh.saturating_sub(ch);
+        let cy = ((max_y as f32 * vertical_bias.clamp(0.0, 1.0)).round() as usize).min(max_y);
+        (0, cy, sw, ch)
+    };
+
+    if cx == 0 && cy == 0 && cw == sw && ch == sh {
+        return if sw == dst_w && sh == dst_h {
+            src[..sw * sh * 3].to_vec()
+        } else {
+            resize_rgb_bilinear(src, sw, sh, dst_w, dst_h)
+        };
+    }
+
+    let mut cropped = vec![0u8; cw * ch * 3];
+    for row in 0..ch {
+        let s_off = ((cy + row) * sw + cx) * 3;
+        let d_off = row * cw * 3;
+        cropped[d_off..d_off + cw * 3].copy_from_slice(&src[s_off..s_off + cw * 3]);
+    }
+    if cw == dst_w && ch == dst_h {
+        cropped
+    } else {
+        resize_rgb_bilinear(&cropped, cw, ch, dst_w, dst_h)
+    }
+}
+
+fn blit_rgb(
+    canvas: &mut [u8],
+    cw: usize,
+    ch: usize,
+    tile: &[u8],
+    tw: usize,
+    th: usize,
+    dst_x: usize,
+    dst_y: usize,
+) {
+    let copy_w = tw.min(cw.saturating_sub(dst_x));
+    let copy_h = th.min(ch.saturating_sub(dst_y));
+    for row in 0..copy_h {
+        let s_off = row * tw * 3;
+        let d_off = ((dst_y + row) * cw + dst_x) * 3;
+        canvas[d_off..d_off + copy_w * 3].copy_from_slice(&tile[s_off..s_off + copy_w * 3]);
+    }
+}
+
+/// Input specification for the asymmetric T-shaped 3-view composite (`HEAD` top + `L-WRIST` / `R-WRIST` bottom).
+pub struct TMosaicInput<'a> {
+    pub head_jpeg: Option<&'a [u8]>,
+    pub head_tag: &'a str,
+    /// Vertical crop bias for head camera: `0.15` for downward `rgbd_rgb` (crops lower chest bezel), `0.5` for horizontal `front_center`.
+    pub head_vertical_bias: f32,
+    pub wrist_left_jpeg: Option<&'a [u8]>,
+    pub wrist_right_jpeg: Option<&'a [u8]>,
+    pub target_w: usize,
+    pub target_h: usize,
+    pub quality: u8,
+}
+
+/// Compose a single JPEG of exact `(target_w, target_h)` matching `video-agent-gateway` profiles
+/// (`384x288`, `512x384`, `640x480`) for zero-copy `/dev/shm` ingestion:
+/// - Top band (full width): Head middle eye (`384x180` / `512x240` / `640x300`)
+/// - Bottom-left & bottom-right (exact 16:9): Left & Right wrist D405 (`192x108` / `256x144` / `320x180`)
+pub fn compose_t_mosaic_3cam_jpeg(input: &TMosaicInput<'_>) -> (Vec<u8>, usize, usize) {
+    let cw = input.target_w.clamp(192, 1280);
+    let ch = input.target_h.clamp(144, 960);
+    let wrist_w = cw / 2;
+    // Exact 16:9 wrist tile height: 192->108, 256->144, 320->180
+    let wrist_h = ((wrist_w * 9) / 16).min(ch / 2).max(16);
+    let head_h = ch.saturating_sub(wrist_h).max(16);
+
+    let mut canvas = vec![16u8; cw * ch * 3];
+
+    // 1) Top: Head middle eye
+    if let Some(hj) = input.head_jpeg {
+        if let Some((rgb, sw, sh)) = decode_jpeg_rgb_scaled(hj, cw) {
+            let tile = fit_cover_rgb(&rgb, sw, sh, cw, head_h, input.head_vertical_bias);
+            blit_rgb(&mut canvas, cw, ch, &tile, cw, head_h, 0, 0);
+            draw_badge_pill(&mut canvas, cw, ch, 4, 4, input.head_tag, [120, 240, 255]);
+        } else {
+            draw_badge_pill(&mut canvas, cw, ch, 4, 4, "HEAD-ERR", [255, 110, 110]);
+        }
+    } else {
+        draw_badge_pill(&mut canvas, cw, ch, 4, 4, "HEAD-OFFLINE", [255, 110, 110]);
+    }
+
+    // 2) Bottom-left: Left wrist D405
+    if let Some(lj) = input.wrist_left_jpeg {
+        if let Some((rgb, sw, sh)) = decode_jpeg_rgb_scaled(lj, wrist_w) {
+            let tile = fit_cover_rgb(&rgb, sw, sh, wrist_w, wrist_h, 0.5);
+            blit_rgb(&mut canvas, cw, ch, &tile, wrist_w, wrist_h, 0, head_h);
+            draw_badge_pill(
+                &mut canvas,
+                cw,
+                ch,
+                4,
+                head_h as i32 + 4,
+                "L-WRIST",
+                [140, 255, 150],
+            );
+        } else {
+            draw_badge_pill(
+                &mut canvas,
+                cw,
+                ch,
+                4,
+                head_h as i32 + 4,
+                "WL-ERR",
+                [255, 110, 110],
+            );
+        }
+    } else {
+        draw_badge_pill(
+            &mut canvas,
+            cw,
+            ch,
+            4,
+            head_h as i32 + 4,
+            "WL-OFFLINE",
+            [255, 180, 90],
+        );
+    }
+
+    // 3) Bottom-right: Right wrist D405
+    let rx = wrist_w;
+    let rw = cw.saturating_sub(wrist_w);
+    if let Some(rj) = input.wrist_right_jpeg {
+        if let Some((rgb, sw, sh)) = decode_jpeg_rgb_scaled(rj, rw) {
+            let tile = fit_cover_rgb(&rgb, sw, sh, rw, wrist_h, 0.5);
+            blit_rgb(&mut canvas, cw, ch, &tile, rw, wrist_h, rx, head_h);
+            draw_badge_pill(
+                &mut canvas,
+                cw,
+                ch,
+                rx as i32 + 4,
+                head_h as i32 + 4,
+                "R-WRIST",
+                [255, 220, 110],
+            );
+        } else {
+            draw_badge_pill(
+                &mut canvas,
+                cw,
+                ch,
+                rx as i32 + 4,
+                head_h as i32 + 4,
+                "WR-ERR",
+                [255, 110, 110],
+            );
+        }
+    } else {
+        draw_badge_pill(
+            &mut canvas,
+            cw,
+            ch,
+            rx as i32 + 4,
+            head_h as i32 + 4,
+            "WR-OFFLINE",
+            [255, 180, 90],
+        );
+    }
+
+    // Crisp 2px dark divider lines separating top/bottom and left/right wrist panels
+    let divider = [28u8, 34, 44];
+    for x in 0..cw {
+        for dy in 0..2 {
+            let y = head_h.saturating_sub(1) + dy;
+            if y < ch {
+                let i = (y * cw + x) * 3;
+                canvas[i..i + 3].copy_from_slice(&divider);
+            }
+        }
+    }
+    for y in head_h..ch {
+        for dx in 0..2 {
+            let x = wrist_w.saturating_sub(1) + dx;
+            if x < cw {
+                let i = (y * cw + x) * 3;
+                canvas[i..i + 3].copy_from_slice(&divider);
+            }
+        }
+    }
+
+    let enc = encode_jpeg_rgb(&canvas, cw, ch, input.quality);
+    (enc, cw, ch)
+}
+
+/// Resize (letterbox/preserve full FOV) a single camera frame to exact `(target_w, target_h)` for
+/// zero-copy gateway ingestion, optionally applying an ROI crop and `0..1000` coordinate grid.
+pub fn prepare_exact_single_jpeg(
+    jpeg: &[u8],
+    crop_roi: Option<(f32, f32, f32, f32)>,
+    target_w: usize,
+    target_h: usize,
+    coord_grid: bool,
+    tag: Option<&str>,
+    quality: u8,
+) -> (Vec<u8>, usize, usize) {
+    let cw = target_w.clamp(192, 1280);
+    let ch = target_h.clamp(144, 960);
+    let decode_w = if let Some((x0, _, x1, _)) = crop_roi {
+        ((cw as f32 / (x1 - x0).clamp(0.2, 1.0)).ceil() as usize).clamp(cw, 1920)
+    } else {
+        cw
+    };
+    let Some((rgb, sw, sh)) = decode_jpeg_rgb_scaled(jpeg, decode_w) else {
+        let (dw, dh) = jpeg_dimensions(jpeg).unwrap_or((0, 0));
+        return (jpeg.to_vec(), dw as usize, dh as usize);
+    };
+    let (src_rgb, src_w, src_h) = if let Some((x0f, y0f, x1f, y1f)) = crop_roi {
+        let x0 = ((sw as f32 * x0f.clamp(0.0, 0.9)).round() as usize).min(sw.saturating_sub(2));
+        let y0 = ((sh as f32 * y0f.clamp(0.0, 0.9)).round() as usize).min(sh.saturating_sub(2));
+        let x1 = ((sw as f32 * x1f.clamp(0.1, 1.0)).round() as usize).clamp(x0 + 2, sw);
+        let y1 = ((sh as f32 * y1f.clamp(0.1, 1.0)).round() as usize).clamp(y0 + 2, sh);
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        let mut cropped = vec![0u8; rw * rh * 3];
+        for row in 0..rh {
+            let s_off = ((y0 + row) * sw + x0) * 3;
+            let d_off = row * rw * 3;
+            cropped[d_off..d_off + rw * 3].copy_from_slice(&rgb[s_off..s_off + rw * 3]);
+        }
+        (cropped, rw, rh)
+    } else {
+        (rgb, sw, sh)
+    };
+
+    // Preserve full FOV inside exact (cw, ch) via direct bilinear resize so norm1000 coordinates
+    // map 1:1 to the camera's full sensor image without cropping edges.
+    let mut out_rgb = if src_w == cw && src_h == ch {
+        src_rgb
+    } else {
+        resize_rgb_bilinear(&src_rgb, src_w, src_h, cw, ch)
+    };
+    if coord_grid {
+        draw_norm1000_grid(&mut out_rgb, cw, ch);
+    }
+    if let Some(t) = tag.filter(|s| !s.is_empty()) {
+        draw_badge_pill(&mut out_rgb, cw, ch, 4, 4, t, [120, 240, 255]);
+    }
+    let enc = encode_jpeg_rgb(&out_rgb, cw, ch, quality);
+    if enc.is_empty() {
+        (jpeg.to_vec(), cw, ch)
+    } else {
+        (enc, cw, ch)
     }
 }
 
@@ -1426,6 +1926,25 @@ mod tests {
         assert!(png.len() > 32);
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(&png[12..16], b"IHDR");
+    }
+
+    #[test]
+    fn crop_zoom_produces_valid_resized_jpeg() {
+        let (w, h) = (160, 120);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 3;
+                rgb[idx] = (x % 255) as u8;
+                rgb[idx + 1] = (y % 255) as u8;
+                rgb[idx + 2] = 128;
+            }
+        }
+        let jpg = encode_jpeg_rgb(&rgb, w, h, 85);
+        let (zoomed, zw, zh) = prepare_llm_crop_zoom(&jpg, 0.25, 0.35, 0.90, 1.0, 128, true, 82);
+        assert!(!zoomed.is_empty());
+        assert_eq!(zw, 128);
+        assert!(zh > 60 && zh < 120);
     }
 
     #[test]
@@ -1478,5 +1997,63 @@ mod tests {
         assert!(qrgb[right_i] > 190 && qrgb[right_i + 1] > 80 && qrgb[right_i + 2] < 80);
         let resized = maybe_resize_jpeg(&jpg, 32, 72);
         assert_eq!(jpeg_dimensions(&resized), Some((32, 24)));
+    }
+
+    #[test]
+    fn observer_overlay_renders_valid_jpeg_with_axes_and_tcp() {
+        let (w, h) = (160, 120);
+        let rgb = vec![60u8; w * h * 3];
+        let jpg = encode_jpeg_rgb(&rgb, w, h, 85);
+        let spec = ObserverOverlaySpec {
+            axes_norm1000: Some([(850.0, 820.0), (930.0, 820.0), (850.0, 740.0), (810.0, 870.0)]),
+            tcp_norm1000: Some((480.0, 420.0)),
+            center_depth_mm: None,
+        };
+        let (out, ow, oh) =
+            prepare_llm_frame_with_overlay(&jpg, 160, false, true, false, Some(&spec), 82);
+        assert_eq!((ow, oh), (160, 120));
+        assert_eq!(jpeg_dimensions(&out), Some((160, 120)));
+    }
+
+    #[test]
+    fn t_mosaic_3cam_matches_exact_gateway_profiles_and_handles_missing_wrist() {
+        let make_jpg = |w: usize, h: usize, color: [u8; 3]| -> Vec<u8> {
+            let mut rgb = vec![0u8; w * h * 3];
+            for px in rgb.chunks_exact_mut(3) {
+                px.copy_from_slice(&color);
+            }
+            encode_jpeg_rgb(&rgb, w, h, 82)
+        };
+        let head = make_jpg(160, 120, [40, 160, 220]);
+        let wl = make_jpg(160, 90, [50, 210, 90]);
+        let wr = make_jpg(160, 90, [220, 160, 40]);
+
+        for (tw, th) in [(384, 288), (512, 384), (640, 480)] {
+            let (out, ow, oh) = compose_t_mosaic_3cam_jpeg(&TMosaicInput {
+                head_jpeg: Some(&head),
+                head_tag: "HEAD-F",
+                head_vertical_bias: 0.5,
+                wrist_left_jpeg: Some(&wl),
+                wrist_right_jpeg: if tw == 512 { Some(&wr) } else { None },
+                target_w: tw,
+                target_h: th,
+                quality: 80,
+            });
+            assert!(!out.is_empty());
+            assert_eq!((ow, oh), (tw, th));
+            assert_eq!(jpeg_dimensions(&out), Some((tw as u32, th as u32)));
+        }
+
+        let (single, sw, sh) = prepare_exact_single_jpeg(
+            &head,
+            None,
+            640,
+            480,
+            true,
+            Some("RGBD"),
+            82,
+        );
+        assert_eq!((sw, sh), (640, 480));
+        assert_eq!(jpeg_dimensions(&single), Some((640, 480)));
     }
 }

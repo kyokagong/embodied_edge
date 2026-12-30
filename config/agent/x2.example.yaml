@@ -13,13 +13,27 @@ max_consecutive_tool_fails: 8
 dry_run_default: false
 action_only_mode: true
 judger_mode: "fast_rule" # "fast_rule" | "llm_flash"
+interaction_mode: "classic" # "classic" | "video_duplex"
 default_thinking_level: "low" # "off" | "minimal" | "low" | "medium" | "high"
 default_model_id: "gemini-flash"
+# default_duplex_model_id: "4090-lan-duplex"
+
+duplex_policy:
+  frame_layout: "t_mosaic_3cam" # "t_mosaic_3cam" (T-shaped 3-view single frame) | "separate_3cam"
+  resolution_profile: "default" # "cruise" (384x288) | "default" (512x384) | "roi_hd" (640x480)
+  idle_fps: 1.0
+  locomotion_fps: 2.5
+  manipulation_fps: 1.5
+  settle_delay_ms: 100
+  epoch_backoff_frames: 32
+  watch_while_acting: true
+  default_reasoning_effort: "off" # "off" | "low" | "high" | "xhigh"
+  ping_interval_secs: 10
 
 models:
   - id: "gemini-flash"
     name: "Gemini 2.5 Flash (OpenAI 兼容)"
-    provider: "openai_compat" # "openai_compat" | "gemini_native" | "amazon_bedrock"
+    provider: "openai_compat" # "openai_compat" | "gemini_native" | "amazon_bedrock" | "video_duplex"
     base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
     model: "gemini-2.5-flash"
     api_key_env: "GEMINI_API_KEY"
@@ -27,6 +41,17 @@ models:
     max_output_tokens: 512
     temperature: 0.1
     supports_vision: true
+  # - id: "4090-lan-duplex"
+  #   name: "4x4090 LAN 实时双工 (Qwen4-35B-A3B)"
+  #   provider: "video_duplex"
+  #   base_url: "ws://192.168.3.239:31234/v1/video-agent/session"
+  #   model: "Qwen/Qwen4-35B-A3B-FP8"
+  #   api_key_env: "GATEWAY_BEARER_TOKEN"
+  #   default_thinking_level: "off"
+  #   supports_vision: true
+  #   duplex_endpoint:
+  #     robot_id: "x2-01"
+  #     evict_previous: true
   # - id: "bedrock-gpt"
   #   name: "Amazon Bedrock (OpenAI 兼容)"
   #   provider: "amazon_bedrock"

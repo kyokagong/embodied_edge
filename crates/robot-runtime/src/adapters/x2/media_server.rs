@@ -5,8 +5,10 @@
 //! (`/v1/x2/maps/{map_id}/image.png`) and obstacle polygon (`/v1/x2/perception/obstacles`) feeds.
 use crate::adapters::x2::{
     media_codec::{
-        decode_jpeg_rgb, depth_u16_to_turbo_rgb, encode_jpeg_rgb, encode_png_gray16,
-        jpeg_dimensions, maybe_resize_jpeg, prepare_llm_frame, resize_rgb_bilinear, rotate_rgb_180,
+        compose_t_mosaic_3cam_jpeg, decode_jpeg_rgb, depth_u16_to_turbo_rgb, encode_jpeg_rgb,
+        encode_png_gray16, jpeg_dimensions, maybe_resize_jpeg, prepare_exact_single_jpeg,
+        prepare_llm_crop_zoom, prepare_llm_frame_with_overlay, resize_rgb_bilinear, rotate_rgb_180,
+        ObserverOverlaySpec, TMosaicInput,
     },
     v4l2_capture,
 };
@@ -90,6 +92,7 @@ pub const ALL_VISION_ORDER: &[&str] = &[
 pub const DEPTH_TOPIC: &str = "/aima/hal/sensor/rgbd_head_front/depth_image";
 pub const DEPTH_INFO_TOPIC: &str = "/aima/hal/sensor/rgbd_head_front/depth_camera_info";
 pub const OBSTACLE_POLYGON_TOPIC: &str = "/perception/debug/obstacle_polygon";
+pub const LEG_ODOM_TOPIC: &str = "/aima/mc/leg_odometry";
 
 #[derive(Debug, Clone)]
 pub struct MediaServerConfig {
@@ -291,20 +294,71 @@ fn compute_fps(ts: &VecDeque<u64>, now_ms: u64) -> f64 {
     (((ts.len() - 1) as f64 / span) * 100.0).round() / 100.0
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CameraInfoData {
     width: u32,
     height: u32,
+    #[serde(default)]
     distortion_model: String,
+    #[serde(default)]
     k: Vec<f64>,
+    #[serde(default)]
     d: Vec<f64>,
+    #[serde(default)]
     r: Vec<f64>,
+    #[serde(default)]
     p: Vec<f64>,
     fx: Option<f64>,
     fy: Option<f64>,
     cx: Option<f64>,
     cy: Option<f64>,
+    #[serde(default)]
     stamp_ms: u64,
+}
+
+fn head_stereo_factory_info_cache_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("X2_CALIBRATION_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("head_stereo_factory_info.cache.json");
+        }
+    }
+    if let Ok(dir) = std::env::var("EMBODIED_EDGE_CALIBRATION_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("head_stereo_factory_info.cache.json");
+        }
+    }
+    PathBuf::from("/home/agi/embodied_edge/config/calibration/head_stereo_factory_info.cache.json")
+}
+
+fn load_cached_head_cam_infos() -> HashMap<String, CameraInfoData> {
+    let path = head_stereo_factory_info_cache_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(mut map) = serde_json::from_str::<HashMap<String, CameraInfoData>>(&raw) else {
+        return HashMap::new();
+    };
+    // Mark loaded factory snapshot with stamp_ms=0 so live updates overwrite cleanly
+    for info in map.values_mut() {
+        info.stamp_ms = 0;
+    }
+    map
+}
+
+fn save_cached_head_cam_infos(map: &HashMap<String, CameraInfoData>) {
+    let path = head_stereo_factory_info_cache_path();
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let Ok(json_bytes) = serde_json::to_vec_pretty(map) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json_bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 struct DepthRawSlot {
@@ -360,6 +414,9 @@ struct BevState {
     dense_frames: VecDeque<(u64, Vec<[f32; 3]>)>,
     nearest: NearestSectors,
     corridor_front: Option<f64>,
+    corridor_rear: Option<f64>,
+    corridor_left: Option<f64>,
+    corridor_right: Option<f64>,
     timestamps: VecDeque<u64>,
 }
 
@@ -375,8 +432,47 @@ impl Default for BevState {
             dense_frames: VecDeque::with_capacity(14),
             nearest: NearestSectors::default(),
             corridor_front: None,
+            corridor_rear: None,
+            corridor_left: None,
+            corridor_right: None,
             timestamps: VecDeque::with_capacity(32),
         }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct LegOdomState {
+    seq: u64,
+    stamp_ms: u64,
+    x_m: f64,
+    y_m: f64,
+    z_m: f64,
+    yaw_rad: f64,
+    vx_m_s: f64,
+    vy_m_s: f64,
+    wz_rad_s: f64,
+    frame_id: String,
+    child_frame_id: String,
+}
+
+/// Extract upright world-frame heading `yaw_rad` from `/aima/mc/leg_odometry` quaternion.
+/// On Lingxi X2, `child_frame_id == "lidar_imu_chest_front"` is mounted vertically with
+/// `+X_child ≈ +Z_world` (up) and `-Z_child ≈ +X_base` (robot forward). Auto-detects upright
+/// `base_link` (`+Z_child ≈ +Z_world`) vs vertical chest-LiDAR mount (`+X_child ≈ +Z_world`).
+pub fn extract_leg_odom_yaw_rad(qx: f64, qy: f64, qz: f64, qw: f64) -> f64 {
+    let r20 = 2.0 * (qx * qz - qy * qw); // Z component of +X_child
+    let r22 = 1.0 - 2.0 * (qx * qx + qy * qy); // Z component of +Z_child
+    if r20.abs() > 0.7 && r22.abs() < 0.5 {
+        // Vertical chest-LiDAR mount: forward is -Z_child (when +X_child is +Z_world)
+        let sign = if r20 > 0.0 { -1.0 } else { 1.0 };
+        let fwd_x = sign * 2.0 * (qx * qz + qy * qw);
+        let fwd_y = sign * 2.0 * (qy * qz - qx * qw);
+        fwd_y.atan2(fwd_x)
+    } else {
+        // Standard upright base_link: forward is +X_child
+        let fwd_x = 1.0 - 2.0 * (qy * qy + qz * qz);
+        let fwd_y = 2.0 * (qx * qy + qz * qw);
+        fwd_y.atan2(fwd_x)
     }
 }
 
@@ -394,6 +490,16 @@ struct ObstaclePolygonsState {
     polygons: Vec<ObstaclePolygon>,
 }
 
+struct CachedWristDepth {
+    png: Vec<u8>,
+    width: u32,
+    height: u32,
+    valid_ratio: f64,
+    center_depth_mm: Option<u32>,
+    stamp_ms: u64,
+    device: String,
+}
+
 pub struct MediaState {
     boot: Instant,
     pub cfg: MediaServerConfig,
@@ -401,6 +507,9 @@ pub struct MediaState {
     pub sse_clients: Arc<AtomicUsize>,
     pub slots: HashMap<String, Arc<FrameSlot>>,
     wrist_ros_rx: HashMap<String, Arc<AtomicU64>>,
+    wrist_depth_devs: Mutex<HashMap<String, u32>>,
+    wrist_depth_locks: HashMap<String, Arc<Mutex<()>>>,
+    wrist_depth_cache: Mutex<HashMap<String, CachedWristDepth>>,
     rgbd_raw: Mutex<RgbdRawSlot>,
     depth_raw: Mutex<Option<DepthRawSlot>>,
     depth_info: Mutex<Option<CameraInfoData>>,
@@ -409,6 +518,7 @@ pub struct MediaState {
     bev: Mutex<BevState>,
     floor_obs: Mutex<FloorObstacleState>,
     obstacles: Mutex<ObstaclePolygonsState>,
+    leg_odom: Mutex<LegOdomState>,
 }
 
 impl MediaState {
@@ -422,6 +532,9 @@ impl MediaState {
             slots.insert(sid.to_string(), Arc::new(FrameSlot::new(sid, label, topic)));
             wrist_ros_rx.insert(sid.to_string(), Arc::new(AtomicU64::new(0)));
         }
+        let mut wrist_depth_locks = HashMap::new();
+        wrist_depth_locks.insert("wrist_left_depth".to_string(), Arc::new(Mutex::new(())));
+        wrist_depth_locks.insert("wrist_right_depth".to_string(), Arc::new(Mutex::new(())));
         slots.insert(
             "rgbd_depth_color".to_string(),
             Arc::new(FrameSlot::new(
@@ -437,17 +550,21 @@ impl MediaState {
             sse_clients: Arc::new(AtomicUsize::new(0)),
             slots,
             wrist_ros_rx,
+            wrist_depth_devs: Mutex::new(HashMap::new()),
+            wrist_depth_locks,
+            wrist_depth_cache: Mutex::new(HashMap::new()),
             rgbd_raw: Mutex::new(RgbdRawSlot {
                 jpeg: Vec::new(),
                 seq: 0,
             }),
             depth_raw: Mutex::new(None),
             depth_info: Mutex::new(None),
-            head_cam_infos: Mutex::new(HashMap::new()),
+            head_cam_infos: Mutex::new(load_cached_head_cam_infos()),
             lidar_raw: Mutex::new(None),
             bev: Mutex::new(BevState::default()),
             floor_obs: Mutex::new(FloorObstacleState::default()),
             obstacles: Mutex::new(ObstaclePolygonsState::default()),
+            leg_odom: Mutex::new(LegOdomState::default()),
         })
     }
 
@@ -548,11 +665,23 @@ impl MediaState {
         r: Vec<f64>,
         p: Vec<f64>,
     ) {
-        let fx = k.first().copied();
-        let fy = k.get(4).copied();
+        let fx = k.first().copied().filter(|&v| v > 0.0);
+        let fy = k.get(4).copied().filter(|&v| v > 0.0);
         let cx = k.get(2).copied();
         let cy = k.get(5).copied();
+        let mut persist_snapshot: Option<HashMap<String, CameraInfoData>> = None;
         if let Ok(mut g) = self.head_cam_infos.lock() {
+            let need_persist = match g.get(cam_id) {
+                None => fx.is_some(),
+                Some(prev) => {
+                    fx.is_some()
+                        && (prev.stamp_ms == 0
+                            || prev.width != width
+                            || prev.height != height
+                            || prev.fx != fx
+                            || prev.p != p)
+                }
+            };
             g.insert(
                 cam_id.to_string(),
                 CameraInfoData {
@@ -570,7 +699,80 @@ impl MediaState {
                     stamp_ms: self.mono_ms(),
                 },
             );
+            if need_persist {
+                persist_snapshot = Some(g.clone());
+            }
         }
+        if let Some(snap) = persist_snapshot {
+            save_cached_head_cam_infos(&snap);
+        }
+    }
+
+    pub fn ingest_leg_odom(
+        &self,
+        x_m: f64,
+        y_m: f64,
+        z_m: f64,
+        qx: f64,
+        qy: f64,
+        qz: f64,
+        qw: f64,
+        vx_m_s: f64,
+        vy_m_s: f64,
+        wz_rad_s: f64,
+        frame_id: String,
+        child_frame_id: String,
+    ) {
+        if !x_m.is_finite() || !y_m.is_finite() || !qw.is_finite() {
+            return;
+        }
+        let yaw_rad = extract_leg_odom_yaw_rad(qx, qy, qz, qw);
+        let now = self.mono_ms();
+        if let Ok(mut g) = self.leg_odom.lock() {
+            g.seq = g.seq.saturating_add(1);
+            g.stamp_ms = now;
+            g.x_m = x_m;
+            g.y_m = y_m;
+            g.z_m = z_m;
+            g.yaw_rad = yaw_rad;
+            g.vx_m_s = if vx_m_s.is_finite() { vx_m_s } else { 0.0 };
+            g.vy_m_s = if vy_m_s.is_finite() { vy_m_s } else { 0.0 };
+            g.wz_rad_s = if wz_rad_s.is_finite() { wz_rad_s } else { 0.0 };
+            if !frame_id.is_empty() {
+                g.frame_id = frame_id;
+            }
+            if !child_frame_id.is_empty() {
+                g.child_frame_id = child_frame_id;
+            }
+        }
+    }
+
+    pub fn leg_odom_payload(&self) -> Value {
+        let now = self.mono_ms();
+        let g = self.leg_odom.lock().unwrap();
+        let age_ms = if g.stamp_ms > 0 {
+            Some(now.saturating_sub(g.stamp_ms))
+        } else {
+            None
+        };
+        let stale = age_ms.map(|a| a > 1000).unwrap_or(true);
+        json!({
+            "ok": !stale,
+            "topic": LEG_ODOM_TOPIC,
+            "seq": g.seq,
+            "age_ms": age_ms,
+            "stale": stale,
+            "frame_id": g.frame_id,
+            "child_frame_id": g.child_frame_id,
+            "x_m": (g.x_m * 10000.0).round() / 10000.0,
+            "y_m": (g.y_m * 10000.0).round() / 10000.0,
+            "z_m": (g.z_m * 10000.0).round() / 10000.0,
+            "yaw_rad": (g.yaw_rad * 10000.0).round() / 10000.0,
+            "yaw_deg": (g.yaw_rad.to_degrees() * 100.0).round() / 100.0,
+            "vx_m_s": (g.vx_m_s * 1000.0).round() / 1000.0,
+            "vy_m_s": (g.vy_m_s * 1000.0).round() / 1000.0,
+            "wz_rad_s": (g.wz_rad_s * 1000.0).round() / 1000.0,
+        })
     }
 
     pub fn ingest_lidar(
@@ -676,6 +878,7 @@ impl MediaState {
                 .name("x2-depth-color".into())
                 .spawn(move || {
                     let mut last_seq = 0u64;
+                    let mut dropoff_streak = 0u8;
                     while !st.stop.load(Ordering::Acquire) {
                         let maybe = {
                             let g = st.depth_raw.lock().unwrap();
@@ -718,6 +921,14 @@ impl MediaState {
                             };
                             let mut floor_out =
                                 extract_rgbd_floor_obstacles(&raw, wu, hu, fx, fy, cx_i, cy_i);
+                            // Require 2 consecutive frames to latch drop-off so single-frame gait bounce
+                            // on flat indoor carpet never triggers a false drop-off AEB stop.
+                            if floor_out.dropoff {
+                                dropoff_streak = dropoff_streak.saturating_add(1);
+                            } else {
+                                dropoff_streak = 0;
+                            }
+                            floor_out.dropoff = dropoff_streak >= 2;
                             floor_out.stamp_ms = st.mono_ms();
                             if let Ok(mut fg) = st.floor_obs.lock() {
                                 *fg = floor_out;
@@ -827,8 +1038,22 @@ impl MediaState {
                 });
         }
 
-        // 4) Optional pure-Rust V4L2 fallback threads for wrist D405 cameras
+        // 4) Optional pure-Rust V4L2 fallback threads for wrist D405 cameras.
+        // CRITICAL (verified on live X2 D405): pre-configure Z16 depth nodes (`index == 0`) to
+        // `480x270 @ 15 FPS` BEFORE spawning sibling RGB streams so on-demand depth capture works
+        // cleanly without `VIDIOC_S_FMT -> EIO` or USB hub saturation.
         if self.cfg.enable_v4l2 {
+            let depth_devs = v4l2_capture::discover_wrist_depth_v4l2_devices();
+            {
+                let mut dg = self.wrist_depth_devs.lock().unwrap();
+                for (dsid, dvidx) in &depth_devs {
+                    let ok = v4l2_capture::preconfigure_wrist_depth_z16(*dvidx);
+                    eprintln!(
+                        "[x2-media-server] preconfigure {dsid} (/dev/video{dvidx} Z16 480x270@15fps): ok={ok}"
+                    );
+                    dg.insert(dsid.clone(), *dvidx);
+                }
+            }
             for (sid, vidx) in v4l2_capture::discover_wrist_v4l2_devices() {
                 if let Some(slot) = self.slots.get(&sid) {
                     slot.set_topic(format!("/dev/video{vidx} (D405 V4L2)"));
@@ -927,7 +1152,10 @@ impl MediaState {
         let mut r_rear = Vec::new();
         let mut r_left = Vec::new();
         let mut r_right = Vec::new();
-        let mut r_corridor = Vec::new();
+        let mut r_corridor_front = Vec::new();
+        let mut r_corridor_rear = Vec::new();
+        let mut r_corridor_left = Vec::new();
+        let mut r_corridor_right = Vec::new();
 
         for i in 0..n {
             let base = i * step;
@@ -938,14 +1166,30 @@ impl MediaState {
                 continue;
             }
             let r2 = x * x + y * y;
-            // Lower Z bound from -0.35 m -> -0.78 m (chest LiDAR ~0.96 m above ground),
-            // capturing chair/table legs and box corners down to ~0.18 m off the floor without carpet clutter.
+            // Lower Z bound -0.78 m (chest LiDAR ~0.96 m above ground) captures box corners & table legs
+            // down to ~0.18 m off the floor without carpet clutter.
             if (-0.78..=1.20).contains(&z) && r2 >= 0.16 * 0.16 && r2 <= 12.0 * 12.0 {
                 let r = r2.sqrt();
-                // Chest LiDAR sits +0.1026 m ahead of base_link (pelvis); convert corridor x into base_link frame
-                // so LiDAR and downward RGB-D share the exact same physical braking coordinate frame.
-                if x >= 0.16 && y.abs() <= 0.34 {
-                    r_corridor.push(x + 0.1026);
+                // Chest LiDAR sits +0.1026 m ahead of base_link (pelvis); convert corridor coordinates into
+                // base_link frame so LiDAR and downward RGB-D share the exact same braking coordinate frame.
+                // Tight arm-swing exclusion only covers immediate shoulder-side forearm pocket (x_lidar < 0.20,
+                // |y| > 0.24) so nearby box corners at x_base ~ 0.30..0.40 m are NEVER carved out!
+                let x_base = x + 0.1026;
+                let is_arm_swing_pocket =
+                    x < 0.20 && y.abs() > 0.24 && (-0.35..=0.10).contains(&z);
+                if !is_arm_swing_pocket {
+                    if x >= 0.16 && y.abs() <= 0.36 {
+                        r_corridor_front.push(x_base);
+                    }
+                    if x_base <= -0.22 && y.abs() <= 0.36 {
+                        r_corridor_rear.push(-x_base);
+                    }
+                    if y >= 0.22 && (-0.24..=0.45).contains(&x_base) {
+                        r_corridor_left.push(y);
+                    }
+                    if y <= -0.22 && (-0.24..=0.45).contains(&x_base) {
+                        r_corridor_right.push(-y);
+                    }
                 }
                 if r2 >= 0.22 * 0.22 {
                     if x > 0.0 && y.abs() <= x {
@@ -962,6 +1206,13 @@ impl MediaState {
                     bev_cells.entry((gx, gy)).or_insert((x, y));
                 }
             }
+            if r2 >= 0.16 * 0.16
+                && (0.16..=1.85).contains(&x)
+                && (-0.95..=0.95).contains(&y)
+                && (-0.50..=1.15).contains(&z)
+            {
+                dense_pts.push([x, y, z]);
+            }
             if r2 >= 0.24 * 0.24 {
                 if (0.15..=1.20).contains(&x)
                     && (-0.85..=0.85).contains(&y)
@@ -971,12 +1222,6 @@ impl MediaState {
                     let vy = (y / 0.03).floor() as i32;
                     let vz = (z / 0.03).floor() as i32;
                     obs3d_cells.entry((vx, vy, vz)).or_insert([x, y, z]);
-                }
-                if (0.16..=1.85).contains(&x)
-                    && (-0.95..=0.95).contains(&y)
-                    && (-0.50..=1.15).contains(&z)
-                {
-                    dense_pts.push([x, y, z]);
                 }
             }
         }
@@ -989,13 +1234,26 @@ impl MediaState {
             let idx = (v.len() / 100).min(v.len() - 1);
             Some(((v[idx] as f64) * 100.0).round() / 100.0)
         };
+        let pct_corridor = |mut v: Vec<f32>| -> Option<f64> {
+            // Require >= 6 corridor hits and take 3rd percentile (at least 3rd closest point)
+            // to suppress 1-2 point speckle outliers while catching thin table/chair legs immediately.
+            if v.len() < 6 {
+                return None;
+            }
+            v.sort_by(|a, b| a.total_cmp(b));
+            let idx = (v.len() * 3 / 100).max(2).min(v.len() - 1);
+            Some(((v[idx] as f64) * 100.0).round() / 100.0)
+        };
         let nearest = NearestSectors {
             front: pct1(r_front),
             rear: pct1(r_rear),
             left: pct1(r_left),
             right: pct1(r_right),
         };
-        let corridor_front = pct1(r_corridor);
+        let corridor_front = pct_corridor(r_corridor_front);
+        let corridor_rear = pct_corridor(r_corridor_rear);
+        let corridor_left = pct_corridor(r_corridor_left);
+        let corridor_right = pct_corridor(r_corridor_right);
 
         let bev_vec: Vec<(f32, f32)> = bev_cells.into_values().collect();
         let bev_stride = (bev_vec.len() / 1500).max(1);
@@ -1032,6 +1290,9 @@ impl MediaState {
         }
         g.nearest = nearest;
         g.corridor_front = corridor_front;
+        g.corridor_rear = corridor_rear;
+        g.corridor_left = corridor_left;
+        g.corridor_right = corridor_right;
         if g.timestamps.len() >= 30 {
             g.timestamps.pop_front();
         }
@@ -1055,15 +1316,36 @@ impl MediaState {
         let f_stale = f_age.map(|a| a > 2000).unwrap_or(true);
         let low_points_mm: &[i16] = if f_stale { &[] } else { &f.low_points_mm };
         let g_stale = age.map(|a| a > 2000).unwrap_or(true);
-        let l_corridor = if g_stale { None } else { g.corridor_front };
-        let f_corridor = if f_stale { None } else { f.corridor_front };
-        let corridor_front_m = match (l_corridor, f_corridor) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let opt_min = |a: Option<f64>, b: Option<f64>| -> Option<f64> {
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) => Some(x),
+                (None, Some(y)) => Some(y),
+                (None, None) => None,
+            }
         };
+        let l_corridor = if g_stale { None } else { g.corridor_front };
+        let l_rear = if g_stale { None } else { g.corridor_rear };
+        let l_left = if g_stale { None } else { g.corridor_left };
+        let l_right = if g_stale { None } else { g.corridor_right };
+        let f_corridor = if f_stale { None } else { f.corridor_front };
+        let f_left = if f_stale { None } else { f.left };
+        let f_right = if f_stale { None } else { f.right };
+        let corridor_front_m = opt_min(l_corridor, f_corridor);
+        let corridor_rear_m = l_rear;
+        let corridor_left_m = opt_min(l_left, f_left);
+        let corridor_right_m = opt_min(l_right, f_right);
+        let nearest_footprint_m = opt_min(
+            opt_min(corridor_front_m, corridor_rear_m),
+            opt_min(corridor_left_m, corridor_right_m),
+        );
         let fps = compute_fps(&g.timestamps, now);
+        drop(g);
+        drop(f);
+        let leg_odom = self.leg_odom_payload();
+        let g = self.bev.lock().unwrap();
+        let f = self.floor_obs.lock().unwrap();
+        let low_points_mm: &[i16] = if f_stale { &[] } else { &f.low_points_mm };
         json!({
             "seq": g.seq,
             "stamp_ms": g.stamp_ms,
@@ -1075,13 +1357,18 @@ impl MediaState {
             "nearest_m": g.nearest,
             "lidar_corridor_front_m": l_corridor,
             "corridor_front_m": corridor_front_m,
+            "corridor_rear_m": corridor_rear_m,
+            "corridor_left_m": corridor_left_m,
+            "corridor_right_m": corridor_right_m,
+            "nearest_footprint_m": nearest_footprint_m,
+            "leg_odom": leg_odom,
             "points_mm": g.points_mm,
             "low_points_count": low_points_mm.len() / 2,
             "low_points_mm": low_points_mm,
             "floor_nearest_m": {
                 "front": if f_stale { None } else { f.front },
-                "left": if f_stale { None } else { f.left },
-                "right": if f_stale { None } else { f.right },
+                "left": f_left,
+                "right": f_right,
                 "corridor_front": f_corridor,
                 "dropoff": if f_stale { false } else { f.dropoff },
                 "floor_inliers": if f_stale { 0 } else { f.floor_inliers },
@@ -1275,7 +1562,27 @@ impl MediaState {
         }))
     }
 
+    fn stereo_readiness(&self, now: u64) -> (bool, bool, bool) {
+        let cams = self.head_cam_infos.lock().unwrap();
+        let info_ready = cams.get("stereo_left").and_then(|c| c.fx).is_some()
+            && cams.get("stereo_right").and_then(|c| c.fx).is_some();
+        drop(cams);
+        let slot_fresh = |sid: &str| -> bool {
+            self.slots
+                .get(sid)
+                .map(|s| {
+                    let (jpeg, _, stamp) = s.snapshot();
+                    jpeg.is_some() && stamp > 0 && now.saturating_sub(stamp) <= 3000
+                })
+                .unwrap_or(false)
+        };
+        let streams_fresh = slot_fresh("stereo_left") && slot_fresh("stereo_right");
+        (info_ready && streams_fresh, info_ready, streams_fresh)
+    }
+
     pub fn head_cameras_info_payload(&self) -> Value {
+        let now = self.mono_ms();
+        let (stereo_ready, stereo_info_ready, stereo_streams_fresh) = self.stereo_readiness(now);
         let cams = self.head_cam_infos.lock().unwrap().clone();
         let baseline_m = cams.get("stereo_right").and_then(|sr| {
             if sr.p.len() >= 12 && sr.p[0] > 0.0 {
@@ -1288,6 +1595,9 @@ impl MediaState {
             "ok": true,
             "cameras": cams,
             "stereo_baseline_m": baseline_m,
+            "stereo_ready": stereo_ready,
+            "stereo_info_ready": stereo_info_ready,
+            "stereo_streams_fresh": stereo_streams_fresh,
         })
     }
 
@@ -1328,9 +1638,13 @@ impl MediaState {
             "bev_points": bev["bev_points"],
             "nearest_m": bev["nearest_m"],
         });
+        let (stereo_ready, stereo_info_ready, stereo_streams_fresh) = self.stereo_readiness(now);
         json!({
             "ok": true,
             "backend": "rust_x2_media_server",
+            "stereo_ready": stereo_ready,
+            "stereo_info_ready": stereo_info_ready,
+            "stereo_streams_fresh": stereo_streams_fresh,
             "vision": vision,
             "lidar": lidar,
         })
@@ -1340,15 +1654,22 @@ impl MediaState {
 pub fn build_router(state: Arc<MediaState>) -> Router {
     Router::new()
         .route("/health", get(h_health))
+        .route("/v1/x2/media/health", get(h_health))
         .route("/v1/x2/lidar/bev", get(h_lidar_bev))
+        .route("/v1/x2/odom", get(h_leg_odom))
         .route("/v1/x2/lidar/obstacles_3d", get(h_lidar_obs3d))
         .route("/v1/x2/lidar/dense_3d", get(h_lidar_dense3d))
         .route("/v1/x2/lidar/stream", get(h_lidar_stream))
         .route("/v1/x2/media/stream", get(h_media_stream))
         .route("/v1/x2/vision/rgbd_depth/raw", get(h_depth_raw))
         .route("/v1/x2/vision/rgbd_depth/info", get(h_depth_info))
+        .route("/v1/x2/vision/wrist_left_depth/raw", get(h_wrist_left_depth_raw))
+        .route("/v1/x2/vision/wrist_left_depth/info", get(h_wrist_left_depth_info))
+        .route("/v1/x2/vision/wrist_right_depth/raw", get(h_wrist_right_depth_raw))
+        .route("/v1/x2/vision/wrist_right_depth/info", get(h_wrist_right_depth_info))
         .route("/v1/x2/vision/head_cameras/info", get(h_head_cams_info))
         .route("/v1/x2/vision/llm_snapshot", get(h_llm_snapshot))
+        .route("/v1/x2/vision/duplex_frame.jpg", get(h_duplex_frame))
         .route("/v1/x2/vision/{stream}/frame.jpg", get(h_vision_frame))
         .route("/v1/x2/vision/{stream}/stream.mjpeg", get(h_vision_mjpeg))
         .route("/v1/x2/maps/{map_id}/image.png", get(h_map_image_png))
@@ -1362,6 +1683,10 @@ async fn h_health(State(st): State<Arc<MediaState>>) -> Json<Value> {
 
 async fn h_lidar_bev(State(st): State<Arc<MediaState>>) -> Json<Value> {
     Json(st.bev_payload())
+}
+
+async fn h_leg_odom(State(st): State<Arc<MediaState>>) -> Json<Value> {
+    Json(st.leg_odom_payload())
 }
 
 async fn h_lidar_obs3d(State(st): State<Arc<MediaState>>) -> Json<Value> {
@@ -1587,6 +1912,195 @@ async fn h_depth_info(State(st): State<Arc<MediaState>>) -> Response {
     }
 }
 
+async fn capture_or_cached_wrist_depth(
+    st: &Arc<MediaState>,
+    key: &str,
+) -> Result<(Vec<u8>, u32, u32, f64, u64, String), String> {
+    let now_ms = st.mono_ms();
+    // Reuse fresh capture within 220 ms so consecutive /info + /raw calls share one USB grab
+    if let Ok(g) = st.wrist_depth_cache.lock() {
+        if let Some(c) = g.get(key) {
+            if now_ms.saturating_sub(c.stamp_ms) <= 220 && !c.png.is_empty() {
+                return Ok((
+                    c.png.clone(),
+                    c.width,
+                    c.height,
+                    c.valid_ratio,
+                    now_ms.saturating_sub(c.stamp_ms),
+                    c.device.clone(),
+                ));
+            }
+        }
+    }
+    let vidx = {
+        let existing = st.wrist_depth_devs.lock().unwrap().get(key).copied();
+        if let Some(v) = existing {
+            v
+        } else if st.cfg.enable_v4l2 {
+            let devs = v4l2_capture::discover_wrist_depth_v4l2_devices();
+            let mut g = st.wrist_depth_devs.lock().unwrap();
+            for (k, v) in devs {
+                g.insert(k, v);
+            }
+            g.get(key)
+                .copied()
+                .ok_or_else(|| format!("wrist_depth_device_not_found:{key}"))?
+        } else {
+            return Err("v4l2_disabled".into());
+        }
+    };
+    let lock = st
+        .wrist_depth_locks
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| Arc::new(Mutex::new(())));
+    let st_bg = Arc::clone(st);
+    let key_owned = key.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock.lock().unwrap();
+        let (samples, w, h) = v4l2_capture::capture_wrist_depth_oneshot(vidx)?;
+        let nonzero = samples.iter().filter(|&&v| v > 0).count();
+        let valid_ratio = if samples.is_empty() {
+            0.0
+        } else {
+            ((nonzero as f64 / samples.len() as f64) * 1000.0).round() / 1000.0
+        };
+        // Compute median D405 depth (mm) near grasp reticle center (0.50w, 0.45h) in [70..600] mm
+        let center_depth_mm = {
+            let wu = w as usize;
+            let hu = h as usize;
+            let cx = (wu / 2).min(wu.saturating_sub(1));
+            let cy = ((hu * 45) / 100).min(hu.saturating_sub(1));
+            let r = 8usize;
+            let mut vals: Vec<u32> = Vec::new();
+            for y in cy.saturating_sub(r)..=(cy + r).min(hu.saturating_sub(1)) {
+                for x in cx.saturating_sub(r)..=(cx + r).min(wu.saturating_sub(1)) {
+                    let raw = samples[y * wu + x] as u32;
+                    // D405 Z16 depth_scale_m = 0.0001 -> raw / 10 = mm
+                    let mm = raw / 10;
+                    if (70..=600).contains(&mm) {
+                        vals.push(mm);
+                    }
+                }
+            }
+            if vals.len() >= 6 {
+                vals.sort_unstable();
+                Some(vals[vals.len() / 2])
+            } else {
+                None
+            }
+        };
+        let png = encode_png_gray16(w, h, &samples);
+        let stamp = st_bg.mono_ms();
+        let dev = format!("/dev/video{vidx}");
+        if let Ok(mut cg) = st_bg.wrist_depth_cache.lock() {
+            cg.insert(
+                key_owned,
+                CachedWristDepth {
+                    png: png.clone(),
+                    width: w,
+                    height: h,
+                    valid_ratio,
+                    center_depth_mm,
+                    stamp_ms: stamp,
+                    device: dev.clone(),
+                },
+            );
+        }
+        Ok((png, w, h, valid_ratio, 0u64, dev))
+    })
+    .await
+    .map_err(|e| format!("join_wrist_depth:{e}"))?
+}
+
+fn wrist_depth_info_json(
+    side: &str,
+    w: u32,
+    h: u32,
+    valid_ratio: f64,
+    age_ms: u64,
+    device: &str,
+) -> Value {
+    // RealSense D405 nominal pinhole intrinsics (84 deg HFOV, pixel-aligned RGB & Z16 on left stereo imager)
+    let hfov_rad = 84.0_f64.to_radians();
+    let fx = (w as f64) / (2.0 * (hfov_rad / 2.0).tan());
+    let fy = fx;
+    json!({
+        "ok": true,
+        "available": true,
+        "side": side,
+        "camera": format!("wrist_{side}_depth"),
+        "device": device,
+        "encoding": "16UC1",
+        "depth_scale_m": 0.0001,
+        "depth_unit": "0.1mm",
+        "min_range_m": 0.07,
+        "max_range_m": 0.60,
+        "width": w,
+        "height": h,
+        "fx": (fx * 100.0).round() / 100.0,
+        "fy": (fy * 100.0).round() / 100.0,
+        "cx": (w as f64) * 0.5,
+        "cy": (h as f64) * 0.5,
+        "valid_ratio": valid_ratio,
+        "age_ms": age_ms,
+        "stale": age_ms > 2000,
+    })
+}
+
+async fn h_wrist_depth_raw_impl(st: Arc<MediaState>, side: &str) -> Response {
+    let key = format!("wrist_{side}_depth");
+    match capture_or_cached_wrist_depth(&st, &key).await {
+        Ok((png, w, h, _, age_ms, _)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            headers.insert("X-Depth-Scale-M", HeaderValue::from_static("0.0001"));
+            if let Ok(v) = HeaderValue::from_str(&format!("{w}x{h}")) {
+                headers.insert("X-Depth-Dims", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&age_ms.to_string()) {
+                headers.insert("X-Frame-Age-Ms", v);
+            }
+            (StatusCode::OK, headers, png).into_response()
+        }
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "available": false, "error": err, "side": side})),
+        )
+            .into_response(),
+    }
+}
+
+async fn h_wrist_depth_info_impl(st: Arc<MediaState>, side: &str) -> Response {
+    let key = format!("wrist_{side}_depth");
+    match capture_or_cached_wrist_depth(&st, &key).await {
+        Ok((_, w, h, valid_ratio, age_ms, dev)) => (
+            StatusCode::OK,
+            Json(wrist_depth_info_json(side, w, h, valid_ratio, age_ms, &dev)),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "available": false, "error": err, "side": side})),
+        )
+            .into_response(),
+    }
+}
+
+async fn h_wrist_left_depth_raw(State(st): State<Arc<MediaState>>) -> Response {
+    h_wrist_depth_raw_impl(st, "left").await
+}
+async fn h_wrist_left_depth_info(State(st): State<Arc<MediaState>>) -> Response {
+    h_wrist_depth_info_impl(st, "left").await
+}
+async fn h_wrist_right_depth_raw(State(st): State<Arc<MediaState>>) -> Response {
+    h_wrist_depth_raw_impl(st, "right").await
+}
+async fn h_wrist_right_depth_info(State(st): State<Arc<MediaState>>) -> Response {
+    h_wrist_depth_info_impl(st, "right").await
+}
+
 async fn h_head_cams_info(State(st): State<Arc<MediaState>>) -> Json<Value> {
     Json(st.head_cameras_info_payload())
 }
@@ -1597,12 +2111,63 @@ struct LlmSnapshotQuery {
     max_w: Option<usize>,
     quality: Option<u8>,
     grid: Option<String>,
+    obs_cam: Option<String>,
+    obs_axes: Option<String>,
+    obs_tcp: Option<String>,
+}
+
+fn parse_observer_overlay(q: &LlmSnapshotQuery) -> Option<(String, ObserverOverlaySpec)> {
+    let cam = q.obs_cam.as_deref()?.trim();
+    if cam.is_empty() {
+        return None;
+    }
+    let axes = q.obs_axes.as_deref().and_then(|s| {
+        let vals: Vec<f32> = s
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .collect();
+        if vals.len() == 8 {
+            Some([
+                (vals[0], vals[1]),
+                (vals[2], vals[3]),
+                (vals[4], vals[5]),
+                (vals[6], vals[7]),
+            ])
+        } else {
+            None
+        }
+    });
+    let tcp = q.obs_tcp.as_deref().and_then(|s| {
+        let vals: Vec<f32> = s
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .collect();
+        if vals.len() == 2 {
+            Some((vals[0], vals[1]))
+        } else {
+            None
+        }
+    });
+    if axes.is_none() && tcp.is_none() {
+        return None;
+    }
+    Some((
+        cam.to_string(),
+        ObserverOverlaySpec {
+            axes_norm1000: axes,
+            tcp_norm1000: tcp,
+            center_depth_mm: None,
+        },
+    ))
 }
 
 async fn h_llm_snapshot(
     State(st): State<Arc<MediaState>>,
     Query(q): Query<LlmSnapshotQuery>,
 ) -> Json<Value> {
+    let observer_overlay = parse_observer_overlay(&q);
     let cams_raw = q
         .cameras
         .unwrap_or_else(|| "front_center,stereo_left,stereo_right".into());
@@ -1626,7 +2191,50 @@ async fn h_llm_snapshot(
     );
     let now_ms = st.mono_ms();
     let mut frames_out = Vec::new();
-    for sid in requested.into_iter().take(6) {
+    for sid in requested.into_iter().take(7) {
+        // Support virtual zoomed workspace views:
+        // - `rgbd_rgb_zoom*`: crops out the lower chest bezel from downward 42° `rgbd_rgb` and
+        //   zooms ~2x onto the tabletop, object, and both OmniPicker grippers (primary X/Y view).
+        // - `front_center_zoom*`: legacy front horizontal crop kept for compatibility.
+        let zoom_roi: Option<(&str, &str, (f32, f32, f32, f32))> = match sid.as_str() {
+            "rgbd_rgb_zoom" => Some(("rgbd_rgb", "前视 RGB-D 俯视工作区放大(2.0x)", (0.12, 0.02, 0.88, 0.72))),
+            "rgbd_rgb_zoom_right" => Some(("rgbd_rgb", "前视 RGB-D 右臂俯视放大(2.0x)", (0.20, 0.02, 0.94, 0.72))),
+            "rgbd_rgb_zoom_left" => Some(("rgbd_rgb", "前视 RGB-D 左臂俯视放大(2.0x)", (0.06, 0.02, 0.80, 0.72))),
+            "front_center_zoom" => Some(("front_center", "头部前视工作区放大(2.2x)", (0.18, 0.32, 0.82, 1.00))),
+            "front_center_zoom_right" => Some(("front_center", "头部前视右臂工作区放大(2.2x)", (0.25, 0.32, 0.92, 1.00))),
+            "front_center_zoom_left" => Some(("front_center", "头部前视左臂工作区放大(2.2x)", (0.08, 0.32, 0.75, 1.00))),
+            _ => None,
+        };
+        if let Some((base_cam, z_label, (x0, y0, x1, y1))) = zoom_roi {
+            let Some(slot) = st.slots.get(base_cam) else {
+                continue;
+            };
+            let (Some(jpeg), seq, stamp_ms) = slot.snapshot() else {
+                continue;
+            };
+            let age_ms = now_ms.saturating_sub(stamp_ms);
+            let zoom_w = max_w.clamp(480, 720);
+            let do_grid = grid_on;
+            let (data, fw, fh) = tokio::task::spawn_blocking(move || {
+                prepare_llm_crop_zoom(&jpeg, x0, y0, x1, y1, zoom_w, do_grid, quality)
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), 0, 0));
+            frames_out.push(json!({
+                "camera": sid,
+                "label": z_label,
+                "seq": seq,
+                "age_ms": age_ms,
+                "width": fw,
+                "height": fh,
+                "rectified_180": false,
+                "coord_grid": do_grid,
+                "mime_type": "image/jpeg",
+                "b64": B64.encode(&data),
+            }));
+            continue;
+        }
+
         let Some(slot) = st.slots.get(&sid) else {
             continue;
         };
@@ -1636,7 +2244,7 @@ async fn h_llm_snapshot(
         let age_ms = now_ms.saturating_sub(stamp_ms);
         let is_rgbd = sid == "rgbd_rgb";
         let is_wrist = sid == "wrist_left_rgb" || sid == "wrist_right_rgb";
-        let cam_max_w = if is_wrist { max_w.min(480) } else { max_w };
+        let cam_max_w = if is_wrist { max_w.min(640) } else { max_w };
         let do_grid = grid_on
             && matches!(
                 sid.as_str(),
@@ -1647,8 +2255,48 @@ async fn h_llm_snapshot(
                     | "wrist_left_rgb"
                     | "wrist_right_rgb"
             );
+        // Attach observer 3D axes/TCP overlay when `obs_cam` matches, and also overlay
+        // recent cached D405 center depth (`D=142mm`) on wrist frames when available.
+        let cached_wrist_depth_mm: Option<u32> = if is_wrist {
+            let dkey = if sid == "wrist_left_rgb" {
+                "wrist_left_depth"
+            } else {
+                "wrist_right_depth"
+            };
+            st.wrist_depth_cache
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.get(dkey).and_then(|c| {
+                        if now_ms.saturating_sub(c.stamp_ms) <= 8000 {
+                            c.center_depth_mm
+                        } else {
+                            None
+                        }
+                    })
+                })
+        } else {
+            None
+        };
+        let mut ov_for_cam = observer_overlay
+            .as_ref()
+            .filter(|(oc, _)| oc == &sid)
+            .map(|(_, spec)| spec.clone());
+        if let Some(d_mm) = cached_wrist_depth_mm {
+            let spec = ov_for_cam.get_or_insert_with(ObserverOverlaySpec::default);
+            spec.center_depth_mm = Some(d_mm);
+        }
+        let has_obs_overlay = ov_for_cam.is_some();
         let (data, fw, fh) = tokio::task::spawn_blocking(move || {
-            prepare_llm_frame(&jpeg, cam_max_w, false, do_grid, is_wrist, quality)
+            prepare_llm_frame_with_overlay(
+                &jpeg,
+                cam_max_w,
+                false,
+                do_grid,
+                false,
+                ov_for_cam.as_ref(),
+                quality,
+            )
         })
         .await
         .unwrap_or_else(|_| (Vec::new(), 0, 0));
@@ -1661,6 +2309,7 @@ async fn h_llm_snapshot(
             "height": fh,
             "rectified_180": is_rgbd,
             "coord_grid": do_grid,
+            "observer_overlay": has_obs_overlay,
             "mime_type": "image/jpeg",
             "b64": B64.encode(&data),
         }));
@@ -1670,6 +2319,169 @@ async fn h_llm_snapshot(
         "ts_ms": now_ms,
         "frames": frames_out,
     }))
+}
+
+#[derive(Deserialize)]
+struct DuplexFrameQuery {
+    profile: Option<String>,
+    layout: Option<String>,
+    head: Option<String>,
+    grid: Option<String>,
+    quality: Option<u8>,
+}
+
+async fn h_duplex_frame(
+    State(st): State<Arc<MediaState>>,
+    Query(q): Query<DuplexFrameQuery>,
+) -> Response {
+    let profile_str = q.profile.as_deref().unwrap_or("default").trim();
+    let (target_w, target_h) = match profile_str {
+        "cruise" | "0" => (384usize, 288usize),
+        "roi_hd" | "2" => (640usize, 480usize),
+        _ => (512usize, 384usize),
+    };
+    let layout = q.layout.as_deref().unwrap_or("t_mosaic_3cam").trim();
+    let head_req = q.head.as_deref().unwrap_or("front_center").trim().to_string();
+    let grid_on = matches!(q.grid.as_deref(), Some("1") | Some("true") | Some("True"));
+    let quality = q.quality.unwrap_or(80).clamp(55, 95);
+    let now_ms = st.mono_ms();
+    let max_fresh_ms: u64 = 1500;
+
+    if layout == "single" {
+        let zoom_roi: Option<(&str, &str, (f32, f32, f32, f32))> = match head_req.as_str() {
+            "rgbd_rgb_zoom" => Some(("rgbd_rgb", "RGBD-Z", (0.12, 0.02, 0.88, 0.72))),
+            "rgbd_rgb_zoom_right" => Some(("rgbd_rgb", "RGBD-ZR", (0.20, 0.02, 0.94, 0.72))),
+            "rgbd_rgb_zoom_left" => Some(("rgbd_rgb", "RGBD-ZL", (0.06, 0.02, 0.80, 0.72))),
+            "front_center_zoom" => Some(("front_center", "FRONT-Z", (0.18, 0.32, 0.82, 1.00))),
+            _ => None,
+        };
+        let (base_cam, tag, roi) = match zoom_roi {
+            Some((b, t, r)) => (b.to_string(), t.to_string(), Some(r)),
+            None => {
+                let t = match head_req.as_str() {
+                    "front_center" => "HEAD-F",
+                    "rgbd_rgb" => "HEAD-D",
+                    "wrist_left_rgb" => "L-WRIST",
+                    "wrist_right_rgb" => "R-WRIST",
+                    _ => "CAM",
+                };
+                (head_req.clone(), t.to_string(), None)
+            }
+        };
+        let Some(slot) = st.slots.get(&base_cam) else {
+            return (StatusCode::NOT_FOUND, format!("unknown_camera:{base_cam}")).into_response();
+        };
+        let (Some(jpeg), seq, stamp_ms) = slot.snapshot() else {
+            return (StatusCode::SERVICE_UNAVAILABLE, format!("camera_no_frame:{base_cam}"))
+                .into_response();
+        };
+        let age_ms = now_ms.saturating_sub(stamp_ms);
+        let tag_owned = tag.clone();
+        let (out_jpeg, ow, oh) = tokio::task::spawn_blocking(move || {
+            prepare_exact_single_jpeg(
+                &jpeg,
+                roi,
+                target_w,
+                target_h,
+                grid_on,
+                Some(&tag_owned),
+                quality,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), 0, 0));
+        if out_jpeg.is_empty() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "duplex_single_encode_failed")
+                .into_response();
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/jpeg")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("x-frame-seq", seq.to_string())
+            .header("x-frame-age-ms", age_ms.to_string())
+            .header("x-frame-width", ow.to_string())
+            .header("x-frame-height", oh.to_string())
+            .header("x-head-camera", head_req)
+            .header("x-camera-status", format!("{base_cam}=ok"))
+            .body(Body::from(out_jpeg))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    // Default: asymmetric T-mosaic 3-cam (Top: middle head eye, Bottom: left wrist + right wrist)
+    let head_cam = if head_req == "rgbd_rgb" {
+        "rgbd_rgb"
+    } else {
+        "front_center"
+    };
+    let head_tag = if head_cam == "rgbd_rgb" {
+        "HEAD-D"
+    } else {
+        "HEAD-F"
+    };
+    let head_vbias = if head_cam == "rgbd_rgb" { 0.12 } else { 0.50 };
+
+    let snap_cam = |cam: &str| -> (Option<Arc<Vec<u8>>>, u64, u64, &'static str) {
+        let Some(slot) = st.slots.get(cam) else {
+            return (None, 0, u64::MAX, "missing");
+        };
+        let (Some(jpeg), seq, stamp_ms) = slot.snapshot() else {
+            return (None, 0, u64::MAX, "empty");
+        };
+        let age = now_ms.saturating_sub(stamp_ms);
+        if age > max_fresh_ms {
+            (None, seq, age, "stale")
+        } else {
+            (Some(jpeg), seq, age, "ok")
+        }
+    };
+
+    let (head_opt, head_seq, head_age, head_st) = snap_cam(head_cam);
+    let (wl_opt, _, wl_age, wl_st) = snap_cam("wrist_left_rgb");
+    let (wr_opt, _, wr_age, wr_st) = snap_cam("wrist_right_rgb");
+
+    if head_opt.is_none() && wl_opt.is_none() && wr_opt.is_none() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "all_duplex_cameras_unavailable").into_response();
+    }
+
+    let max_age = [head_age, wl_age, wr_age]
+        .into_iter()
+        .filter(|a| *a != u64::MAX)
+        .max()
+        .unwrap_or(0);
+    let cam_status = format!("head={head_st},wl={wl_st},wr={wr_st}");
+
+    let (out_jpeg, ow, oh) = tokio::task::spawn_blocking(move || {
+        compose_t_mosaic_3cam_jpeg(&TMosaicInput {
+            head_jpeg: head_opt.as_deref().map(|v| v.as_slice()),
+            head_tag,
+            head_vertical_bias: head_vbias,
+            wrist_left_jpeg: wl_opt.as_deref().map(|v| v.as_slice()),
+            wrist_right_jpeg: wr_opt.as_deref().map(|v| v.as_slice()),
+            target_w,
+            target_h,
+            quality,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), 0, 0));
+
+    if out_jpeg.is_empty() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "duplex_mosaic_encode_failed").into_response();
+    }
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/jpeg")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-frame-seq", head_seq.to_string())
+        .header("x-frame-age-ms", max_age.to_string())
+        .header("x-frame-width", ow.to_string())
+        .header("x-frame-height", oh.to_string())
+        .header("x-head-camera", head_cam)
+        .header("x-camera-status", cam_status)
+        .body(Body::from(out_jpeg))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(Deserialize)]
@@ -1900,27 +2712,34 @@ pub fn spawn_ros2_subscribers(state: Arc<MediaState>) -> Result<(), String> {
             }
         });
     }
+    let qos_cam_info_latched = QosProfile::default()
+        .reliable()
+        .transient_local()
+        .keep_last(1);
     {
-        let mut sub = node
-            .subscribe::<sensor_msgs::msg::CameraInfo>(DEPTH_INFO_TOPIC, qos_sensor.clone())
-            .map_err(|e| format!("sub {DEPTH_INFO_TOPIC}: {e}"))?;
-        let st = Arc::clone(&state);
-        tokio::spawn(async move {
-            while let Some(msg) = sub.next().await {
-                if st.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                st.ingest_depth_info(
-                    msg.width,
-                    msg.height,
-                    msg.distortion_model,
-                    msg.k,
-                    msg.d,
-                    msg.r,
-                    msg.p,
-                );
+        for qos_ci in [qos_cam_info_latched.clone(), qos_sensor.clone()] {
+            if let Ok(mut sub) =
+                node.subscribe::<sensor_msgs::msg::CameraInfo>(DEPTH_INFO_TOPIC, qos_ci)
+            {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    while let Some(msg) = sub.next().await {
+                        if st.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        st.ingest_depth_info(
+                            msg.width,
+                            msg.height,
+                            msg.distortion_model,
+                            msg.k,
+                            msg.d,
+                            msg.r,
+                            msg.p,
+                        );
+                    }
+                });
             }
-        });
+        }
     }
     for &(cam_id, topic) in &[
         (
@@ -1936,27 +2755,30 @@ pub fn spawn_ros2_subscribers(state: Arc<MediaState>) -> Result<(), String> {
             "/aima/hal/sensor/stereo_head_front_right/camera_info",
         ),
     ] {
-        let mut sub = node
-            .subscribe::<sensor_msgs::msg::CameraInfo>(topic, qos_sensor.clone())
-            .map_err(|e| format!("sub {topic}: {e}"))?;
-        let st = Arc::clone(&state);
-        tokio::spawn(async move {
-            while let Some(msg) = sub.next().await {
-                if st.stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                st.ingest_head_cam_info(
-                    cam_id,
-                    msg.width,
-                    msg.height,
-                    msg.distortion_model,
-                    msg.k,
-                    msg.d,
-                    msg.r,
-                    msg.p,
-                );
+        // Subscribe with BOTH RELIABLE+TRANSIENT_LOCAL (matches latched HAL camera_info)
+        // and BEST_EFFORT+VOLATILE (sensor_data) so intrinsics are always captured on boot.
+        for qos_ci in [qos_cam_info_latched.clone(), qos_sensor.clone()] {
+            if let Ok(mut sub) = node.subscribe::<sensor_msgs::msg::CameraInfo>(topic, qos_ci) {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    while let Some(msg) = sub.next().await {
+                        if st.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        st.ingest_head_cam_info(
+                            cam_id,
+                            msg.width,
+                            msg.height,
+                            msg.distortion_model,
+                            msg.k,
+                            msg.d,
+                            msg.r,
+                            msg.p,
+                        );
+                    }
+                });
             }
-        });
+        }
     }
     {
         let mut sub = node
@@ -1991,6 +2813,39 @@ pub fn spawn_ros2_subscribers(state: Arc<MediaState>) -> Result<(), String> {
                 }
             }
         });
+    }
+    {
+        // Subscribe to MC live leg odometry (`BEST_EFFORT`) for closed-loop displacement & docking control.
+        if let Ok(mut sub) =
+            node.subscribe::<r2r::nav_msgs::msg::Odometry>(LEG_ODOM_TOPIC, qos_sensor.clone())
+        {
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                while let Some(msg) = sub.next().await {
+                    if st.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let pos = &msg.pose.pose.position;
+                    let ori = &msg.pose.pose.orientation;
+                    let lin = &msg.twist.twist.linear;
+                    let ang = &msg.twist.twist.angular;
+                    st.ingest_leg_odom(
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        ori.x,
+                        ori.y,
+                        ori.z,
+                        ori.w,
+                        lin.x,
+                        lin.y,
+                        ang.z,
+                        msg.header.frame_id,
+                        msg.child_frame_id,
+                    );
+                }
+            });
+        }
     }
     {
         let qos_obs = QosProfile::default().reliable().volatile().keep_last(1);
@@ -2145,10 +3000,14 @@ fn extract_rgbd_floor_obstacles(
             }
             let (xg, yg, zg_raw) = project(u, v, d_mm);
             let zg = zg_raw - dz_trim;
-            if (0.45..=1.45).contains(&xg) && yg.abs() <= 0.42 && zg < -0.09 {
+            // Require z_gnd < -0.16 m inside closer range [0.45, 1.20] m so 3-5 deg walking pitch bounce
+            // (~7-9 cm) on flat carpet never triggers a false drop-off while real stairs/ledges still catch cleanly.
+            if (0.45..=1.20).contains(&xg) && yg.abs() <= 0.42 && zg < -0.16 {
                 dropoff_pixels += 1;
             }
-            if (0.25..=2.20).contains(&xg) && yg.abs() <= 0.75 && (0.06..=0.65).contains(&zg) {
+            // Expand obstacle ceiling to 1.20 m off floor so tall cardboard boxes, desks, and
+            // shelf edges (>0.65 m) are caught reliably alongside low floor obstacles!
+            if (0.25..=2.20).contains(&xg) && yg.abs() <= 0.75 && (0.06..=1.20).contains(&zg) {
                 let gx = (xg * 20.0).floor() as i32;
                 let gy = (yg * 20.0).floor() as i32;
                 let entry = cells.entry((gx, gy)).or_insert((0.0, 0.0, 0));
@@ -2210,7 +3069,7 @@ fn extract_rgbd_floor_obstacles(
         left: pct_near(r_left),
         right: pct_near(r_right),
         corridor_front: pct_near(r_corridor),
-        dropoff: dropoff_pixels >= 20,
+        dropoff: dropoff_pixels >= 45,
         floor_inliers,
     }
 }
@@ -2279,5 +3138,31 @@ mod tests {
         assert!(!with_box.low_points_mm.is_empty(), "low box must be detected");
         assert!(with_box.corridor_front.is_some(), "center low box must report corridor_front");
         assert!(!with_box.dropoff);
+    }
+
+    #[test]
+    fn leg_odom_yaw_matches_vertical_chest_lidar_and_upright_base() {
+        // Live X2 /aima/mc/leg_odometry quaternion (child_frame_id=lidar_imu_chest_front)
+        // when torso IMU yaw was -56.55 deg
+        let yaw = extract_leg_odom_yaw_rad(
+            -0.33729447953210284,
+            -0.6057886604147378,
+            -0.33401455314754674,
+            0.6385035718582397,
+        );
+        assert!(
+            (yaw.to_degrees() - (-56.72)).abs() < 0.3,
+            "expected ~-56.72 deg, got {:.2}",
+            yaw.to_degrees()
+        );
+        // Standard upright base_link rotated +90 deg about +Z
+        let s = (std::f64::consts::FRAC_PI_4).sin();
+        let c = (std::f64::consts::FRAC_PI_4).cos();
+        let yaw_up = extract_leg_odom_yaw_rad(0.0, 0.0, s, c);
+        assert!(
+            (yaw_up.to_degrees() - 90.0).abs() < 0.05,
+            "expected +90 deg, got {:.2}",
+            yaw_up.to_degrees()
+        );
     }
 }

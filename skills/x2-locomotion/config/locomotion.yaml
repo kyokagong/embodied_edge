@@ -3,13 +3,28 @@ control_core:
   timeout_s: 3.0
 
 defaults:
-  vx_m_s: 0.25
-  vy_m_s: 0.50
-  wz_rad_s: 0.78
-  ttl_ms: 300
+  vx_m_s: 0.24
+  vy_m_s: 0.45
+  wz_rad_s: 0.65
+  ttl_ms: 180
   renew_interval_s: 0.05
   max_duration_s: 8.0
-  min_front_obstacle_m: 0.54
-  min_floor_obstacle_m: 0.54
-  slow_zone_m: 0.74
-  slow_max_vx_m_s: 0.22
+  # Hard physical standoff from pelvis (base_link) to obstacle wall:
+  # 0.45 m leaves >= 10 cm physical toe clearance past bipedal stride extension (~0.33 m).
+  min_front_obstacle_m: 0.45
+  min_floor_obstacle_m: 0.45
+  min_rear_obstacle_m: 0.40
+  min_side_obstacle_m: 0.38
+  turn_proximity_m: 0.44
+  turn_max_wz_near_rad_s: 0.35
+  speed_brake_margin_s: 0.35
+  slow_zone_m: 0.95
+  slow_max_vx_m_s: 0.24
+  creep_vx_m_s: 0.08
+  # Closed-loop odometry controller defaults
+  odom_pos_tol_m: 0.025
+  odom_yaw_tol_deg: 3.0
+  odom_stop_lead_x_m: 0.025
+  odom_stop_lead_y_m: 0.025
+  odom_stop_lead_yaw_deg: 3.0
+  odom_max_time_s: 12.0

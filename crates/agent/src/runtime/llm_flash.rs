@@ -115,6 +115,11 @@ impl FlashLlmClient {
                 )
                 .await?
             }
+            ModelProvider::VideoDuplex => {
+                return Err(
+                    "video_duplex_provider_must_use_duplex_runner: 该模型为实时双工 WS 协议，请切换至「实时双工模式」运行".into(),
+                );
+            }
         };
 
         reply.latency_ms = t0.elapsed().as_millis() as u64;
@@ -150,6 +155,9 @@ impl FlashLlmClient {
             ModelProvider::GeminiNative => {
                 self.call_gemini_native(profile, api_key.as_deref(), "Reply OK.", &bundle, &[], &opts)
                     .await
+            }
+            ModelProvider::VideoDuplex => {
+                return Err("use_duplex_healthz_test_instead".into());
             }
         }?;
         Ok(json!({
@@ -827,15 +835,67 @@ fn append_responses_visual_parts(items: &mut Vec<Value>, caption: &str, frames: 
     items.push(json!({ "role": "user", "content": parts }));
 }
 
+/// Pre-scan `session_turns` and collect `(turn_idx, call_id)` pairs emitted in `assistant_tool_calls`
+/// that have a valid, unique matching `action_result` after them.
+/// When `require_adjacent` is true (Chat Completions / Gemini), the matching `action_result` must
+/// appear in the contiguous block of `action_result` turns immediately following `assistant_tool_calls`.
+fn collect_paired_call_ids(
+    turns: &[Value],
+    require_adjacent: bool,
+) -> std::collections::HashSet<(usize, String)> {
+    let mut paired = std::collections::HashSet::new();
+    let mut claimed_result_turns = std::collections::HashSet::<usize>::new();
+    let mut seen_call_ids = std::collections::HashSet::<String>::new();
+    for (idx, turn) in turns.iter().enumerate() {
+        if turn["kind"].as_str() != Some("assistant_tool_calls") {
+            continue;
+        }
+        let Some(tcs) = turn["payload"]["tool_calls"].as_array() else {
+            continue;
+        };
+        let mut expected = std::collections::HashSet::<String>::new();
+        for tc in tcs {
+            if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                if !seen_call_ids.contains(id) {
+                    expected.insert(id.to_string());
+                }
+            }
+        }
+        if expected.is_empty() {
+            continue;
+        }
+        for (later_offset, later) in turns[idx + 1..].iter().enumerate() {
+            let later_idx = idx + 1 + later_offset;
+            let lkind = later["kind"].as_str().unwrap_or("");
+            if lkind == "action_result" {
+                if claimed_result_turns.contains(&later_idx) {
+                    continue;
+                }
+                if let Some(cid) = later["payload"]["call_id"].as_str().filter(|s| !s.is_empty()) {
+                    if expected.remove(cid) {
+                        claimed_result_turns.insert(later_idx);
+                        seen_call_ids.insert(cid.to_string());
+                        paired.insert((idx, cid.to_string()));
+                    }
+                }
+            } else if require_adjacent {
+                break;
+            }
+        }
+    }
+    paired
+}
+
 /// Convert `session_turns` into OpenAI Responses API `(instructions, input)` items.
 fn build_openai_responses_input(system_prompt: &str, bundle: &Value) -> (String, Vec<Value>) {
     let instructions = build_system_context(system_prompt, bundle);
     let active_visuals = bundle["active_visuals"].as_object();
     let mut items: Vec<Value> = Vec::new();
-    let mut known_call_ids: Vec<String> = Vec::new();
+    let mut emitted_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     if let Some(turns) = bundle["session_turns"].as_array() {
-        for turn in turns {
+        let paired_call_ids = collect_paired_call_ids(turns, false);
+        for (turn_idx, turn) in turns.iter().enumerate() {
             let kind = turn["kind"].as_str().unwrap_or("");
             let p = &turn["payload"];
             match kind {
@@ -890,8 +950,15 @@ fn build_openai_responses_input(system_prompt: &str, bundle: &Value) -> (String,
                     }
                     if let Some(tcs) = p["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                         for tc in tcs {
-                            let id = tc["id"].as_str().unwrap_or("call_0").to_string();
-                            known_call_ids.push(id.clone());
+                            let id = tc["id"].as_str().unwrap_or("").to_string();
+                            // Strict Responses API invariant: NEVER emit a function_call that lacks a matching
+                            // function_call_output (e.g. historical finish_task or interrupted call), or API returns 400.
+                            if id.is_empty()
+                                || !paired_call_ids.contains(&(turn_idx, id.clone()))
+                                || !emitted_call_ids.insert(id.clone())
+                            {
+                                continue;
+                            }
                             let name = tc["name"].as_str().unwrap_or("");
                             let args_str = serde_json::to_string(&tc["arguments"])
                                 .unwrap_or_else(|_| "{}".into());
@@ -909,7 +976,7 @@ fn build_openai_responses_input(system_prompt: &str, bundle: &Value) -> (String,
                     let tool_name = p["tool"].as_str().unwrap_or("tool");
                     let res_str = serde_json::to_string(&p["result"])
                         .unwrap_or_else(|_| "{}".into());
-                    if !call_id.is_empty() && known_call_ids.iter().any(|x| x == call_id) {
+                    if !call_id.is_empty() && emitted_call_ids.remove(call_id) {
                         items.push(json!({
                             "type": "function_call_output",
                             "call_id": call_id,
@@ -965,7 +1032,7 @@ fn parse_openai_responses_reply(
                     .as_str()
                     .or_else(|| item["id"].as_str())
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("rcall_{idx}"));
+                    .unwrap_or_else(|| format!("rcall_{:04x}_{idx}", rand::random::<u16>()));
                 let name = item["name"].as_str().unwrap_or("").to_string();
                 let raw_args = item["arguments"].as_str().unwrap_or("{}");
                 let arguments = serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| {
@@ -1201,9 +1268,10 @@ fn build_openai_messages(system_prompt: &str, bundle: &Value, _action_only_mode:
     })];
     let active_visuals = bundle["active_visuals"].as_object();
 
-    let mut known_tool_call_ids: Vec<String> = Vec::new();
+    let mut emitted_tool_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(turns) = bundle["session_turns"].as_array() {
-        for turn in turns {
+        let paired_call_ids = collect_paired_call_ids(turns, true);
+        for (turn_idx, turn) in turns.iter().enumerate() {
             let kind = turn["kind"].as_str().unwrap_or("");
             let p = &turn["payload"];
             match kind {
@@ -1245,8 +1313,15 @@ fn build_openai_messages(system_prompt: &str, bundle: &Value, _action_only_mode:
                     if let Some(tcs) = p["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                         let mut openai_tcs = Vec::new();
                         for tc in tcs {
-                            let id = tc["id"].as_str().unwrap_or("call_0").to_string();
-                            known_tool_call_ids.push(id.clone());
+                            let id = tc["id"].as_str().unwrap_or("").to_string();
+                            // Strict Chat Completions invariant: every assistant tool_call MUST have an
+                            // adjacent role="tool" message immediately following it.
+                            if id.is_empty()
+                                || !paired_call_ids.contains(&(turn_idx, id.clone()))
+                                || !emitted_tool_call_ids.insert(id.clone())
+                            {
+                                continue;
+                            }
                             let name = tc["name"].as_str().unwrap_or("");
                             let args_str = serde_json::to_string(&tc["arguments"])
                                 .unwrap_or_else(|_| "{}".into());
@@ -1256,16 +1331,20 @@ fn build_openai_messages(system_prompt: &str, bundle: &Value, _action_only_mode:
                                 "function": { "name": name, "arguments": args_str }
                             }));
                         }
-                        let content = p["text"]
-                            .as_str()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| json!(s))
-                            .unwrap_or(Value::Null);
-                        msgs.push(json!({
-                            "role": "assistant",
-                            "content": content,
-                            "tool_calls": openai_tcs,
-                        }));
+                        if !openai_tcs.is_empty() {
+                            let content = p["text"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| json!(s))
+                                .unwrap_or(Value::Null);
+                            msgs.push(json!({
+                                "role": "assistant",
+                                "content": content,
+                                "tool_calls": openai_tcs,
+                            }));
+                        } else if let Some(txt) = p["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                            msgs.push(json!({ "role": "assistant", "content": txt }));
+                        }
                     }
                 }
                 "action_result" => {
@@ -1273,7 +1352,7 @@ fn build_openai_messages(system_prompt: &str, bundle: &Value, _action_only_mode:
                     let tool_name = p["tool"].as_str().unwrap_or("tool");
                     let res_str = serde_json::to_string(&p["result"])
                         .unwrap_or_else(|_| "{}".into());
-                    if !call_id.is_empty() && known_tool_call_ids.iter().any(|x| x == call_id) {
+                    if !call_id.is_empty() && emitted_tool_call_ids.remove(call_id) {
                         msgs.push(json!({
                             "role": "tool",
                             "tool_call_id": call_id,
@@ -1311,8 +1390,10 @@ fn build_gemini_contents(system_prompt: &str, bundle: &Value) -> (String, Vec<Va
     let sys_full = build_system_context(system_prompt, bundle);
     let active_visuals = bundle["active_visuals"].as_object();
     let mut contents: Vec<Value> = Vec::new();
+    let mut emitted_gemini_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(turns) = bundle["session_turns"].as_array() {
-        for turn in turns {
+        let paired_call_ids = collect_paired_call_ids(turns, true);
+        for (turn_idx, turn) in turns.iter().enumerate() {
             let kind = turn["kind"].as_str().unwrap_or("");
             let p = &turn["payload"];
             match kind {
@@ -1367,31 +1448,49 @@ fn build_gemini_contents(system_prompt: &str, bundle: &Value) -> (String, Vec<Va
                 }
                 "assistant_tool_calls" => {
                     if let Some(tcs) = p["tool_calls"].as_array().filter(|a| !a.is_empty()) {
-                        let parts: Vec<Value> = tcs
-                            .iter()
-                            .map(|tc| {
-                                json!({
-                                    "functionCall": {
-                                        "name": tc["name"],
-                                        "args": tc["arguments"]
-                                    }
-                                })
-                            })
-                            .collect();
-                        contents.push(json!({ "role": "model", "parts": parts }));
+                        let mut parts: Vec<Value> = Vec::new();
+                        for tc in tcs {
+                            let id = tc["id"].as_str().unwrap_or("").to_string();
+                            if !id.is_empty()
+                                && (!paired_call_ids.contains(&(turn_idx, id.clone()))
+                                    || !emitted_gemini_call_ids.insert(id))
+                            {
+                                continue;
+                            }
+                            parts.push(json!({
+                                "functionCall": {
+                                    "name": tc["name"],
+                                    "args": tc["arguments"]
+                                }
+                            }));
+                        }
+                        if !parts.is_empty() {
+                            contents.push(json!({ "role": "model", "parts": parts }));
+                        } else if let Some(txt) = p["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                            contents.push(json!({ "role": "model", "parts": [{ "text": txt }] }));
+                        }
                     }
                 }
                 "action_result" => {
+                    let call_id = p["call_id"].as_str().unwrap_or("");
                     let tool_name = p["tool"].as_str().unwrap_or("tool");
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": [{
-                            "functionResponse": {
-                                "name": tool_name,
-                                "response": p["result"]
-                            }
-                        }]
-                    }));
+                    if call_id.is_empty() || emitted_gemini_call_ids.remove(call_id) {
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": [{
+                                "functionResponse": {
+                                    "name": tool_name,
+                                    "response": p["result"]
+                                }
+                            }]
+                        }));
+                    } else {
+                        let res_str = serde_json::to_string(&p["result"]).unwrap_or_else(|_| "{}".into());
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": [{ "text": format!("[工具 {tool_name} 返回结果]: {res_str}") }]
+                        }));
+                    }
                 }
                 _ => {}
             }
@@ -1480,6 +1579,7 @@ mod tests {
             temperature: 0.1,
             supports_vision: true,
             timeout_secs: 45,
+            duplex_endpoint: None,
         };
         let mut body_off = json!({ "model": profile.model });
         apply_openai_thinking_params(&mut body_off, &profile, &ThinkingLevel::Off);
@@ -1550,5 +1650,75 @@ mod tests {
         let r2 = parse_openai_responses_reply(&resp_msg, ThinkingLevel::Low).unwrap();
         assert_eq!(r2.text, "done");
         assert!(r2.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn orphan_function_calls_are_stripped_across_all_providers() {
+        // Reproduces HTTP 400 "No tool output found for function call call_orphan_finish"
+        // when a previous turn ended with finish_task or was interrupted mid-tool-call.
+        let bundle = json!({
+            "slam_always_injected": {},
+            "active_visuals": {},
+            "session_turns": [
+                {"kind": "user_msg", "payload": {"text": "上一轮任务"}},
+                {"kind": "assistant_tool_calls", "payload": {"tool_calls": [
+                    {"id": "call_ok", "name": "x2_ik_locate_target", "arguments": {"target": "apple"}}
+                ]}},
+                {"kind": "action_result", "payload": {"call_id": "call_ok", "tool": "x2_ik_locate_target", "result": {"ok": true}}},
+                {"kind": "assistant_tool_calls", "payload": {"tool_calls": [
+                    {"id": "call_orphan_finish", "name": "finish_task", "arguments": {"status": "completed"}},
+                    {"id": "call_ok", "name": "x2_ik_locate_target", "arguments": {"target": "dup_unanswered"}}
+                ]}},
+                {"kind": "user_msg", "payload": {"text": "前面纸箱上有一个苹果，用手抓起来"}}
+            ]
+        });
+
+        // 1) OpenAI Responses API: every function_call must have an exact 1-to-1 function_call_output
+        let (_inst, items) = build_openai_responses_input("sys", &bundle);
+        let fc_ids: Vec<&str> = items
+            .iter()
+            .filter(|it| it["type"] == "function_call")
+            .filter_map(|it| it["call_id"].as_str())
+            .collect();
+        let fco_ids: Vec<&str> = items
+            .iter()
+            .filter(|it| it["type"] == "function_call_output")
+            .filter_map(|it| it["call_id"].as_str())
+            .collect();
+        assert_eq!(fc_ids, vec!["call_ok"]);
+        assert_eq!(fco_ids, vec!["call_ok"]);
+
+        // 2) OpenAI Chat Completions API: orphan tool_call must not appear
+        let msgs = build_openai_messages("sys", &bundle, true);
+        let chat_tc_ids: Vec<&str> = msgs
+            .iter()
+            .filter_map(|m| m["tool_calls"].as_array())
+            .flatten()
+            .filter_map(|tc| tc["id"].as_str())
+            .collect();
+        let chat_tool_ids: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(chat_tc_ids, vec!["call_ok"]);
+        assert_eq!(chat_tool_ids, vec!["call_ok"]);
+
+        // 3) Gemini API: orphan functionCall must not appear
+        let (_gsys, gcontents) = build_gemini_contents("sys", &bundle);
+        let g_fc_names: Vec<&str> = gcontents
+            .iter()
+            .filter_map(|c| c["parts"].as_array())
+            .flatten()
+            .filter_map(|p| p["functionCall"]["name"].as_str())
+            .collect();
+        let g_fr_names: Vec<&str> = gcontents
+            .iter()
+            .filter_map(|c| c["parts"].as_array())
+            .flatten()
+            .filter_map(|p| p["functionResponse"]["name"].as_str())
+            .collect();
+        assert_eq!(g_fc_names, vec!["x2_ik_locate_target"]);
+        assert_eq!(g_fr_names, vec!["x2_ik_locate_target"]);
     }
 }

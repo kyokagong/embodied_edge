@@ -337,29 +337,29 @@ impl SkillRegistry {
             ),
             fn_schema(
                 "x2_ik_locate_target",
-                "纯头部双目稠密立体视觉 3D 精确物体定位（只读，不依赖脚部 RGB-D）。【重要】务必优先传入 camera='stereo_left' 并直接从 stereo_left 网格图读出 norm1000_point=[u,v] 与 norm1000_bbox=[x1,y1,x2,y2]（stereo_left 具备出厂精准鱼眼畸变内参且与双目稠密深度图直接像素对齐，Z 轴高度远比估算针孔参数的 front_center 精准！）。本地运行全图 StereoSGBM+WLS 稠密双目深度、LRC 校验与抬臂自遮挡过滤，低置信度时 fail-closed 拒绝输出错误坐标。",
+                "【阶段 1/2 头部全局/桌面 3D 空间定位 — 仅在机械臂未遮挡视线时使用】（只读标尺工具）：融合【43°下倾头部 RGB-D 主动深度】+【虚拟针孔 NVIDIA Fast-FoundationStereo TRT 神经双目】+【胸部 E1R 多帧 3D LiDAR】+ 实时腰部 3-DOF FK，输出 base_link 下实测前沿表面 `surface_point_base_m`、局部支撑面 `support_surface_z_m`、实测前景点云包络 `visible_3d_bounds_m`、几何补全的 3D 占据框 `inferred_3d_box_m`（含中心 `center`、三轴尺寸 `extents_xyz` 与 `back_face_inferred` 标记）、对齐 OmniPicker 几何的 `grasp_hints`（推荐侧抓Z带 `side_grasp_z_band_m`、`width_fits_gripper_10cm`、`top_down_recommended`），以及按腰部中心修正后的 `point_base_m`。用法：远距（>0.60m）/高层货架传 `camera='front_center'`；中近距桌面（0.35~0.58m，未伸臂）传 `camera='rgbd_rgb'` 并务必给紧密 `norm1000_bbox` 以便精确抠出前景 3D 点云与局部支撑面！注意区分实测 `visible_3d_bounds_m` 与背面推断 `inferred_3d_box_m`；抬臂遮挡后禁止重测本工具。",
                 json!({
                     "type": "object",
                     "properties": {
-                        "target": { "type": "string", "description": "目标物品名称或描述，例如 '矿泉水' 或 '瓶身中部标签处'" },
+                        "target": { "type": "string", "description": "目标物品名称或描述，例如 '矿泉水瓶'、'红苹果' 或 '桌面纸杯'" },
                         "camera": {
                             "type": "string",
-                            "enum": ["stereo_left", "front_center", "stereo_right", "rgbd_rgb"],
-                            "description": "主视角相机，强烈默认 'stereo_left'（具备出厂精准鱼眼内参，Z 轴最准，请直接从 stereo_left 网格读点）"
+                            "enum": ["rgbd_rgb", "front_center", "stereo_left", "stereo_right"],
+                            "description": "选点主视角：阶段2 中近距桌面/纸箱（0.35~0.58m，未伸臂）优先 'rgbd_rgb'；阶段1 远距（>0.60m）或高层货架用 'front_center' 或 'stereo_left'"
                         },
                         "norm1000_point": {
                             "type": "array",
                             "items": { "type": "number" },
                             "minItems": 2,
                             "maxItems": 2,
-                            "description": "主视角画面中目标特征点的归一化坐标 [u, v]（0..1000，左=0、右=1000、上=0、下=1000；抓瓶子时瞄准瓶身中部标签处）"
+                            "description": "主视角画面中目标抓取中心点的归一化坐标 [u, v]（0..1000，左=0、右=1000、上=0、下=1000；抓瓶子时瞄准瓶身中部标签处）"
                         },
                         "norm1000_bbox": {
                             "type": "array",
                             "items": { "type": "number" },
                             "minItems": 4,
                             "maxItems": 4,
-                            "description": "主视角画面中目标包围框 [x1, y1, x2, y2]（0..1000），用于在稠密双目深度图中提取目标前景腰带 ROI"
+                            "description": "主视角画面中目标紧密包围框 [x1, y1, x2, y2]（0..1000），用于前景深度采样与层板底边射线交点计算"
                         },
                         "pixel": {
                             "type": "array",
@@ -374,31 +374,42 @@ impl SkillRegistry {
             ),
             fn_schema(
                 "x2_ik_run_grasp",
-                "从腰间后肘水平准备姿（ready_pick）出发的水平直进无碰撞 7-DOF IK 抓取工具（不使用 top_down 下压）。强烈推荐【两阶段腕眼闭环】：1) 先传 stage='pre_grasp' 沿水平方向把张开的夹爪平稳送到目标前 8~10cm 停住；2) 看下一轮自动附带的 wrist_{arm}_rgb（绿色十字 GRASP(500,450) 为两指抓口正中心），如有 2~4cm 偏差先用 x2_arm_reach_pose(delta_base=..., claw=1.0) 水平对正瓶身；3) 确认瓶身进入两指正中央后再调 stage='close_lift' 原地闭合、校验真抓稳并抬起（若空抓会自动原地张爪停住不抬高撤回！）。也可传 stage='full' 一次串联执行。",
+                "两阶段精确抓取工具（三源 3D 定位入场 + 双视角短闭环收口）：1) 先用 `x2_ik_locate_target` 测出 `point_base_m`，调用 `stage='pre_grasp'` 一步无碰撞把张开的夹爪精准送到目标正前方 8~10 cm；2) 对照俯视特写 `rgbd_rgb_zoom*`（确认水平 X/Y）与腕部图 `wrist_{arm}_rgb`（确认高度 Z 与两指包住物体），如有 1~3 cm 残差用 `x2_arm_reach_pose(delta_base=[dx,dy,dz], claw=1.0)` 微调 1~2 步；3) 确认包住目标后调 `stage='close_lift'`（无需 point_base）原地闭合夹爪、通过 `claw_feedback` 校验真抓稳并抬起 +8 cm（空抓自动原地张爪停在原位方便继续微调）。也支持 `stage='full'` 一次串联执行。",
                 json!({
                     "type": "object",
                     "properties": {
                         "stage": {
                             "type": "string",
                             "enum": ["pre_grasp", "close_lift", "full"],
-                            "description": "抓取阶段（强烈推荐两阶段腕眼闭环）：'pre_grasp'=水平移到目标前8~10cm停住看腕部准星；'close_lift'=在当前已对准位原地闭合+校验抓稳+抬起（无需point_base）；'full'=一次完整执行（空抓也会原地张爪停住）"
+                            "description": "抓取阶段（强烈推荐两阶段：先 'pre_grasp' 精准入场，微调对准后再 'close_lift' 原地闭爪验证抬升）：'pre_grasp'=移到 point_base 前8~10cm停住；'close_lift'=原地闭爪+校验抓稳+抬升（无需point_base）；'full'=按 point_base 一次串联执行"
                         },
                         "point_base": {
                             "type": "array",
                             "items": { "type": "number" },
                             "minItems": 3,
                             "maxItems": 3,
-                            "description": "stage='pre_grasp' 或 'full' 时必需：来自 x2_ik_locate_target 的 base_link 3D 抓取点 [x, y, z]（米）；stage='close_lift' 时可省略"
+                            "description": "stage='pre_grasp' 或 'full' 时必需：来自 x2_ik_locate_target 的 base_link 3D 坐标 [x, y, z]（米）；stage='close_lift' 时省略"
                         },
                         "arm": {
                             "type": "string",
                             "enum": ["left", "right"],
-                            "description": "必需：抓取手臂，通常与 x2_ik_locate_target 返回的 recommended_arm 一致（y>=0 用 left，y<0 用 right）；若某侧外侧有墙/门框阻挡，可主动改用另一侧手臂"
+                            "description": "必需：抓取手臂，通常与 x2_ik_locate_target 返回的 recommended_arm 一致（y>=0 优先 left，y<0 优先 right）"
                         },
                         "approach": {
                             "type": "string",
                             "enum": ["auto", "front", "inward", "outward"],
-                            "description": "可选：水平接近策略。默认 auto 优先正面水平直进 front（从腰间后肘准备姿平推套住瓶身）；遇侧墙/邻近障碍时可选 inward 或 outward"
+                            "description": "可选：水平接近策略（仅 pre_grasp/full 使用）"
+                        },
+                        "support_z_m": {
+                            "type": "number",
+                            "description": "可选：来自 x2_ik_locate_target 的局部支撑面高度 support_surface_z_m（米，省略时自动继承最近一次定位锚点）"
+                        },
+                        "object_extents_m": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "可选：来自 x2_ik_locate_target 的物体 3D 尺寸 [dx, dy, dz]（米，用于精确计算 pre_grasp 前沿退距与指尖接触豁免区，省略时自动继承最近一次定位锚点）"
                         },
                         "via_points_base": {
                             "type": "array",
@@ -436,6 +447,123 @@ impl SkillRegistry {
                         "max_vel_rad_s": { "type": "number", "description": "可选：最大关节速度 rad/s，默认 0.45" }
                     },
                     "required": ["point_base", "arm"]
+                }),
+            ),
+            fn_schema(
+                "x2_aim_observer_arm",
+                "【GPT-Ada 副手第三视角主动观察】将另一只空闲手（带 RealSense D405 近距深度相机）无碰撞抬至目标侧前上方 22~28 cm 处并闭合其夹爪，光轴正对目标与操作手指尖。到位后下一轮副手画面将自动叠加 base_link 三色 3D 坐标轴（红+X/绿+Y/蓝+Z）与主手实测 TCP 青色准星，消除头部遮挡与推进方向深度盲区。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "observer_arm": {
+                            "type": "string",
+                            "enum": ["left", "right"],
+                            "description": "空闲观察手（若左手在抓则传 'right'，若右手在抓则传 'left'）"
+                        },
+                        "look_at_base": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "base_link 下希望注视的目标 3D 位置 [x, y, z]（米），通常传 x2_ik_locate_target 测得的 point_base_m"
+                        },
+                        "view_preset": {
+                            "type": "string",
+                            "enum": ["high_side", "side", "front_oblique"],
+                            "description": "观察视角预设：high_side=侧前上方斜视（推荐，防挡且同时看清高度与前后）、side=水平侧视、front_oblique=前侧斜视"
+                        },
+                        "standoff_m": {
+                            "type": "number",
+                            "description": "可选：副手相机到目标的观察距离（米，默认 0.24，范围 0.16~0.36）"
+                        },
+                        "max_vel_rad_s": {
+                            "type": "number",
+                            "description": "可选：最大关节速度 rad/s，默认 0.45"
+                        }
+                    },
+                    "required": ["observer_arm", "look_at_base"]
+                }),
+            ),
+            fn_schema(
+                "x2_wrist_measure_gap",
+                "【阶段 3 腕部 D405 近距激光标尺（可选辅助）】读取操作手（`mode='active_self'`）或副手（`mode='observer_side'`）RealSense D405 0.1mm 深度，返回到物体表面的实测直距 `d405_surface_z_m` 与参考 `delta_base`。重要：1) 若 `wrist_extrinsics_calibrated=false`，仅 `d405_surface_z_m` 相机直距可靠，世界系投影坐标可能有姿态偏差，切勿盲从，应以头部 `surface_point_base_m`、`apparent_size_m` 与双视角真实手指画面为主；2) D405 只测物体表面，最终需要多推多少 cm 让物体质心落入 OmniPicker 两指指腹中心，始终由你综合画面与物体形状自主定夺！",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["active_self", "observer_side"],
+                            "description": "测距模式：'active_self'=阶段3A 操作手自带 D405 单手直测（默认首选，需传 active_arm）；'observer_side'=阶段3B 副手第三视角侧视补盲（需先 x2_aim_observer_arm 并传 observer_arm）。不传时按 active_arm/observer_arm 自动推断。"
+                        },
+                        "active_arm": {
+                            "type": "string",
+                            "enum": ["left", "right"],
+                            "description": "mode='active_self' 时必需：正在执行抓取的操作手（left 或 right），将读取其自身 wrist_{active_arm}_depth D405 深度"
+                        },
+                        "observer_arm": {
+                            "type": "string",
+                            "enum": ["left", "right"],
+                            "description": "mode='observer_side' 时必需：充当第三视角观察眼的副手（left 或 right）"
+                        },
+                        "target_norm1000": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 2,
+                            "description": "必需：对应腕图（active_self 用 wrist_{active_arm}_rgb；observer_side 用 wrist_{observer_arm}_rgb）中目标物体中心的归一化像素坐标 [u, v]（0..1000）"
+                        },
+                        "fingertip_norm1000": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 2,
+                            "description": "仅 mode='observer_side' 可选：副手腕图 wrist_{observer_arm}_rgb 中主手张开双指夹口中心（指尖处）的归一化坐标 [u, v]（0..1000）；底层自动以 FK TCP 45mm 门禁校验防误点"
+                        },
+                        "active_target_norm1000": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 2,
+                            "description": "仅 mode='observer_side' 可选：主手腕图 wrist_{active_arm}_rgb 中同一目标的归一化坐标 [u, v]（0..1000），用于双腕近距三角测距校验"
+                        },
+                        "surface_to_center_m": {
+                            "type": "number",
+                            "description": "可选：沿观察射线从物体表面向物体中心的补偿半径（米，默认 0.025；薄片物体可设 0.005）"
+                        }
+                    },
+                    "required": ["target_norm1000"]
+                }),
+            ),
+            fn_schema(
+                "x2_inspect_camera",
+                "按需拉取单路相机的独立全幅高清画面（默认 640x480 并叠加 0..1000 坐标网格）。在实时双工 T 型三视图模式下，调用 x2_ik_locate_target / x2_wrist_measure_gap 前或需要精细读字/微距缝隙确认时，优先调此工具获取无拼图畸变的单目原图与精确坐标网格。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "camera": {
+                            "type": "string",
+                            "enum": [
+                                "front_center",
+                                "rgbd_rgb",
+                                "rgbd_rgb_zoom",
+                                "rgbd_rgb_zoom_left",
+                                "rgbd_rgb_zoom_right",
+                                "wrist_left_rgb",
+                                "wrist_right_rgb"
+                            ],
+                            "description": "要单独高清查看的相机名称"
+                        },
+                        "grid": {
+                            "type": "boolean",
+                            "description": "是否叠加 0..1000 归一化坐标网格（默认 true）"
+                        },
+                        "profile": {
+                            "type": "string",
+                            "enum": ["default", "roi_hd"],
+                            "description": "输出分辨率档位：default (512x384) 或 roi_hd (640x480，默认)"
+                        }
+                    },
+                    "required": ["camera"]
                 }),
             ),
             fn_schema(
@@ -499,7 +627,7 @@ impl SkillRegistry {
             ),
             fn_schema(
                 "x2_arm_reach_pose",
-                "通过 7-DOF 逆运动学 (IK) 求解全部 14 维手臂关节角，将左臂或右臂末端移动到 base_link 下的绝对 3D 坐标 [x,y,z] 或相对当前末端位移 [dx,dy,dz]（单位米，+x向前、+y向左、+z向上）。",
+                "纯视觉伺服主控机械臂工具：通过 7-DOF IK + 连续重力前馈 + ACM 避障，将左臂或右臂末端移动到 base_link 下的相对位移 delta_base=[dx,dy,dz] 或绝对坐标 point_base=[x,y,z]（单位米，+x向前、+y向左、+z向上，实测精度 1~5 mm）。推荐结合俯视图 rgbd_rgb_zoom*（判断 ±X/±Y）与腕部图 wrist_rgb（判断 ±Z/±Y）分步逼近：远时 6~12 cm，近时 2~4 cm，并保持 claw=1.0 张开。",
                 json!({
                     "type": "object",
                     "properties": {
@@ -558,17 +686,36 @@ impl SkillRegistry {
                 }),
             ),
             fn_schema(
-                "x2_locomotion_move",
-                "平地移动或原地转向原语（自动先切回 stand 收臂，内置 20Hz LiDAR+RGB-D 前向自动刹车 AEB，遇障提前留出安全抓取净空并等待双足停稳回 STAND_DEFAULT；后退/侧移/转向随时可用不受前障拦截）。+vx 前进、-vx 后退、+vy 左移、+wz 左转。实测步进参数：前进/后退 |vx|=0.25~0.35 m/s，侧移 |vy|>=0.50 m/s，原地转向 |wz|=0.75~0.85 rad/s。",
+                "x2_base_move_relative",
+                "【闭环精确相对位移原语（替代开环速度×时间）】基于 X2 原生腿部里程计 `/aima/mc/leg_odometry` 的 20Hz 闭环比例减速控制器 + 360° 全向硬防撞 AEB（前硬停 0.45m / 后 0.40m / 左右 0.38m，近障自动限制转向角速度，提前平滑降速至 0.06m/s 防滑行撞箱）。自动先切回 stand 收臂并等待双足彻底停稳，如实返回实测里程计位移 `actual_odom_delta` 与四向净空。+dx 前进、-dx 后退、+dy 左移、-dy 右移、+dyaw_deg 左转。",
                 json!({
                     "type": "object",
                     "properties": {
-                        "vx_m_s": { "type": "number", "description": "前后速度 m/s，范围 [-0.4, 0.4]（前进推荐 0.25~0.35）" },
-                        "vy_m_s": { "type": "number", "description": "左右速度 m/s，范围 [-0.6, 0.6]（侧移推荐 |vy|>=0.50）" },
-                        "wz_rad_s": { "type": "number", "description": "转向角速度 rad/s，范围 [-0.90, 0.90]（原地转向实测需 |wz|=0.75~0.85 才转动）" },
-                        "duration_s": { "type": "number", "description": "持续时长（秒），范围 [0.2, 6.0]" }
+                        "dx_m": { "type": "number", "description": "本体前后相对位移（米），+前进/-后退，范围 [-1.5, 2.0]，默认 0" },
+                        "dy_m": { "type": "number", "description": "本体左右相对位移（米），+左移/-右移，范围 [-1.0, 1.0]，默认 0" },
+                        "dyaw_deg": { "type": "number", "description": "原地转向角度（度），+左转/-右转，范围 [-180, 180]，默认 0" },
+                        "min_clearance_m": { "type": "number", "description": "可选：前方硬停骨盆净空（米，范围 0.38~0.80，默认 0.45，为脚尖留足 ≥10cm 安全间隙）" }
+                    }
+                }),
+            ),
+            fn_schema(
+                "x2_approach_target",
+                "【面向抓取的一步闭环智能贴近停靠】传入 `x2_ik_locate_target` 测得的远处目标 3D 坐标 `target_base`，底层自动执行“先闭环侧移对正 `align_y_m` → 再闭环线性减速前进至目标位于正前方 `standoff_x_m`”，全程受腿部里程计 + 360° 全向硬防撞 AEB（默认箱前 0.45m 硬停，绝不撞箱子）双重约束。到点停稳后直接复测 `rgbd_rgb` 即可进入双手 `ready_pick` 与抓取。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "target_base": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "必需：来自 x2_ik_locate_target 的目标 3D 坐标 [x, y, z]（米，base_link 系）"
+                        },
+                        "standoff_x_m": { "type": "number", "description": "可选：期望停靠后目标相对本体的前向距离（米，默认 0.46，范围 0.36~0.65）" },
+                        "align_y_m": { "type": "number", "description": "可选：期望停靠后目标相对本体的侧向位置（米，默认 0.0 正中；偏左抓可设 +0.10，偏右抓可设 -0.10）" },
+                        "min_clearance_m": { "type": "number", "description": "可选：底盘距前方箱壁的硬安全净空（米，默认 0.45，绝不低于 0.38）" }
                     },
-                    "required": ["duration_s"]
+                    "required": ["target_base"]
                 }),
             ),
             fn_schema(

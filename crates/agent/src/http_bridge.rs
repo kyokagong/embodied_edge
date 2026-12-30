@@ -1,8 +1,11 @@
 use crate::audit::recorder::AuditRecorder;
 use crate::config::{
-    bedrock_openai_base_url, infer_aws_region_from_bedrock_url, AgentConfig, ModelProfile,
-    ModelProvider, ThinkingLevel, VisionContextConfig,
+    bedrock_openai_base_url, infer_aws_region_from_bedrock_url, AgentConfig, AgentInteractionMode,
+    DuplexEndpointOptions, DuplexStreamPolicy, ModelProfile, ModelProvider, ThinkingLevel,
+    VisionContextConfig,
 };
+use crate::duplex::session_runner::DuplexStatusSnapshot;
+use crate::duplex::ws_client::{fetch_gateway_healthz, test_duplex_profile};
 use crate::executor::action_executor::ActionExecutor;
 use crate::executor::control_core_client::ControlCoreClient;
 use crate::memory::store::ContextMemoryStore;
@@ -46,6 +49,7 @@ pub struct AgentHttpState {
     pub llm: Arc<FlashLlmClient>,
     pub audit: Arc<AuditRecorder>,
     pub turn_status: Arc<RwLock<TurnRuntimeStatus>>,
+    pub duplex_status: Arc<RwLock<DuplexStatusSnapshot>>,
     pub ui_tx: broadcast::Sender<UiEvent>,
 }
 
@@ -60,6 +64,9 @@ impl AgentHttpState {
             .route("/v1/agent/calibration/run", post(post_calibration_run))
             .route("/v1/agent/config", get(get_config).post(update_config))
             .route("/v1/agent/config/test", post(test_model))
+            .route("/v1/agent/mode", post(post_mode))
+            .route("/v1/agent/steer", post(post_steer))
+            .route("/v1/agent/duplex/healthz", get(get_duplex_healthz))
             .route("/v1/agent/logs", get(get_logs))
             .route("/v1/agent/chat", post(post_chat))
             .route("/v1/agent/voice", post(post_voice))
@@ -120,6 +127,14 @@ async fn get_state(State(s): State<AgentHttpState>) -> Response {
     let slam = s.memory.slam_snapshot().await;
     let memory_stats = s.memory.memory_stats();
     let turn_status = s.turn_status.read().await.clone();
+    let duplex_status = s.duplex_status.read().await.clone();
+    let active_route = if s.judger.is_duplex_session_active() {
+        "video_duplex"
+    } else if active_task.is_some() {
+        "classic"
+    } else {
+        "idle"
+    };
 
     (
         StatusCode::OK,
@@ -130,14 +145,19 @@ async fn get_state(State(s): State<AgentHttpState>) -> Response {
             "execution_available": execution_available,
             "asr_ready": true,
             "asr_mode": "browser_web_speech_or_upload",
+            "interaction_mode": cfg.interaction_mode,
+            "active_route": active_route,
             "active_task": active_task,
             "turn_status": turn_status,
+            "duplex_status": duplex_status,
+            "duplex_policy": cfg.duplex_policy,
             "max_steps_per_turn": cfg.max_steps_per_turn,
             "max_consecutive_tool_fails": cfg.max_consecutive_tool_fails,
             "task_queue": task_queue,
             "task_queue_len": task_queue.len(),
             "loaded_skills": loaded_skills,
             "default_model_id": cfg.default_model_id,
+            "default_duplex_model_id": cfg.default_duplex_model_id,
             "default_thinking_level": cfg.default_thinking_level,
             "action_only_mode": cfg.action_only_mode,
             "dry_run_default": cfg.dry_run_default,
@@ -337,6 +357,8 @@ struct ModelPatch {
     supports_vision: Option<bool>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    duplex_endpoint: Option<DuplexEndpointOptions>,
 }
 
 #[derive(Deserialize)]
@@ -352,15 +374,21 @@ struct ConfigUpdateRequest {
     #[serde(default)]
     judger_mode: Option<String>,
     #[serde(default)]
+    interaction_mode: Option<AgentInteractionMode>,
+    #[serde(default)]
     default_thinking_level: Option<ThinkingLevel>,
     #[serde(default)]
     default_model_id: Option<String>,
+    #[serde(default)]
+    default_duplex_model_id: Option<String>,
     #[serde(default)]
     system_prompt: Option<String>,
     #[serde(default)]
     safety_keywords: Option<Vec<String>>,
     #[serde(default)]
     vision_context: Option<VisionContextConfig>,
+    #[serde(default)]
+    duplex_policy: Option<DuplexStreamPolicy>,
     #[serde(default)]
     upsert_model: Option<ModelPatch>,
     #[serde(default)]
@@ -392,11 +420,20 @@ async fn update_config(
             cfg.judger_mode = v;
         }
     }
+    if let Some(mode) = req.interaction_mode {
+        cfg.interaction_mode = mode;
+    }
     if let Some(v) = req.default_thinking_level {
         cfg.default_thinking_level = v;
     }
     if let Some(v) = req.default_model_id {
         cfg.default_model_id = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(v) = req.default_duplex_model_id {
+        cfg.default_duplex_model_id = if v.trim().is_empty() { None } else { Some(v) };
+    }
+    if let Some(dp) = req.duplex_policy {
+        cfg.duplex_policy = dp.normalize();
     }
     if let Some(v) = req.system_prompt {
         if !v.trim().is_empty() {
@@ -433,7 +470,12 @@ async fn update_config(
         let id = patch.id.trim().to_string();
         let (base_url, aws_region) =
             normalize_provider_endpoint(&patch.provider, &patch.base_url, patch.aws_region);
-        if id.is_empty() || base_url.is_empty() || patch.model.trim().is_empty() {
+        let model_name = if patch.model.trim().is_empty() && patch.provider.is_duplex() {
+            "Qwen/Qwen4-35B-A3B-FP8".to_string()
+        } else {
+            patch.model.trim().to_string()
+        };
+        if id.is_empty() || base_url.is_empty() || model_name.is_empty() {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({ "error": "model id, model, and base_url (or aws_region for amazon_bedrock) are required" })),
@@ -452,6 +494,12 @@ async fn update_config(
         } else {
             existing_key
         };
+        let is_duplex = patch.provider.is_duplex();
+        let duplex_endpoint = if is_duplex {
+            Some(patch.duplex_endpoint.unwrap_or_default())
+        } else {
+            None
+        };
         let profile = ModelProfile {
             id: id.clone(),
             name: if patch.name.trim().is_empty() {
@@ -462,21 +510,30 @@ async fn update_config(
             provider: patch.provider,
             aws_region,
             base_url,
-            model: patch.model.trim().to_string(),
+            model: model_name,
             api_key: resolved_key,
             api_key_env: patch.api_key_env.filter(|e| !e.trim().is_empty()),
             default_thinking_level: patch.default_thinking_level,
             max_output_tokens: patch.max_output_tokens.unwrap_or(512).clamp(64, 4096),
             temperature: patch.temperature.unwrap_or(0.1).clamp(0.0, 2.0),
-            supports_vision: patch.supports_vision.unwrap_or(true),
+            supports_vision: if is_duplex {
+                true
+            } else {
+                patch.supports_vision.unwrap_or(true)
+            },
             timeout_secs: patch.timeout_secs.unwrap_or(45).clamp(5, 180),
+            duplex_endpoint,
         };
         if let Some(slot) = cfg.models.iter_mut().find(|m| m.id == id) {
             *slot = profile;
         } else {
             cfg.models.push(profile);
         }
-        if cfg.default_model_id.is_none() {
+        if is_duplex {
+            if cfg.default_duplex_model_id.is_none() {
+                cfg.default_duplex_model_id = Some(id);
+            }
+        } else if cfg.default_model_id.is_none() {
             cfg.default_model_id = Some(id);
         }
     }
@@ -484,7 +541,18 @@ async fn update_config(
     if let Some(del_id) = req.delete_model_id {
         cfg.models.retain(|m| m.id != del_id);
         if cfg.default_model_id.as_deref() == Some(del_id.as_str()) {
-            cfg.default_model_id = cfg.models.first().map(|m| m.id.clone());
+            cfg.default_model_id = cfg
+                .models
+                .iter()
+                .find(|m| !m.provider.is_duplex())
+                .map(|m| m.id.clone());
+        }
+        if cfg.default_duplex_model_id.as_deref() == Some(del_id.as_str()) {
+            cfg.default_duplex_model_id = cfg
+                .models
+                .iter()
+                .find(|m| m.provider.is_duplex())
+                .map(|m| m.id.clone());
         }
     }
 
@@ -509,6 +577,7 @@ async fn update_config(
             };
             let (base_url, aws_region) =
                 normalize_provider_endpoint(&p.provider, &p.base_url, p.aws_region);
+            let is_duplex = p.provider.is_duplex();
             next.push(ModelProfile {
                 id: id.clone(),
                 name: if p.name.trim().is_empty() { id } else { p.name },
@@ -521,8 +590,17 @@ async fn update_config(
                 default_thinking_level: p.default_thinking_level,
                 max_output_tokens: p.max_output_tokens.unwrap_or(512).clamp(64, 4096),
                 temperature: p.temperature.unwrap_or(0.1).clamp(0.0, 2.0),
-                supports_vision: p.supports_vision.unwrap_or(true),
+                supports_vision: if is_duplex {
+                    true
+                } else {
+                    p.supports_vision.unwrap_or(true)
+                },
                 timeout_secs: p.timeout_secs.unwrap_or(45).clamp(5, 180),
+                duplex_endpoint: if is_duplex {
+                    Some(p.duplex_endpoint.unwrap_or_default())
+                } else {
+                    None
+                },
             });
         }
         cfg.models = next;
@@ -632,7 +710,12 @@ async fn test_model(
             "has_api_key": profile.resolve_api_key().is_some(),
         }),
     );
-    match s.llm.test_connection(&profile).await {
+    let test_res = if profile.provider == ModelProvider::VideoDuplex {
+        test_duplex_profile(&profile).await
+    } else {
+        s.llm.test_connection(&profile).await
+    };
+    match test_res {
         Ok(res) => {
             s.audit.log(
                 "INFO",
@@ -672,6 +755,174 @@ async fn test_model(
 }
 
 #[derive(Deserialize)]
+struct ModeSwitchRequest {
+    interaction_mode: AgentInteractionMode,
+    #[serde(default)]
+    duplex_model_id: Option<String>,
+    #[serde(default)]
+    force_preempt: bool,
+}
+
+async fn post_mode(
+    State(s): State<AgentHttpState>,
+    Json(req): Json<ModeSwitchRequest>,
+) -> Response {
+    let has_active =
+        s.memory.active_task_snapshot().await.is_some() || s.judger.is_duplex_session_active();
+    if has_active && !req.force_preempt {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "ACTIVE_TASK_RUNNING",
+                "message": "当前有任务正在执行，切换运行模式需要先急停中止在途任务（传 force_preempt=true 确认）",
+            })),
+        )
+            .into_response();
+    }
+    if has_active && req.force_preempt {
+        s.judger.manual_interrupt("mode_switch").await;
+    }
+
+    let masked = {
+        let mut cfg = s.config.write().await;
+        cfg.interaction_mode = req.interaction_mode;
+        if let Some(dm) = req
+            .duplex_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.default_duplex_model_id = Some(dm.to_string());
+        }
+        if let Err(e) = cfg.save_atomic(&s.config_path) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+        cfg.masked_json()
+    };
+
+    s.audit.log(
+        "INFO",
+        "config",
+        "interaction_mode_changed",
+        None,
+        format!("切换 Agent 运行模式 -> {}", req.interaction_mode.as_str()),
+        json!({
+            "interaction_mode": req.interaction_mode,
+            "default_duplex_model_id": masked["default_duplex_model_id"],
+            "force_preempt": req.force_preempt,
+        }),
+    );
+    s.emit(
+        "mode_changed",
+        json!({
+            "interaction_mode": req.interaction_mode,
+            "default_duplex_model_id": masked["default_duplex_model_id"],
+        }),
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "interaction_mode": req.interaction_mode,
+            "config": masked,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct SteerRequest {
+    text: String,
+    #[serde(default = "default_true")]
+    preempt: bool,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
+async fn post_steer(State(s): State<AgentHttpState>, Json(req): Json<SteerRequest>) -> Response {
+    match s
+        .judger
+        .submit_steer(&req.text, req.preempt, req.reasoning_effort.as_deref())
+        .await
+    {
+        Ok(task_id) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "accepted": true,
+                "task_id": task_id,
+                "preempt": req.preempt,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct HealthzQuery {
+    #[serde(default)]
+    model_id: Option<String>,
+}
+
+async fn get_duplex_healthz(
+    State(s): State<AgentHttpState>,
+    Query(q): Query<HealthzQuery>,
+) -> Response {
+    let profile = {
+        let cfg = s.config.read().await;
+        cfg.resolve_duplex_model(q.model_id.as_deref())
+    };
+    let Some(profile) = profile else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "no_duplex_model_configured" })),
+        )
+            .into_response();
+    };
+    let Some(hurl) = profile.effective_duplex_healthz_url() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid_duplex_healthz_url" })),
+        )
+            .into_response();
+    };
+    let token = profile.resolve_api_key();
+    match fetch_gateway_healthz(&hurl, token.as_deref()).await {
+        Ok((code, body)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": code == 200,
+                "model_id": profile.id,
+                "healthz_url": hurl,
+                "http_status": code,
+                "healthz": body,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "model_id": profile.id,
+                "healthz_url": hurl,
+                "error": err,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 struct ChatRequest {
     text: String,
     #[serde(default)]
@@ -680,6 +931,10 @@ struct ChatRequest {
     model_id: Option<String>,
     #[serde(default)]
     thinking_level: Option<String>,
+    #[serde(default)]
+    resolution_profile: Option<String>,
+    #[serde(default)]
+    watch_while_acting: Option<bool>,
 }
 
 async fn post_chat(State(s): State<AgentHttpState>, Json(req): Json<ChatRequest>) -> Response {
@@ -698,6 +953,8 @@ async fn post_chat(State(s): State<AgentHttpState>, Json(req): Json<ChatRequest>
         "dry_run": req.dry_run,
         "model_id": req.model_id,
         "thinking_level": req.thinking_level,
+        "resolution_profile": req.resolution_profile,
+        "watch_while_acting": req.watch_while_acting,
     });
     let ev = PerceptionEvent {
         event_id: ev_id.clone(),

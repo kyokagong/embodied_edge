@@ -1,6 +1,7 @@
 use agent::{
     audit::recorder::AuditRecorder,
     config::AgentConfig,
+    duplex::session_runner::{DuplexSessionRunner, DuplexStatusSnapshot},
     executor::{action_executor::ActionExecutor, control_core_client::ControlCoreClient},
     http_bridge::AgentHttpState,
     memory::{extractor::AsyncMemoryExtractor, store::ContextMemoryStore},
@@ -16,7 +17,12 @@ use agent::{
 };
 use clap::Parser;
 use serde_json::json;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{atomic::AtomicBool, Arc},
+    time::Duration,
+};
 use tokio::sync::{broadcast, RwLock};
 
 #[derive(Parser)]
@@ -89,6 +95,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_max_steps = cfg.max_steps_per_turn.clamp(1, 500);
     let config = Arc::new(RwLock::new(cfg));
     let turn_status = Arc::new(RwLock::new(TurnRuntimeStatus::idle(initial_max_steps)));
+    let duplex_status = Arc::new(RwLock::new(DuplexStatusSnapshot::idle()));
+    let active_duplex = Arc::new(AtomicBool::new(false));
 
     let bus = Arc::new(DualQueueBus::new());
     let (ui_tx, _) = broadcast::channel::<UiEvent>(256);
@@ -102,19 +110,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui_tx.clone(),
         work_root,
     ));
-    let judger = Arc::new(TaskJudger::new(
+    let judger = Arc::new(TaskJudger::with_duplex_flag(
         bus.clone(),
         memory.clone(),
         executor.clone(),
         config.clone(),
         audit.clone(),
         ui_tx.clone(),
+        active_duplex.clone(),
     ));
     let (extractor, post_rx) = AsyncMemoryExtractor::new();
+    let extractor = Arc::new(extractor);
+    let duplex_runner = Arc::new(DuplexSessionRunner {
+        bus: bus.clone(),
+        memory: memory.clone(),
+        extractor: extractor.clone(),
+        skills: skills.clone(),
+        executor: executor.clone(),
+        config: config.clone(),
+        audit: audit.clone(),
+        turn_status: turn_status.clone(),
+        duplex_status: duplex_status.clone(),
+        active_duplex: active_duplex.clone(),
+        ui_tx: ui_tx.clone(),
+    });
     let agent_loop = Arc::new(AgentLoop {
         bus: bus.clone(),
         memory: memory.clone(),
-        extractor: Arc::new(extractor),
+        extractor,
         skills: skills.clone(),
         executor: executor.clone(),
         llm: llm.clone(),
@@ -122,6 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         audit: audit.clone(),
         turn_status: turn_status.clone(),
         ui_tx: ui_tx.clone(),
+        duplex: Some(duplex_runner),
     });
 
     let http_state = AgentHttpState {
@@ -136,6 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         llm,
         audit: audit.clone(),
         turn_status,
+        duplex_status,
         ui_tx: ui_tx.clone(),
     };
 

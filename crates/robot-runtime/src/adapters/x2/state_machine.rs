@@ -6,8 +6,9 @@ use serde_json::Value;
 
 pub const CONTROL_DT_S: f64 = 0.02; // 50 Hz
 pub const ZERO_VEL_TAIL_FRAMES: u32 = 10; // 200 ms at 50 Hz
-pub const STOP_CONVERGENCE_TIMEOUT_MS: u64 = 8000;
-pub const STOP_RETRY_INTERVAL_MS: u64 = 250;
+pub const UPPER_STOP_SETTLE_MS: u64 = 1150; // > AimDK 1000ms input_source_timeout_ms so upper_body stream expires cleanly before STAND_DEFAULT
+pub const STOP_CONVERGENCE_TIMEOUT_MS: u64 = 12000;
+pub const STOP_RETRY_INTERVAL_MS: u64 = 300;
 pub const MODE_TRANSITION_TIMEOUT_MS: u64 = 4000;
 pub const IPC_LOCOMOTION_WATCHDOG_MS: u64 = 300;
 pub const IPC_UPPER_WATCHDOG_MS: u64 = 1500;
@@ -1415,8 +1416,13 @@ impl X2StateMachine {
         let was_moving = self.state == X2RuntimeState::Locomotion
             || self.vel_published.iter().any(|v| v.abs() > 1e-6);
         let was_upper_streaming =
-            matches!(self.state, X2RuntimeState::UpperBodyActive | X2RuntimeState::HeadOnly)
-                && (self.upper_initialized || self.head_initialized);
+            (matches!(self.state, X2RuntimeState::UpperBodyActive | X2RuntimeState::HeadOnly)
+                && (self.upper_initialized || self.head_initialized))
+                || self
+                    .telemetry
+                    .mc
+                    .as_ref()
+                    .is_some_and(|m| m.action_desc == "UPPERBODY_REMOTE_SPLIT");
 
         // Step 2: send PNC TASK_REQUEST_STOP carrying tracked task_type=2, active_nav_task_id, active_nav_map_id
         actions.push(RosAction::PubPncTaskRequest {
@@ -1498,9 +1504,9 @@ impl X2StateMachine {
                 remaining_frames: ZERO_VEL_TAIL_FRAMES,
             });
         } else if was_upper_streaming {
-            // Let AimDK's /mc/upper_body_command stream window expire cleanly before requesting STAND_DEFAULT.
+            // Let AimDK's /mc/upper_body_command stream window (>1000ms timeout) expire cleanly before requesting STAND_DEFAULT.
             self.stop_phase = Some(StopPhase::WaitSettle {
-                until_ms: now_ms + 500,
+                until_ms: now_ms + UPPER_STOP_SETTLE_MS,
             });
         } else {
             let req_id = self.alloc_req_id();
@@ -3119,7 +3125,7 @@ mod tests {
         .unwrap();
         assert_eq!(sm.state, X2RuntimeState::UpperBodyActive);
 
-        // StopAndStand must wait 500ms settle window before calling SetMcAction(STAND_DEFAULT)
+        // StopAndStand must wait UPPER_STOP_SETTLE_MS settle window before calling SetMcAction(STAND_DEFAULT)
         let acts = sm
             .handle_command(
                 X2Command::StopAndStand {
@@ -3131,10 +3137,11 @@ mod tests {
             .unwrap();
         assert!(!acts.iter().any(|a| matches!(a, RosAction::SetMcAction { .. })));
 
-        // At 1600ms (after 500ms settle), emits SetMcAction(STAND_DEFAULT)
-        frame.mc.as_mut().unwrap().received_mono_ms = 1600;
-        sm.update_telemetry(frame.clone(), 1600);
-        let acts2 = sm.tick_50hz(1600);
+        // After UPPER_STOP_SETTLE_MS settle, emits SetMcAction(STAND_DEFAULT)
+        let settle_t = 1100 + UPPER_STOP_SETTLE_MS;
+        frame.mc.as_mut().unwrap().received_mono_ms = settle_t;
+        sm.update_telemetry(frame.clone(), settle_t);
+        let acts2 = sm.tick_50hz(settle_t);
         let req_id = match acts2.first() {
             Some(RosAction::SetMcAction { req_id, action_desc, .. }) => {
                 assert_eq!(action_desc, "STAND_DEFAULT");
@@ -3154,7 +3161,7 @@ mod tests {
                 message: "MotionBusy".into(),
                 payload: None,
             },
-            1620,
+            settle_t + 20,
         );
         let _ = sm.tick_50hz(1100 + STOP_CONVERGENCE_TIMEOUT_MS + 10);
         assert_eq!(sm.stop_state, StopState::StopFailed);
@@ -3165,10 +3172,11 @@ mod tests {
             .contains("stop_and_stand_mc_busy:code=9"));
 
         // Auto-recovers when hardware MC reaches STAND_DEFAULT
-        let mut stand_frame = fresh_telemetry(11000, STOW_ARM_POSE, [0.0, 0.0]);
+        let rec_t = 1100 + STOP_CONVERGENCE_TIMEOUT_MS + 2000;
+        let mut stand_frame = fresh_telemetry(rec_t, STOW_ARM_POSE, [0.0, 0.0]);
         stand_frame.mc.as_mut().unwrap().action_desc = "STAND_DEFAULT".into();
-        sm.update_telemetry(stand_frame, 11000);
-        let _ = sm.tick_50hz(11000);
+        sm.update_telemetry(stand_frame, rec_t);
+        let _ = sm.tick_50hz(rec_t);
         assert_eq!(sm.state, X2RuntimeState::IdleStand);
         assert_eq!(sm.stop_state, StopState::StoodStable);
         assert!(sm.stop_error.is_none());

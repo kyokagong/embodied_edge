@@ -28,8 +28,8 @@ allowed-tools:
    - **硬件开度证据**：`claw_feedback` 停在合理物体宽度区间（**未空合到底**，即显著高于闭合下限 `~0.05`，且未卡死在全开 `~1.0`）；
    - **抬起后视觉证据**：`x2_ik_run_grasp` 完成 8 cm 垂直抬升后，在下一轮自动附带的 `wrist_{left,right}_rgb` 微距图和 `front_center` 中眼图中，能清楚看到物体随夹爪离面悬空，而非留在原处。
 
-## 2. 腕部准星闭环与抬起验证后再搬运
-- **善用腕部 D405 微距准星**：每轮视觉观测均自动附带 `wrist_left_rgb` 与 `wrist_right_rgb`（夹爪从下方伸入，绿色抓口准星为 `GRASP(500,450)`）及实测 `left_tcp`/`right_tcp` 3D 坐标。推荐先用 `x2_ik_run_grasp(stage="pre_grasp")` 停在目标前，核对腕部准星偏差并用 `x2_arm_reach_pose(delta_base=...)` 做 `2~4cm` 小步对准，再调用 `x2_ik_run_grasp(stage="close_lift")` 原地闭爪验证并抬升。
+## 2. 俯视 + 腕部双视角闭环伺服与抬起验证后再搬运
+- **善用 `rgbd_rgb_zoom*` 俯视特写 + `wrist_{left,right}_rgb` 真实双指画面**：每轮抬臂观测均自动附带【42° 俯视 2.0× 特写 `rgbd_rgb_zoom*`（专门看手爪与目标在水平面上的 `±X` 前后与 `±Y` 左右位置）】以及【`wrist_{left,right}_rgb`（直接看画面下方伸出的真实两根黑色夹爪手指，专门看高度 `±Z` 与两指居中）】和实测 `left_tcp`/`right_tcp`。不依赖开环 3D 定位，直接通过双视角反复调用 `x2_arm_reach_pose(delta_base=..., claw=1.0)` 闭环逼近，双视角都确认两根张开手指已从两侧包住物体，再调用 `x2_ik_run_grasp(stage="close_lift")` 原地闭爪验证并抬升。
 - **严禁空抓盲抬**：若 `close_lift` 或 `full` 返回 `grasp_detected == false` 且 `stayed_near_target == true`，手臂会保持在目标附近不盲抬；此时先核对当前 `left_tcp`/`right_tcp` 高度与腕部图偏移做小步修正，**严禁在未看 `tcp` 坐标时叠加 `+0.15m~+0.25m` 向上增量把手臂抬到半空**。
 - 严禁在尚未看图确认物体悬空前，直接调用 `x2_set_mode(mode="stand")`、`x2_reset_neutral_stand`（会张爪！）或开始 `x2_locomotion_move`。
 - 若发现抓空或物体歪斜即将滑落：先原地张爪释放或回退安全高度，调用 `read_skill("grasp-geometry/SKILL.md")` 调整抓取点，再重新定位抓取。
@@ -41,11 +41,11 @@ allowed-tools:
 
 ## 4. 轻量证据账本（每步决策前心算核对）
 在每次决定下一步动作前，先核对 4 项最新实测证据：
-1. **目标位置证据**：最近一次 `x2_ik_locate_target` 的 `point_base_m`、`reachable`、叠加框是否准确套住目标主体（而非背景货架或相邻商品）。
-2. **当前本体状态**：当前处于 `stand` 还是 `upper_body`、哪侧手臂在活动、左右 `claw_feedback` 当前开度。
+1. **双视角对齐证据**：`rgbd_rgb_zoom*` 俯视图里两指是否在水平面（`X/Y`）已包住目标，且 `wrist_{arm}_rgb` 里目标是否在两指正中且高度（`Z`）平齐。
+2. **当前本体状态**：当前处于 `stand` 还是 `upper_body`、实测 `left_tcp`/`right_tcp`、左右 `claw_feedback` 当前开度。
 3. **阻塞/故障证据**：上一步是否出现 `collision_blocked`、IK 超差或关节跳变拒绝；若有，先按 `motion-recovery/SKILL.md` 分诊，禁止原参数盲目重发。
-4. **安全与权限证据**：若 `runtime_read_only == true` 或处于 `dry_run`，只做定位与规划预览，严禁宣称已完成真实抓取。
+4. **安全与权限证据**：若 `runtime_read_only == true` 或处于 `dry_run`，只做预览，严禁宣称已完成真实抓取。
 
-## 5. 停止边界与按需查阅
-- 同一位置连续 2 次抓取失败或碰撞阻断时，**立即停止原样重试**：先用 `read_skill` 查阅对应专项技能（`tool-selection` / `grasp-geometry` / `motion-recovery` / `reachability-and-recovery`），改变站位、视角或抓取点后再行动。
+## 5. 持续闭环微调与安全中断原则
+- 若闭爪抓空，系统会自动原地张爪停在目标附近（不会盲目撤回）；请直接结合 `rgbd_rgb_zoom*` 俯视图与 `wrist_{arm}_rgb` 真实双指画面判断偏差方向继续微调并重试，**不设“2 次失败就放弃”的限制**；仅当目标触及臂展极限或被障碍阻挡时，才按需微调底盘站位或换臂继续。
 - 收到任何急停或人声打断信号，立即调用 `robot_stop`。

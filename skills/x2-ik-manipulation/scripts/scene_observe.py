@@ -137,14 +137,17 @@ def observe_scene(cfg: dict, target_desc: str | None = None) -> dict:
         payload = {
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
-                "temperature": 0.0,
                 "thinkingConfig": {"thinkingBudget": 0},
             },
         }
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["x-goog-api-key"] = api_key
-        data = _post_vlm(url, payload, headers)
+        try:
+            data = _post_vlm(url, payload, headers)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")[:360]
+            raise RuntimeError(f"vlm_http_{e.code}:{body}") from e
         resp_parts = data["candidates"][0]["content"]["parts"]
         text = "\n".join(p.get("text", "") for p in resp_parts if not p.get("thought"))
     else:
@@ -155,24 +158,51 @@ def observe_scene(cfg: dict, target_desc: str | None = None) -> dict:
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         payload = {
             "model": model,
-            "temperature": 0.0,
             "messages": [{"role": "user", "content": content}],
         }
-        if provider != "amazon_bedrock":
+        if provider != "amazon_bedrock" and ("aliyuncs.com" in base_url or "qwen" in model.lower()):
             payload["enable_thinking"] = False
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         try:
             data = _post_vlm(url, payload, headers)
+            text = data["choices"][0]["message"].get("content") or ""
         except urllib.error.HTTPError as e:
-            if e.code in (400, 422):
+            err_body = e.read().decode("utf-8", errors="replace")[:360]
+            if e.code in (400, 422) and "enable_thinking" in payload:
                 payload.pop("enable_thinking", None)
-                data = _post_vlm(url, payload, headers)
+                try:
+                    data = _post_vlm(url, payload, headers)
+                    text = data["choices"][0]["message"].get("content") or ""
+                except urllib.error.HTTPError as e2:
+                    b2 = e2.read().decode("utf-8", errors="replace")[:360]
+                    raise RuntimeError(f"vlm_http_{e2.code}:{b2}") from e2
+            elif e.code == 400 and "/responses" in err_body:
+                resp_url = (
+                    base_url[:-len("/chat/completions")] + "/responses"
+                    if base_url.endswith("/chat/completions")
+                    else f"{base_url}/responses"
+                )
+                r_parts: list[dict] = [{"type": "input_text", "text": prompt}]
+                for _, img_bytes in images:
+                    b64 = base64.b64encode(img_bytes).decode("ascii")
+                    r_parts.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
+                r_payload = {"model": model, "input": [{"role": "user", "content": r_parts}]}
+                try:
+                    rdata = _post_vlm(resp_url, r_payload, headers)
+                except urllib.error.HTTPError as e2:
+                    b2 = e2.read().decode("utf-8", errors="replace")[:360]
+                    raise RuntimeError(f"vlm_http_{e2.code}:{b2}") from e2
+                chunks = []
+                for item in rdata.get("output") or []:
+                    if item.get("type") == "message":
+                        for c in item.get("content") or []:
+                            if c.get("type") in ("output_text", "text") and c.get("text"):
+                                chunks.append(c["text"])
+                text = "\n".join(chunks) or str(rdata.get("output_text") or "")
             else:
-                body = e.read().decode("utf-8", errors="replace")[:240]
-                raise RuntimeError(f"vlm_http_{e.code}:{body}") from e
-        text = data["choices"][0]["message"].get("content") or ""
+                raise RuntimeError(f"vlm_http_{e.code}:{err_body}") from e
 
     match = re.search(r"\{.*\}", text, re.S)
     if not match:

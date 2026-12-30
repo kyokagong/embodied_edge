@@ -223,15 +223,26 @@ def intersect_bottom_ray_with_plane(
     if not (0.20 <= t_hit <= 1.85):
         return {"ok": False, "reason": "intersection_out_of_range", "t_hit_m": round(float(t_hit), 4)}
     p_base_contact = bottom_ray_origin + t_hit * bottom_ray_dir
-    # Project the horizontal depth of the contact point onto the waist ray
-    t_waist = float(np.dot(p_base_contact - waist_ray_origin, waist_ray_dir))
+    # Match horizontal XY position of the upright object standing at p_base_contact
+    # (3D dot product onto a downward-tilted waist ray overestimates t by +5..7 cm!).
+    d_xy = np.asarray(waist_ray_dir[:2], dtype=np.float64)
+    d_xy_norm2 = float(np.dot(d_xy, d_xy))
+    rel_xy = np.asarray(p_base_contact[:2] - waist_ray_origin[:2], dtype=np.float64)
+    if d_xy_norm2 > 0.015:
+        t_waist = float(np.dot(rel_xy, d_xy) / d_xy_norm2)
+    else:
+        t_waist = float(np.dot(p_base_contact - waist_ray_origin, waist_ray_dir))
     if not (0.20 <= t_waist <= 1.85):
-        return {"ok": False, "reason": "waist_proj_out_of_range"}
+        return {"ok": False, "reason": "waist_proj_out_of_range", "t_waist_m": round(float(t_waist), 4)}
+    p_waist_at_t = waist_ray_origin + t_waist * waist_ray_dir
+    lateral_err_m = float(np.hypot(p_waist_at_t[0] - p_base_contact[0], p_waist_at_t[1] - p_base_contact[1]))
     return {
         "ok": True,
         "t_m": float(t_waist),
         "t_bottom_hit_m": round(float(t_hit), 4),
         "p_contact_base_m": [round(float(v), 4) for v in p_base_contact],
+        "p_waist_proj_base_m": [round(float(v), 4) for v in p_waist_at_t],
+        "lateral_err_m": round(lateral_err_m, 4),
         "z_shelf_m": round(float(p_base_contact[2]), 4),
         "cos_incidence": round(float(-denom), 4),
     }
@@ -311,8 +322,11 @@ def extract_lidar_ray_target_depth(
             "spread_m": round(spread_m, 4),
         }
 
-    # Estimate front-surface point median and confidence
+    # Estimate front-surface point median, camera-ray-to-LiDAR residual (extrinsic bias probe!), and confidence
     p_med = np.median(inlier_p, axis=0)
+    p_on_ray = ray_origin_base + best_t * ray_dir_base
+    delta_xyz = p_med - p_on_ray
+    ray_perp_m = float(np.linalg.norm(delta_xyz))
     conf = float(np.clip(0.62 + 0.018 * min(int(inlier_t.size), 18) - spread_m * 4.5, 0.50, 0.94))
     return {
         "ok": True,
@@ -322,6 +336,8 @@ def extract_lidar_ray_target_depth(
         "total_cone_points": int(hits_t.size),
         "spread_m": round(spread_m, 4),
         "p_surface_base_m": [round(float(v), 4) for v in p_med],
+        "ray_to_lidar_perp_m": round(ray_perp_m, 4),
+        "ray_to_lidar_delta_xyz_m": [round(float(v), 4) for v in delta_xyz],
         "depth_source": "lidar_dense_cone_cluster",
     }
 
@@ -330,24 +346,120 @@ def fuse_stereo_and_lidar_depth(
     stereo_res: dict | None,
     lidar_res: dict | None,
     plane_hit: dict | None = None,
+    rgbd_res: dict | None = None,
 ) -> dict:
-    """Joint Plan A (Neural/SGBM Stereo) + Plan B (Multi-frame E1R Cone + Shelf Plane) depth fusion.
-
-    Design invariants:
-    - When stereo & LiDAR agree (<= 4.5 cm): inverse-variance weighted fusion.
-    - When moderate bias (4.5..14 cm): cross-check with shelf plane; detect transparent bleed-through
-      vs shelf-lip graze; prefer corroborated sensor or bias-anchored blend.
-    - When severe mismatch (> 14 cm): use shelf plane tie-breaker or strong foreground/transparency rules;
-      never blindly average two incompatible depths!
-    - When one modality fails: cleanly rescue with the other if high-confidence, else fail-closed.
+    """Joint Plan A (Virtual-Pinhole Neural/SGBM Stereo) + Plan B (Multi-frame E1R Cone + Shelf Plane)
+    + optional Plan C (Downward Head RGB-D Active Depth) tri-modal depth fusion with structured arbitration.
     """
     st_ok = bool(stereo_res and stereo_res.get("ok") and stereo_res.get("t_m") is not None)
     li_ok = bool(lidar_res and lidar_res.get("ok") and lidar_res.get("t_m") is not None)
     pl_ok = bool(plane_hit and plane_hit.get("ok") and plane_hit.get("t_m") is not None)
+    rg_ok = bool(rgbd_res and rgbd_res.get("ok") and rgbd_res.get("t_m") is not None)
+
+    t_s = float(stereo_res["t_m"]) if st_ok else None
+    t_l = float(lidar_res["t_m"]) if li_ok else None
+    t_r = float(rgbd_res["t_m"]) if rg_ok else None
+    t_p = float(plane_hit["t_m"]) if pl_ok else None
+    rgbd_reason = str((rgbd_res or {}).get("reason") or "")
+
+    active_modalities: list[str] = []
+    if rg_ok:
+        active_modalities.append("rgbd")
+    if st_ok:
+        active_modalities.append("stereo")
+    if li_ok:
+        active_modalities.append("lidar")
+    if pl_ok:
+        active_modalities.append("plane")
+
+    rejected_modalities: dict[str, str] = {}
+    if not st_ok:
+        rejected_modalities["stereo"] = str((stereo_res or {}).get("reason") or "stereo_unavailable")
+    if not li_ok:
+        rejected_modalities["lidar"] = str((lidar_res or {}).get("reason") or "lidar_unavailable")
+    if rgbd_res is not None and not rg_ok:
+        rejected_modalities["rgbd"] = rgbd_reason or "rgbd_unavailable"
+
+    degraded_modalities = [m for m in ("stereo", "lidar", "rgbd") if m in rejected_modalities]
+    regime = "close_rgbd_authority" if (rg_ok and t_r < 0.60) else "mid_far_stereo_lidar_authority"
+    raw_t_m = {
+        "stereo": round(t_s, 4) if t_s is not None else None,
+        "lidar": round(t_l, 4) if t_l is not None else None,
+        "rgbd": round(t_r, 4) if t_r is not None else None,
+        "plane": round(t_p, 4) if t_p is not None else None,
+    }
+
+    res = _fuse_stereo_and_lidar_depth_core(
+        stereo_res=stereo_res,
+        lidar_res=lidar_res,
+        plane_hit=plane_hit,
+        rgbd_res=rgbd_res,
+    )
+
+    cw = res.get("conflict_warning")
+    if not cw:
+        prim = [(name, val) for name, val in (("stereo", t_s), ("rgbd", t_r), ("lidar", t_l)) if val is not None]
+        worst_pair = None
+        worst_diff = 0.0
+        for i in range(len(prim)):
+            for j in range(i + 1, len(prim)):
+                d = abs(prim[i][1] - prim[j][1])
+                if d > worst_diff:
+                    worst_diff = d
+                    worst_pair = (prim[i][0], prim[j][0], d)
+        if worst_pair is not None and worst_diff > 0.055:
+            n1, n2, d = worst_pair
+            mm = int(round(d * 1000.0))
+            note = res.get("fusion_mode") or res.get("depth_source") or "arbitrated"
+            cw = f"{n1}_vs_{n2}_diff_{mm}mm: {note}"
+
+    out = dict(res)
+    out["conflict_warning"] = cw
+    out["degraded_modalities"] = degraded_modalities
+    out["arbitration"] = {
+        "regime": regime,
+        "active_modalities": active_modalities,
+        "rejected_modalities": rejected_modalities,
+        "degraded_modalities": degraded_modalities,
+        "raw_t_m": raw_t_m,
+        "conflict_warning": cw,
+        "selected_source": out.get("depth_source"),
+    }
+    return out
+
+
+def _fuse_stereo_and_lidar_depth_core(
+    stereo_res: dict | None,
+    lidar_res: dict | None,
+    plane_hit: dict | None = None,
+    rgbd_res: dict | None = None,
+) -> dict:
+    """Joint Plan A (Virtual-Pinhole Neural/SGBM Stereo) + Plan B (Multi-frame E1R Cone + Shelf Plane)
+    + optional Plan C (Downward Head RGB-D Active Depth) tri-modal depth fusion.
+
+    Design invariants:
+    - When RGB-D is also available (tabletop/box/lower-shelf inside 43 deg FoV):
+      uses 3-way or 2-of-3 consensus voting to isolate and reject single-sensor outliers
+      (e.g., transparent bleed-through, stereo epipolar bias, or LiDAR grazing).
+    - Neural stereo confidence is gated by photometric warp consistency (`photo_consistency`):
+      hallucinated smooth disparities with low photometric warp NEVER override LiDAR or RGB-D.
+    - When stereo & LiDAR agree (<= 4.5 cm): inverse-variance weighted fusion.
+    - When severe mismatch (> 14 cm): never blindly average incompatible depths.
+    - When one modality fails: cleanly rescue with surviving high-confidence modalities, else fail-closed.
+    """
+    st_ok = bool(stereo_res and stereo_res.get("ok") and stereo_res.get("t_m") is not None)
+    li_ok = bool(lidar_res and lidar_res.get("ok") and lidar_res.get("t_m") is not None)
+    pl_ok = bool(plane_hit and plane_hit.get("ok") and plane_hit.get("t_m") is not None)
+    rg_ok = bool(rgbd_res and rgbd_res.get("ok") and rgbd_res.get("t_m") is not None)
 
     t_s = float(stereo_res["t_m"]) if st_ok else None
     sc_s = float(stereo_res.get("score") or 0.70) if st_ok else 0.0
     sp_s = float(stereo_res.get("spread_m") or 0.02) if st_ok else 9.9
+    photo_s = stereo_res.get("photo_consistency") if st_ok else None
+    photo_s_val = float(photo_s) if photo_s is not None else None
+    # Photometric consistency gate: if photometric warp is explicitly reported and weak (<0.55),
+    # neural stereo must NOT override physical range sensors (LiDAR / active RGB-D).
+    stereo_photo_strong = (photo_s_val is None) or (photo_s_val >= 0.58)
     is_neural = bool(stereo_res and stereo_res.get("neural_stereo"))
     src_s = str((stereo_res or {}).get("depth_source") or "stereo")
 
@@ -356,18 +468,237 @@ def fuse_stereo_and_lidar_depth(
     in_l = int(lidar_res.get("inliers") or 0) if li_ok else 0
     sp_l = float(lidar_res.get("spread_m") or 0.02) if li_ok else 9.9
 
+    t_r = float(rgbd_res["t_m"]) if rg_ok else None
+    sc_r = float(rgbd_res.get("score") or 0.80) if rg_ok else 0.0
+    sp_r = float(rgbd_res.get("spread_m") or 0.012) if rg_ok else 9.9
+    rgbd_reason = str((rgbd_res or {}).get("reason") or "")
+    rgbd_hit_own_arm = (not rg_ok) and (rgbd_reason == "rgbd_hit_own_arm")
+
     t_p = float(plane_hit["t_m"]) if pl_ok else None
 
-    # Case 1: Both Plan A (stereo) and Plan B (E1R cone cluster) succeeded
+    def _sig_stereo() -> float:
+        base = (0.011 if is_neural else 0.018) * max(0.7, (float(t_s) / 0.65) ** 2) + 0.5 * sp_s
+        if photo_s_val is not None and photo_s_val < 0.65:
+            base *= 1.0 + 2.5 * (0.65 - max(0.0, photo_s_val))
+        return base
+
+    def _sig_lidar() -> float:
+        return 0.016 + 0.5 * sp_l
+
+    def _sig_rgbd() -> float:
+        return 0.009 * max(0.7, float(t_r) / 0.60) + 0.5 * sp_r
+
+    def _inv_var_blend(items: list[tuple[str, float, float]]) -> tuple[float, dict[str, float]]:
+        ws = [(name, val, 1.0 / max(1e-6, sig * sig)) for name, val, sig in items]
+        w_sum = sum(w for _, _, w in ws)
+        t_out = sum(val * w for _, val, w in ws) / max(1e-9, w_sum)
+        return float(t_out), {name: round(w / max(1e-9, w_sum), 3) for name, _, w in ws}
+
+    # Case 0: Tri-Modal / RGB-D-augmented fusion when Head RGB-D active depth succeeded (tabletop / lower shelf)
+    if rg_ok:
+        if st_ok and li_ok:
+            d_sl = abs(t_s - t_l)
+            d_sr = abs(t_s - t_r)
+            d_lr = abs(t_l - t_r)
+            # 0a) All 3 physical sensors agree closely -> gold-standard tri-modal inverse-variance fusion
+            if max(d_sl, d_sr, d_lr) <= 0.055:
+                t_f, wmap = _inv_var_blend([("stereo", t_s, _sig_stereo()), ("lidar", t_l, _sig_lidar()), ("rgbd", t_r, _sig_rgbd())])
+                return {
+                    "ok": True,
+                    "t_m": t_f,
+                    "score": round(min(0.99, max(sc_s, sc_l, sc_r) + 0.08), 3),
+                    "depth_source": "plan_abc_tri_modal_fused",
+                    "fusion_mode": "tri_modal_agreement",
+                    "stereo_lidar_diff_m": round(t_s - t_l, 4),
+                    "stereo_rgbd_diff_m": round(t_s - t_r, 4),
+                    "lidar_rgbd_diff_m": round(t_l - t_r, 4),
+                    "weights": wmap,
+                }
+            # 0b) 2-of-3 consensus voting cleanly rejects any single outlier sensor!
+            pairs = [
+                (d_lr, ("lidar", t_l, _sig_lidar(), sc_l), ("rgbd", t_r, _sig_rgbd(), sc_r), "stereo", "plan_abc_consensus_rgbd_lidar"),
+                (d_sr, ("stereo", t_s, _sig_stereo(), sc_s), ("rgbd", t_r, _sig_rgbd(), sc_r), "lidar", "plan_abc_consensus_stereo_rgbd"),
+                (d_sl, ("stereo", t_s, _sig_stereo(), sc_s), ("lidar", t_l, _sig_lidar(), sc_l), "rgbd", "plan_abc_consensus_stereo_lidar"),
+            ]
+            pairs.sort(key=lambda x: x[0])
+            best_d, m1, m2, outlier_name, tag = pairs[0]
+            if best_d <= 0.050:
+                t_f, wmap = _inv_var_blend([(m1[0], m1[1], m1[2]), (m2[0], m2[1], m2[2])])
+                return {
+                    "ok": True,
+                    "t_m": t_f,
+                    "score": round(min(0.97, max(m1[3], m2[3]) + 0.05), 3),
+                    "depth_source": tag,
+                    "fusion_mode": f"two_of_three_consensus_reject_{outlier_name}",
+                    "rejected_outlier": outlier_name,
+                    "stereo_lidar_diff_m": round(t_s - t_l, 4),
+                    "stereo_rgbd_diff_m": round(t_s - t_r, 4),
+                    "lidar_rgbd_diff_m": round(t_l - t_r, 4),
+                    "weights": wmap,
+                }
+            # 0c) All 3 disagree (>5cm): tie-break with shelf plane if available, else prefer tight close RGB-D
+            if pl_ok:
+                cands = [
+                    (abs(t_r - t_p), t_r, sc_r, "plan_abc_plane_tiebreak_rgbd"),
+                    (abs(t_l - t_p), t_l, sc_l, "plan_abc_plane_tiebreak_lidar"),
+                    (abs(t_s - t_p), t_s, sc_s, "plan_abc_plane_tiebreak_stereo"),
+                ]
+                cands.sort(key=lambda x: x[0])
+                if cands[0][0] <= 0.055:
+                    return {
+                        "ok": True,
+                        "t_m": float(0.82 * cands[0][1] + 0.18 * t_p),
+                        "score": round(min(0.94, cands[0][2] + 0.02), 3),
+                        "depth_source": cands[0][3],
+                        "fusion_mode": "tri_modal_plane_tiebreak",
+                        "stereo_lidar_diff_m": round(t_s - t_l, 4),
+                        "stereo_rgbd_diff_m": round(t_s - t_r, 4),
+                        "lidar_rgbd_diff_m": round(t_l - t_r, 4),
+                    }
+            # Prefer tight close active RGB-D over uncorroborated/low-photo stereo
+            if sp_r <= 0.018 and t_r <= 1.25 and (not stereo_photo_strong or sc_r >= sc_s):
+                return {
+                    "ok": True,
+                    "t_m": float(t_r),
+                    "score": round(max(0.65, sc_r - 0.05), 3),
+                    "depth_source": "plan_c_rgbd_preferred_on_disagreement",
+                    "fusion_mode": "tri_modal_rgbd_fallback",
+                    "stereo_lidar_diff_m": round(t_s - t_l, 4),
+                    "stereo_rgbd_diff_m": round(t_s - t_r, 4),
+                    "lidar_rgbd_diff_m": round(t_l - t_r, 4),
+                }
+
+        elif st_ok and not li_ok:
+            diff_sr = t_s - t_r
+            if abs(diff_sr) <= 0.045:
+                t_f, wmap = _inv_var_blend([("stereo", t_s, _sig_stereo()), ("rgbd", t_r, _sig_rgbd())])
+                return {
+                    "ok": True,
+                    "t_m": t_f,
+                    "score": round(min(0.97, max(sc_s, sc_r) + 0.06), 3),
+                    "depth_source": "plan_ac_stereo_rgbd_fused",
+                    "fusion_mode": "stereo_rgbd_agreement",
+                    "stereo_lidar_diff_m": None,
+                    "stereo_rgbd_diff_m": round(diff_sr, 4),
+                    "weights": wmap,
+                }
+            if pl_ok:
+                if abs(t_r - t_p) <= 0.05 and abs(t_r - t_p) + 0.025 < abs(t_s - t_p):
+                    return {
+                        "ok": True,
+                        "t_m": float(0.80 * t_r + 0.20 * t_p),
+                        "score": round(min(0.95, sc_r + 0.03), 3),
+                        "depth_source": "plan_ac_plane_corroborated_rgbd",
+                        "fusion_mode": "plane_tiebreak_rgbd",
+                        "stereo_lidar_diff_m": None,
+                        "stereo_rgbd_diff_m": round(diff_sr, 4),
+                    }
+                if abs(t_s - t_p) <= 0.05 and abs(t_s - t_p) + 0.025 < abs(t_r - t_p):
+                    return {
+                        "ok": True,
+                        "t_m": float(0.80 * t_s + 0.20 * t_p),
+                        "score": round(min(0.95, sc_s + 0.03), 3),
+                        "depth_source": "plan_ac_plane_corroborated_stereo",
+                        "fusion_mode": "plane_tiebreak_stereo",
+                        "stereo_lidar_diff_m": None,
+                        "stereo_rgbd_diff_m": round(diff_sr, 4),
+                    }
+            # Active RGB-D wins over low-photometric stereo or stereo bleed-through
+            if (not stereo_photo_strong or diff_sr > 0.06) and sp_r <= 0.020 and t_r <= 1.25:
+                return {
+                    "ok": True,
+                    "t_m": float(t_r),
+                    "score": round(sc_r, 3),
+                    "depth_source": "plan_c_rgbd_over_stereo_bleed",
+                    "fusion_mode": "rgbd_over_weak_or_far_stereo",
+                    "stereo_lidar_diff_m": None,
+                    "stereo_rgbd_diff_m": round(diff_sr, 4),
+                }
+            if is_neural and stereo_photo_strong and sc_s >= 0.80 and sp_s <= 0.020 and diff_sr < -0.05:
+                return {
+                    "ok": True,
+                    "t_m": float(t_s),
+                    "score": round(sc_s, 3),
+                    "depth_source": "plan_a_neural_stereo_over_rgbd_bleed",
+                    "fusion_mode": "neural_stereo_over_rgbd_transparent_bleed",
+                    "stereo_lidar_diff_m": None,
+                    "stereo_rgbd_diff_m": round(diff_sr, 4),
+                }
+            # Close-regime RGB-D authority (< 0.60m): prefer RGB-D on >55mm conflict and never silently average
+            if t_r < 0.60 and abs(diff_sr) > 0.055:
+                return {
+                    "ok": True,
+                    "t_m": float(t_r),
+                    "score": round(max(0.62, sc_r - 0.03), 3),
+                    "depth_source": "plan_c_rgbd_preferred",
+                    "fusion_mode": "preferred_rgbd_in_close_regime",
+                    "stereo_lidar_diff_m": None,
+                    "stereo_rgbd_diff_m": round(diff_sr, 4),
+                    "conflict_warning": f"stereo_vs_rgbd_diff_{int(round(abs(diff_sr)*1000))}mm: preferred_rgbd_in_close_regime",
+                }
+            return {
+                "ok": True,
+                "t_m": float(t_r if (t_r < 0.60 or sc_r >= sc_s) else t_s),
+                "score": round(max(0.58, min(sc_r, sc_s)), 3),
+                "depth_source": "plan_c_rgbd_preferred" if (t_r < 0.60 or sc_r >= sc_s) else src_s,
+                "fusion_mode": "preferred_rgbd_in_close_regime" if t_r < 0.60 else "stereo_rgbd_higher_conf",
+                "stereo_lidar_diff_m": None,
+                "stereo_rgbd_diff_m": round(diff_sr, 4),
+            }
+
+        elif li_ok and not st_ok:
+            diff_lr = t_l - t_r
+            if abs(diff_lr) <= 0.050:
+                t_f, wmap = _inv_var_blend([("lidar", t_l, _sig_lidar()), ("rgbd", t_r, _sig_rgbd())])
+                return {
+                    "ok": True,
+                    "t_m": t_f,
+                    "score": round(min(0.96, max(sc_l, sc_r) + 0.05), 3),
+                    "depth_source": "plan_bc_rgbd_lidar_fused",
+                    "fusion_mode": "rgbd_lidar_agreement",
+                    "stereo_lidar_diff_m": None,
+                    "lidar_rgbd_diff_m": round(diff_lr, 4),
+                    "weights": wmap,
+                }
+            return {
+                "ok": True,
+                "t_m": float(t_r if (sp_r <= 0.020 and sc_r >= sc_l) else t_l),
+                "score": round(max(sc_r, sc_l) - 0.04, 3),
+                "depth_source": "plan_c_rgbd_rescue" if (sp_r <= 0.020 and sc_r >= sc_l) else "plan_b_lidar_cone_rescue",
+                "fusion_mode": "rgbd_lidar_fallback",
+                "stereo_lidar_diff_m": None,
+                "lidar_rgbd_diff_m": round(diff_lr, 4),
+            }
+
+        else:
+            # Only RGB-D succeeded (both stereo & LiDAR failed)
+            if pl_ok and abs(t_r - t_p) <= 0.055:
+                return {
+                    "ok": True,
+                    "t_m": float(0.80 * t_r + 0.20 * t_p),
+                    "score": round(min(0.95, sc_r + 0.04), 3),
+                    "depth_source": "plan_c_rgbd_plane_verified",
+                    "fusion_mode": "rgbd_plus_shelf_plane",
+                    "stereo_lidar_diff_m": None,
+                }
+            return {
+                "ok": True,
+                "t_m": float(t_r),
+                "score": round(sc_r, 3),
+                "depth_source": "plan_c_rgbd_rescue",
+                "fusion_mode": "rgbd_only",
+                "stereo_lidar_diff_m": None,
+            }
+
+    # Case 1: Both Plan A (stereo) and Plan B (E1R cone cluster) succeeded (no RGB-D in FoV, e.g. upper shelf)
     if st_ok and li_ok:
         diff = t_s - t_l
         abs_diff = abs(diff)
 
         # 1a) Tight agreement (<= 4.5cm): inverse-variance weighted fusion
         if abs_diff <= 0.045:
-            # Stereo variance scales with Z^2; neural stereo is ~2x tighter than SGBM at close range
-            sig_s = (0.011 if is_neural else 0.018) * max(0.7, (t_s / 0.65) ** 2) + 0.5 * sp_s
-            sig_l = 0.016 + 0.5 * sp_l
+            sig_s = _sig_stereo()
+            sig_l = _sig_lidar()
             w_s = 1.0 / max(1e-6, sig_s * sig_s)
             w_l = 1.0 / max(1e-6, sig_l * sig_l)
             t_fused = (w_s * t_s + w_l * t_l) / (w_s + w_l)
@@ -407,8 +738,8 @@ def fuse_stereo_and_lidar_depth(
                         "stereo_lidar_diff_m": round(diff, 4),
                     }
 
-            # Transparent bottle bleed-through: stereo slightly farther than solid E1R return
-            if diff > 0.045 and in_l >= 6 and (not is_neural or sc_s < 0.80):
+            # Transparent bottle bleed-through or weak photometric neural stereo: anchor strongly to E1R foreground
+            if diff > 0.045 and in_l >= 6 and (not is_neural or not stereo_photo_strong or sc_s < 0.80):
                 t_anchor = 0.25 * t_s + 0.75 * t_l
                 return {
                     "ok": True,
@@ -419,14 +750,26 @@ def fuse_stereo_and_lidar_depth(
                     "stereo_lidar_diff_m": round(diff, 4),
                 }
 
-            # High-confidence neural stereo with tight spread (likely LiDAR grazed shelf lip or back wall)
-            if is_neural and sc_s >= 0.80 and sp_s <= 0.020:
+            # High-confidence photometrically verified neural stereo with tight spread
+            if is_neural and stereo_photo_strong and sc_s >= 0.80 and sp_s <= 0.020:
                 return {
                     "ok": True,
                     "t_m": float(t_s),
                     "score": round(sc_s, 3),
                     "depth_source": "plan_a_neural_stereo_preferred",
                     "fusion_mode": "high_conf_neural_stereo",
+                    "stereo_lidar_diff_m": round(diff, 4),
+                }
+
+            # If neural stereo has weak photometric match, favor LiDAR in moderate disagreement
+            if not stereo_photo_strong and in_l >= 5:
+                t_blend = 0.25 * t_s + 0.75 * t_l
+                return {
+                    "ok": True,
+                    "t_m": float(t_blend),
+                    "score": round(max(0.65, sc_l), 3),
+                    "depth_source": "plan_ab_lidar_over_low_photo_stereo",
+                    "fusion_mode": "low_photo_stereo_lidar_anchor",
                     "stereo_lidar_diff_m": round(diff, 4),
                 }
 
@@ -475,8 +818,8 @@ def fuse_stereo_and_lidar_depth(
                 "stereo_lidar_diff_m": round(diff, 4),
             }
 
-        # Opposite case: E1R penetrated transparent bottle to back of shelf while neural stereo locked cleanly on bottle
-        if diff < -0.14 and is_neural and sc_s >= 0.78 and sp_s <= 0.022 and t_s <= 1.25:
+        # Opposite case: E1R penetrated transparent bottle to back of shelf while photometrically verified neural stereo locked on bottle
+        if diff < -0.14 and is_neural and stereo_photo_strong and sc_s >= 0.78 and sp_s <= 0.022 and t_s <= 1.25:
             return {
                 "ok": True,
                 "t_m": float(t_s),
@@ -487,7 +830,7 @@ def fuse_stereo_and_lidar_depth(
             }
 
         # Fallback to stronger confidence modality with explicit warning
-        if is_neural and sc_s >= sc_l + 0.05:
+        if is_neural and stereo_photo_strong and sc_s >= sc_l + 0.05:
             return {
                 "ok": True,
                 "t_m": float(t_s),
@@ -548,6 +891,21 @@ def fuse_stereo_and_lidar_depth(
             }
 
     # Case 4: Both stereo and LiDAR cone failed -> Shelf-plane bottom-ray intersection rescue (transparent glass/PET)
+    # Hard gate: when RGB-D failed specifically because the robot's OWN ARM occluded the head view
+    # (`rgbd_hit_own_arm`), NEVER fall back to an uncorroborated shelf-plane ray intersection!
+    if rgbd_hit_own_arm:
+        return {
+            "ok": False,
+            "t_m": None,
+            "score": 0.0,
+            "error": "head_view_occluded_by_arm",
+            "occluding_arm": (rgbd_res or {}).get("occluding_arm"),
+            "recommended_next_tool": "x2_wrist_measure_gap",
+            "depth_source": "rejected_rgbd_hit_own_arm_no_plane_rescue",
+            "fusion_mode": "rejected_arm_occlusion",
+            "stereo_lidar_diff_m": None,
+        }
+
     if pl_ok and float(plane_hit.get("cos_incidence") or 0.0) >= 0.22:
         return {
             "ok": True,

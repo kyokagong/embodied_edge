@@ -32,7 +32,17 @@ import urllib.request
 import numpy as np
 import yaml
 
-from common import ARM_JOINT_NAMES, ControlCoreHttp, extract_body_q_map, load_calibration_yaml, load_yaml_config, resolve_path
+from common import (
+    ARM_JOINT_NAMES,
+    WAIST_JOINT_NAMES,
+    ControlCoreHttp,
+    append_probe_jsonl,
+    extract_body_q_map,
+    extract_waist_q_map,
+    load_calibration_yaml,
+    load_yaml_config,
+    resolve_path,
+)
 from kinematics import build_x2_kinematics, make_transform
 from lidar_fusion import (
     extract_lidar_ray_target_depth,
@@ -143,21 +153,23 @@ def detect_2d_target(rgb_bytes: bytes, target_desc: str, width: int, height: int
                 }
             ],
             "generationConfig": {
-                "temperature": 0.0,
                 "thinkingConfig": {"thinkingBudget": 0},
             },
         }
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["x-goog-api-key"] = api_key
-        data = _post_vlm(url, payload, headers)
+        try:
+            data = _post_vlm(url, payload, headers)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")[:360]
+            raise RuntimeError(f"vlm_http_{e.code}:{body}") from e
         parts = data["candidates"][0]["content"]["parts"]
         text = "\n".join(p.get("text", "") for p in parts if not p.get("thought"))
     else:
         url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
         payload = {
             "model": model,
-            "temperature": 0.0,
             "messages": [
                 {
                     "role": "user",
@@ -168,21 +180,26 @@ def detect_2d_target(rgb_bytes: bytes, target_desc: str, width: int, height: int
                 }
             ],
         }
-        if provider != "amazon_bedrock":
+        if provider != "amazon_bedrock" and ("aliyuncs.com" in base_url or "qwen" in model.lower()):
             payload["enable_thinking"] = False
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         try:
             data = _post_vlm(url, payload, headers)
+            text = data["choices"][0]["message"].get("content") or ""
         except urllib.error.HTTPError as e:
-            if e.code in (400, 422):
+            err_body = e.read().decode("utf-8", errors="replace")[:360]
+            if e.code in (400, 422) and "enable_thinking" in payload:
                 payload.pop("enable_thinking", None)
-                data = _post_vlm(url, payload, headers)
+                try:
+                    data = _post_vlm(url, payload, headers)
+                    text = data["choices"][0]["message"].get("content") or ""
+                except urllib.error.HTTPError as e2:
+                    b2 = e2.read().decode("utf-8", errors="replace")[:360]
+                    raise RuntimeError(f"vlm_http_{e2.code}:{b2}") from e2
             else:
-                body = e.read().decode("utf-8", errors="replace")[:240]
-                raise RuntimeError(f"vlm_http_{e.code}:{body}") from e
-        text = data["choices"][0]["message"].get("content") or ""
+                raise RuntimeError(f"vlm_http_{e.code}:{err_body}") from e
 
     match = re.search(r"\{.*\}", text, re.S)
     if not match:
@@ -256,22 +273,62 @@ def load_head_camera_correction(camera_name: str) -> tuple[np.ndarray, bool]:
     return np.eye(4, dtype=np.float64), False
 
 
-def load_head_camera_extrinsic_spec(camera_name: str) -> tuple[np.ndarray, bool, str]:
-    """Load calibrated camera transform and its reference frame ('head_pitch_link' or 'base_link')."""
+def load_head_camera_extrinsic_spec_with_meta(
+    camera_name: str,
+) -> tuple[np.ndarray, bool, str, str | None]:
+    """Load calibrated camera transform, its reference frame ('head_pitch_link' or 'base_link'),
+    and an optional physical-gate rejection reason.
+
+    Physical sanity gates:
+      - `head_pitch_link` (6-DOF hand-eye mount): translation norm must be <= 0.30 m.
+      - `base_link` (legacy residual alignment): translation norm must be <= 0.035 m and
+        rotation norm <= 0.12 rad; larger values indicate corrupted legacy cross-camera alignment
+        (e.g. -7.6 cm shift) and are automatically rejected back to nominal URDF.
+    """
     from common import load_calibration_yaml
 
     data, _ = load_calibration_yaml("head_cameras_extrinsics.yaml")
     if not data.get("calibrated"):
-        return np.eye(4, dtype=np.float64), False, "base_link"
+        return np.eye(4, dtype=np.float64), False, "base_link", None
     cam_entry = (data.get("cameras") or {}).get(camera_name)
     if not isinstance(cam_entry, dict):
-        return np.eye(4, dtype=np.float64), False, "base_link"
-    T = make_transform(
-        cam_entry.get("translation_m", [0.0, 0.0, 0.0]),
-        cam_entry.get("rpy_rad", [0.0, 0.0, 0.0]),
-    )
+        return np.eye(4, dtype=np.float64), False, "base_link", None
+    t_raw = cam_entry.get("translation_m", [0.0, 0.0, 0.0])
+    rpy_raw = cam_entry.get("rpy_rad", [0.0, 0.0, 0.0])
+    t_norm = float(np.linalg.norm(np.asarray(t_raw, dtype=np.float64)))
+    rpy_norm = float(np.linalg.norm(np.asarray(rpy_raw, dtype=np.float64)))
     frame = str(cam_entry.get("frame") or data.get("extrinsics_frame") or "base_link")
-    return T, True, frame
+    if frame == "head_pitch_link":
+        if t_norm > 0.30:
+            return (
+                np.eye(4, dtype=np.float64),
+                False,
+                "base_link",
+                f"head_pitch_link_translation_exceeds_300mm:{t_norm * 1000.0:.1f}mm",
+            )
+    else:
+        if t_norm > 0.035:
+            return (
+                np.eye(4, dtype=np.float64),
+                False,
+                "base_link",
+                "legacy_base_link_translation_exceeds_35mm",
+            )
+        if rpy_norm > 0.12:
+            return (
+                np.eye(4, dtype=np.float64),
+                False,
+                "base_link",
+                "legacy_base_link_rotation_exceeds_120mrad",
+            )
+    T = make_transform(t_raw, rpy_raw)
+    return T, True, frame, None
+
+
+def load_head_camera_extrinsic_spec(camera_name: str) -> tuple[np.ndarray, bool, str]:
+    """Load calibrated camera transform and its reference frame ('head_pitch_link' or 'base_link')."""
+    T, is_cal, frame, _ = load_head_camera_extrinsic_spec_with_meta(camera_name)
+    return T, is_cal, frame
 
 
 def upright_to_raw_180(u: int, v: int, bbox: list[int], width: int, height: int) -> tuple[int, int, list[int]]:
@@ -292,18 +349,47 @@ def cam_to_base(
     head_pitch: float,
     T_cam_corr: np.ndarray | None = None,
     cam_frame: str | None = None,
+    waist_q: dict[str, float] | None = None,
 ) -> np.ndarray:
     """Transform camera optical 3D point p_cam (+X right, +Y down, +Z forward) to base_link."""
     kin = build_x2_kinematics(cfg)
     base_frame = cfg["kinematics"].get("base_frame", "base_link")
     c_frame = cam_frame or cfg["kinematics"].get("head_camera_frame", "rgbd_head_front")
-    T_base_cam = kin.fk(base_frame, c_frame, {"head_yaw_joint": head_yaw, "head_pitch_joint": head_pitch})
-    if T_cam_corr is not None:
-        T_base_cam = T_base_cam @ T_cam_corr
+    q_map: dict[str, float] = dict(waist_q or {})
+    q_map["head_yaw_joint"] = head_yaw
+    q_map["head_pitch_joint"] = head_pitch
     cal_key = "rgbd_head_front" if c_frame == "rgbd_head_front" else ("front_center" if c_frame == "rgb_head_center" else "stereo_left")
-    T_cal, _ = load_head_camera_correction(cal_key)
-    T_base_cam = T_cal @ T_base_cam
+    T_spec, is_cal, cal_frame = load_head_camera_extrinsic_spec(cal_key)
+    if is_cal and cal_frame == "head_pitch_link":
+        T_base_cam = kin.fk(base_frame, "head_pitch_link", q_map) @ T_spec
+    else:
+        T_base_cam = kin.fk(base_frame, c_frame, q_map)
+        if T_cam_corr is not None:
+            T_base_cam = T_base_cam @ T_cam_corr
+        if is_cal:
+            T_base_cam = T_spec @ T_base_cam
     return (T_base_cam @ np.array([p_cam[0], p_cam[1], p_cam[2], 1.0], dtype=np.float64))[:3]
+
+
+def compute_head_rgbd_transform(
+    kin,
+    cfg: dict,
+    base_frame: str,
+    head_q: dict[str, float],
+) -> tuple[np.ndarray, bool, str]:
+    """Compute exact base_link -> upright canonical rgbd_head_front optical transform (with waist+head FK)."""
+    T_spec, is_cal, cal_frame, rejected_reason = load_head_camera_extrinsic_spec_with_meta("rgbd_head_front")
+    if is_cal and cal_frame == "head_pitch_link":
+        T_base_head = kin.fk(base_frame, "head_pitch_link", head_q)
+        return T_base_head @ T_spec, True, "calibrated_head_pitch_link"
+    c_frame = cfg["kinematics"].get("head_camera_frame", "rgbd_head_front")
+    T_corr, _ = load_extrinsics_meta(cfg)
+    T_nom = kin.fk(base_frame, c_frame, head_q) @ T_corr
+    if is_cal:
+        return T_spec @ T_nom, True, "calibrated_base_link"
+    if rejected_reason is not None:
+        return T_nom, False, "nominal_urdf_fallback_rejected_legacy_cal"
+    return T_nom, False, "nominal_urdf"
 
 
 def compute_head_eye_transforms(
@@ -361,7 +447,7 @@ def camera_pixel_to_ray_base(
     u_i = float(u) * sx
     v_i = float(v) * sy
 
-    if cam == "front_center":
+    if cam in ("front_center", "rgbd_rgb"):
         d_cam = np.array(
             [(u_i - float(info["cx"])) / float(info["fx"]), (v_i - float(info["cy"])) / float(info["fy"]), 1.0],
             dtype=np.float64,
@@ -461,6 +547,71 @@ def _project_point_fisheye(p_cam: np.ndarray, info: dict) -> tuple[float, float]
     return None
 
 
+def _project_3d_box_corners(
+    box_3d: dict | None,
+    T_base_cam: np.ndarray,
+    info: dict,
+    fisheye: bool,
+    target_size: tuple[int, int] | None = None,
+) -> tuple[list[list[int]] | None, list[list[float]] | None]:
+    """Project the 8 corners of an axis-aligned base_link 3D box into a camera image."""
+    if not isinstance(box_3d, dict):
+        return None, None
+    bx = box_3d.get("x")
+    by = box_3d.get("y")
+    bz = box_3d.get("z")
+    if not (isinstance(bx, list) and isinstance(by, list) and isinstance(bz, list) and len(bx) == 2 and len(by) == 2 and len(bz) == 2):
+        return None, None
+    x0, x1 = float(bx[0]), float(bx[1])
+    y0, y1 = float(by[0]), float(by[1])
+    z0, z1 = float(bz[0]), float(bz[1])
+    # Bottom ring (0..3) then top ring (4..7) in matching order
+    corners_base = [
+        np.array([x0, y0, z0, 1.0], dtype=np.float64),
+        np.array([x1, y0, z0, 1.0], dtype=np.float64),
+        np.array([x1, y1, z0, 1.0], dtype=np.float64),
+        np.array([x0, y1, z0, 1.0], dtype=np.float64),
+        np.array([x0, y0, z1, 1.0], dtype=np.float64),
+        np.array([x1, y0, z1, 1.0], dtype=np.float64),
+        np.array([x1, y1, z1, 1.0], dtype=np.float64),
+        np.array([x0, y1, z1, 1.0], dtype=np.float64),
+    ]
+    T_cam_base = np.linalg.inv(T_base_cam)
+    iw = max(1, int(info.get("width") or (target_size[0] if target_size else 640)))
+    ih = max(1, int(info.get("height") or (target_size[1] if target_size else 480)))
+    out_w = max(1, int(target_size[0])) if target_size else iw
+    out_h = max(1, int(target_size[1])) if target_size else ih
+    sx = float(out_w) / float(iw)
+    sy = float(out_h) / float(ih)
+
+    pts_px: list[list[int]] = []
+    pts_norm: list[list[float]] = []
+    in_frame = 0
+    for cb in corners_base:
+        pc = (T_cam_base @ cb)[:3]
+        if pc[2] <= 0.05:
+            return None, None
+        if fisheye:
+            import cv2
+
+            K = np.asarray(info["k"], dtype=np.float64).reshape(3, 3)
+            D = np.asarray(info["d"][:4], dtype=np.float64).reshape(4, 1)
+            img_pts, _ = cv2.fisheye.projectPoints(pc.reshape(1, 1, 3), np.zeros((3, 1)), np.zeros((3, 1)), K, D)
+            u_raw, v_raw = float(img_pts[0, 0, 0]), float(img_pts[0, 0, 1])
+        else:
+            u_raw = float(info["fx"]) * pc[0] / pc[2] + float(info["cx"])
+            v_raw = float(info["fy"]) * pc[1] / pc[2] + float(info["cy"])
+        u_s = u_raw * sx
+        v_s = v_raw * sy
+        if -0.25 * out_w <= u_s <= 1.25 * out_w and -0.25 * out_h <= v_s <= 1.25 * out_h:
+            in_frame += 1
+        pts_px.append([int(round(u_s)), int(round(v_s))])
+        pts_norm.append([round(u_s * 1000.0 / float(out_w), 1), round(v_s * 1000.0 / float(out_h), 1)])
+    if in_frame < 4:
+        return None, None
+    return pts_px, pts_norm
+
+
 def _build_multi_eye_overlays(
     p_base: np.ndarray,
     T_map: dict[str, np.ndarray],
@@ -469,8 +620,9 @@ def _build_multi_eye_overlays(
     primary_pixel: list[int],
     primary_bbox: list[int],
     primary_size: list[int],
+    inferred_3d_box_m: dict | None = None,
 ) -> dict:
-    """Reproject final 3D point_base_m onto front_center, stereo_left, stereo_right for Console & LLM feedback."""
+    """Reproject final 3D point_base_m (and optional 3D box corners) onto head cameras for Console & LLM feedback."""
     overlays: dict = {}
     p_h = np.array([p_base[0], p_base[1], p_base[2], 1.0], dtype=np.float64)
 
@@ -494,7 +646,7 @@ def _build_multi_eye_overlays(
             bbox = [max(0, x1), max(0, y1), min(w - 1, x2), min(h - 1, y2)]
         else:
             bbox = [max(0, ui - 50), max(0, vi - 70), min(w - 1, ui + 50), min(h - 1, vi + 70)]
-        return {
+        entry = {
             "pixel": [ui, vi],
             "bbox": bbox,
             "size": [w, h],
@@ -506,13 +658,19 @@ def _build_multi_eye_overlays(
                 round(bbox[3] * 1000.0 / max(1, h), 1),
             ],
         }
+        if inferred_3d_box_m is not None:
+            c_px, c_n1000 = _project_3d_box_corners(inferred_3d_box_m, T_base_cam, info, fisheye=fisheye, target_size=(w, h))
+            if c_px is not None:
+                entry["box_3d_corners_px"] = c_px
+                entry["box_3d_corners_norm1000"] = c_n1000
+        return entry
 
-    for cam_name, fisheye in (("front_center", False), ("stereo_left", True), ("stereo_right", True)):
+    for cam_name, fisheye in (("front_center", False), ("stereo_left", True), ("stereo_right", True), ("rgbd_rgb", False)):
         if cam_name not in head_infos or cam_name not in T_map:
             continue
         if cam_name == primary_cam:
             w, h = primary_size
-            overlays[cam_name] = {
+            entry = {
                 "pixel": primary_pixel,
                 "bbox": primary_bbox,
                 "size": primary_size,
@@ -524,6 +682,14 @@ def _build_multi_eye_overlays(
                     round(primary_bbox[3] * 1000.0 / max(1, h), 1),
                 ],
             }
+            if inferred_3d_box_m is not None:
+                c_px, c_n1000 = _project_3d_box_corners(
+                    inferred_3d_box_m, T_map[cam_name], head_infos[cam_name], fisheye=fisheye, target_size=(w, h)
+                )
+                if c_px is not None:
+                    entry["box_3d_corners_px"] = c_px
+                    entry["box_3d_corners_norm1000"] = c_n1000
+            overlays[cam_name] = entry
         else:
             o = proj_box(T_map[cam_name], head_infos[cam_name], fisheye=fisheye)
             if o:
@@ -543,7 +709,7 @@ def _collect_live_arm_spheres(cfg: dict, kin, tel: dict) -> list[tuple[str, str,
     q14 = np.array([joints.get(n, 0.0) for n in ARM_JOINT_NAMES], dtype=np.float64)
     from obstacle_map import ArmCollisionChecker
 
-    checker = ArmCollisionChecker(kin, cfg)
+    checker = ArmCollisionChecker(kin, cfg, waist_q=extract_waist_q_map(tel))
     out: list[tuple[str, str, np.ndarray, float]] = []
     for arm in ("left", "right"):
         for lname, center, rad in checker.arm_spheres(arm, q14):
@@ -838,35 +1004,63 @@ def _stereo_dense_sgbm_locate(
                 if photo_conf is not None:
                     photo_hits.append(float(np.median(photo_conf[vi - 2 : vi + 3, ui - 2 : ui + 3])))
     else:
-        # Intersect each primary ray (e.g. front_center) with dense rectified stereo_left depth surface
-        t_scan = np.linspace(0.22, 1.65, 95)
+        # Intersect each primary ray (e.g. rgbd_rgb or front_center) with dense rectified stereo_left depth surface
+        # using fine 1.0 cm steps, 3x3 median patch lookup, and nearest-foreground zero-crossing interpolation.
+        t_scan = np.linspace(0.20, 1.85, 166)
         for sv in vs:
             for su in us:
                 o_s, d_s = camera_pixel_to_ray_base(primary_cam, float(su), float(sv), primary_w, primary_h, hinfos, T_map)
                 O_rect = R_L @ (T_sl_base[:3, :3] @ o_s + T_sl_base[:3, 3])
                 D_rect = R_L @ (T_sl_base[:3, :3] @ d_s)
                 best_t = None
-                best_err = 0.04
+                best_err = 0.035
                 best_photo = None
+                prev_signed: float | None = None
+                prev_t: float | None = None
                 for t_c in t_scan:
                     p_r = O_rect + float(t_c) * D_rect
-                    if p_r[2] <= 0.18:
+                    if p_r[2] <= 0.16:
+                        prev_signed = None
                         continue
                     ui = int(round(fx_r * p_r[0] / p_r[2] + cx_r))
                     vi = int(round(fy_r * p_r[1] / p_r[2] + cy_r))
-                    if ui < 1 or ui >= w_r - 1 or vi < 1 or vi >= h_r - 1 or not valid_mask[vi, ui]:
+                    if ui < 1 or ui >= w_r - 1 or vi < 1 or vi >= h_r - 1:
+                        prev_signed = None
                         continue
-                    z_obs = float(depth_m[vi, ui])
-                    err = abs(z_obs - float(p_r[2]))
+                    pm = valid_mask[vi - 1 : vi + 2, ui - 1 : ui + 2]
+                    if not np.any(pm):
+                        prev_signed = None
+                        continue
+                    z_obs = float(np.median(depth_m[vi - 1 : vi + 2, ui - 1 : ui + 2][pm]))
+                    signed = float(p_r[2]) - z_obs
+                    err = abs(signed)
+                    # Nearest-foreground surface crossing: ray passes from in-front-of (signed < 0) to behind (signed >= 0)
+                    if prev_signed is not None and prev_t is not None and prev_signed < 0.0 <= signed and (signed - prev_signed) < 0.14:
+                        alpha = (-prev_signed) / max(1e-6, signed - prev_signed)
+                        t_cross = float(prev_t + alpha * (float(t_c) - prev_t))
+                        p_b = o_s + t_cross * d_s
+                        if arm_spheres and _point_inside_arm(p_b, arm_spheres) is not None:
+                            arm_rejected += 1
+                            prev_signed = signed
+                            prev_t = float(t_c)
+                            continue
+                        best_t = t_cross
+                        if photo_conf is not None:
+                            best_photo = float(np.median(photo_conf[vi - 1 : vi + 2, ui - 1 : ui + 2]))
+                        break
                     if err < best_err:
                         p_b = o_s + float(t_c) * d_s
                         if arm_spheres and _point_inside_arm(p_b, arm_spheres) is not None:
                             arm_rejected += 1
+                            prev_signed = signed
+                            prev_t = float(t_c)
                             continue
                         best_err = err
                         best_t = float(t_c)
                         if photo_conf is not None:
-                            best_photo = float(photo_conf[vi, ui])
+                            best_photo = float(np.median(photo_conf[vi - 1 : vi + 2, ui - 1 : ui + 2]))
+                    prev_signed = signed
+                    prev_t = float(t_c)
                 if best_t is not None:
                     p_hit = o_s + best_t * d_s
                     t_proj = float(np.dot(p_hit - origin_main, dir_main))
@@ -911,11 +1105,14 @@ def _stereo_dense_sgbm_locate(
 
     photo_med = float(np.median(photo_hits)) if photo_hits else None
     if is_neural:
-        base_c = 0.78 + 0.010 * min(inlier_n, 16) - spread_m * 3.0
+        geom_c = float(np.clip(0.80 + 0.010 * min(inlier_n, 16) - spread_m * 4.0, 0.50, 0.96))
         if photo_med is not None:
-            # Blend photometric warp agreement without over-penalizing slightly specular bottles
-            base_c = 0.75 * base_c + 0.25 * max(0.35, photo_med)
-        conf = float(np.clip(base_c, 0.58, 0.97))
+            # Multiplicative photometric warp gate: hallucinated smooth neural disparities with poor
+            # left-right warp consistency MUST drop below 0.80 so LiDAR / RGB-D can rescue/anchor!
+            photo_factor = float(np.clip(0.35 + 0.75 * photo_med, 0.35, 1.0))
+            conf = float(np.clip(geom_c * photo_factor, 0.30, 0.96))
+        else:
+            conf = geom_c
         dsrc = "plan_a_fast_foundationstereo_trt"
     else:
         conf = float(np.clip(0.68 + 0.015 * min(inlier_n, 16) - spread_m * 3.0, 0.55, 0.96))
@@ -1225,6 +1422,184 @@ def _stereo_triangulate_multi_point(
     }
 
 
+def _rgbd_active_depth_locate(
+    cc: ControlCoreHttp,
+    cfg: dict,
+    kin,
+    base_frame: str,
+    head_q: dict[str, float],
+    ray_origin_base: np.ndarray,
+    ray_dir_base: np.ndarray,
+    primary_cam: str = "stereo_left",
+    direct_pixel: tuple[int, int] | None = None,
+    direct_rgb_size: tuple[int, int] | None = None,
+    direct_bbox: list[int] | None = None,
+    arm_spheres: list[tuple[str, str, np.ndarray, float]] | None = None,
+    depth_mm_pre: np.ndarray | None = None,
+    info_pre: dict | None = None,
+) -> dict:
+    """Plan C: Head 43-deg downward active RGB-D depth extraction (both direct rgbd_rgb and cross-ray).
+
+    Automatically yields `{ok: False, in_fov: False}` for eye-level / upper shelves outside RGB-D FoV,
+    while delivering millimeter-scale active depth for tabletop/box/lower-shelf objects.
+    """
+    import cv2
+
+    rf_cfg = cfg.get("rgbd_fusion") or {}
+    max_depth_m = float(rf_cfg.get("max_depth_m", 1.65))
+    try:
+        info = info_pre if info_pre is not None else cc.get_json("/v1/x2/vision/rgbd_depth/info")
+        if depth_mm_pre is not None:
+            depth_mm = depth_mm_pre
+        else:
+            dep_bytes, _ = cc.get_bytes("/v1/x2/vision/rgbd_depth/raw")
+            depth_mm = cv2.imdecode(np.frombuffer(dep_bytes, np.uint8), cv2.IMREAD_UNCHANGED)
+        if depth_mm is None or not info.get("fx"):
+            return {"ok": False, "in_fov": False, "reason": "rgbd_depth_unavailable"}
+        dh, dw = depth_mm.shape[:2]
+        fx, fy, cx, cy = float(info["fx"]), float(info["fy"]), float(info["cx"]), float(info["cy"])
+        T_base_rgbd, rgbd_cal_ok, rgbd_ext_src = compute_head_rgbd_transform(kin, cfg, base_frame, head_q)
+
+        # Direct rgbd_rgb mode: sample robust patch directly around (u, v) in aligned upright depth map
+        if primary_cam == "rgbd_rgb" and direct_pixel is not None and direct_rgb_size is not None:
+            rw, rh = direct_rgb_size
+            sx = dw / max(1.0, float(rw))
+            sy = dh / max(1.0, float(rh))
+            du = int(round(direct_pixel[0] * sx))
+            dv = int(round(direct_pixel[1] * sy))
+            bbox_d = (
+                [
+                    int(round(direct_bbox[0] * sx)),
+                    int(round(direct_bbox[1] * sy)),
+                    int(round(direct_bbox[2] * sx)),
+                    int(round(direct_bbox[3] * sy)),
+                ]
+                if direct_bbox and len(direct_bbox) == 4
+                else None
+            )
+            z_m, valid_ratio, used_r, valid_px = robust_depth_m(depth_mm, du, dv, bbox_depth=bbox_d)
+            if not (0.18 <= z_m <= max_depth_m):
+                return {"ok": False, "in_fov": True, "reason": "rgbd_depth_out_of_range", "z_m": round(z_m, 4)}
+            # Compute local depth spread for inverse-variance fusion weight
+            r_sp = max(6, min(20, used_r if used_r > 0 else 14))
+            sp_patch = depth_mm[max(0, dv - r_sp) : min(dh, dv + r_sp + 1), max(0, du - r_sp) : min(dw, du + r_sp + 1)]
+            sp_v = sp_patch[(sp_patch > 180) & (sp_patch < int(max_depth_m * 1000))].astype(np.float64) / 1000.0
+            in_sp = sp_v[np.abs(sp_v - z_m) <= 0.05]
+            spread_m = float(np.std(in_sp)) if in_sp.size >= 4 else 0.015
+            p_cam = np.array([(du - cx) * z_m / fx, (dv - cy) * z_m / fy, z_m], dtype=np.float64)
+            p_base = (T_base_rgbd @ np.append(p_cam, 1.0))[:3]
+            if arm_spheres:
+                hit_arm = _point_inside_arm(p_base, arm_spheres)
+                if hit_arm is not None:
+                    return {
+                        "ok": False,
+                        "in_fov": True,
+                        "reason": "rgbd_hit_own_arm",
+                        "occluding_arm": hit_arm,
+                    }
+            t_along = float(np.dot(p_base - ray_origin_base, ray_dir_base))
+            score = float(np.clip(0.76 + 0.16 * min(1.0, valid_ratio / 0.45) - spread_m * 4.0, 0.55, 0.96))
+            return {
+                "ok": True,
+                "in_fov": True,
+                "t_m": float(t_along),
+                "z_cam_m": round(float(z_m), 4),
+                "score": round(score, 3),
+                "spread_m": round(spread_m, 4),
+                "valid_px": int(valid_px),
+                "valid_ratio": round(float(valid_ratio), 3),
+                "used_radius": int(used_r),
+                "p_base_m": [round(float(v), 4) for v in p_base],
+                "rgbd_extrinsics_source": rgbd_ext_src,
+                "rgbd_calibrated": rgbd_cal_ok,
+                "depth_info_estimated": bool(info.get("estimated", False)),
+                "depth_source": "plan_c_rgbd_direct",
+            }
+
+        # Cross-camera ray check: march primary ray through downward RGB-D depth surface (nearest foreground crossing)
+        T_rgbd_base = np.linalg.inv(T_base_rgbd)
+        in_fov_any = False
+        best_hit = None
+        prev_signed: float | None = None
+        prev_t: float | None = None
+        for t in np.linspace(0.22, max_depth_m, 144):
+            p_b = ray_origin_base + float(t) * ray_dir_base
+            p_d = T_rgbd_base[:3, :3] @ p_b + T_rgbd_base[:3, 3]
+            if p_d[2] <= 0.18:
+                prev_signed = None
+                continue
+            u = int(round(fx * p_d[0] / p_d[2] + cx))
+            v = int(round(fy * p_d[1] / p_d[2] + cy))
+            if u < 6 or u >= dw - 6 or v < 6 or v >= dh - 6:
+                prev_signed = None
+                continue
+            in_fov_any = True
+            patch = depth_mm[v - 4 : v + 5, u - 4 : u + 5]
+            valid = patch[(patch > 180) & (patch < int(max_depth_m * 1000) + 300)].astype(np.float64) / 1000.0
+            if valid.size < 12:
+                prev_signed = None
+                continue
+            q75, q25 = float(np.percentile(valid, 75)), float(np.percentile(valid, 25))
+            if (q75 - q25) > 0.055:
+                prev_signed = None
+                continue
+            z_med = float(np.median(valid))
+            signed = float(p_d[2]) - z_med
+            err = abs(signed)
+            if prev_signed is not None and prev_t is not None and prev_signed < 0.0 <= signed and (signed - prev_signed) < 0.12:
+                alpha = (-prev_signed) / max(1e-6, signed - prev_signed)
+                t_cross = float(prev_t + alpha * (float(t) - prev_t))
+                p_hit = ray_origin_base + t_cross * ray_dir_base
+                if arm_spheres and _point_inside_arm(p_hit, arm_spheres) is not None:
+                    prev_signed = signed
+                    prev_t = float(t)
+                    continue
+                spread_m = float(np.std(valid))
+                score = float(np.clip(0.78 + 0.003 * min(int(valid.size), 50) - spread_m * 4.0, 0.58, 0.95))
+                return {
+                    "ok": True,
+                    "in_fov": True,
+                    "t_m": float(t_cross),
+                    "score": round(score, 3),
+                    "spread_m": round(spread_m, 4),
+                    "valid_px": int(valid.size),
+                    "p_base_m": [round(float(x), 4) for x in p_hit],
+                    "rgbd_extrinsics_source": rgbd_ext_src,
+                    "rgbd_calibrated": rgbd_cal_ok,
+                    "depth_info_estimated": bool(info.get("estimated", False)),
+                    "depth_source": "plan_c_rgbd_cross_ray",
+                }
+            if err < 0.028:
+                if arm_spheres and _point_inside_arm(p_b, arm_spheres) is not None:
+                    prev_signed = signed
+                    prev_t = float(t)
+                    continue
+                if best_hit is None or err < best_hit[1]:
+                    best_hit = (float(t), err, float(np.std(valid)), int(valid.size), p_b.copy())
+            prev_signed = signed
+            prev_t = float(t)
+
+        if best_hit is not None:
+            t_b, _, sp_b, vpx_b, pb = best_hit
+            score = float(np.clip(0.74 + 0.003 * min(vpx_b, 50) - sp_b * 4.0, 0.56, 0.93))
+            return {
+                "ok": True,
+                "in_fov": True,
+                "t_m": float(t_b),
+                "score": round(score, 3),
+                "spread_m": round(sp_b, 4),
+                "valid_px": vpx_b,
+                "p_base_m": [round(float(x), 4) for x in pb],
+                "rgbd_extrinsics_source": rgbd_ext_src,
+                "rgbd_calibrated": rgbd_cal_ok,
+                "depth_info_estimated": bool(info.get("estimated", False)),
+                "depth_source": "plan_c_rgbd_cross_ray",
+            }
+        return {"ok": False, "in_fov": in_fov_any, "reason": "no_rgbd_ray_surface_hit" if in_fov_any else "outside_rgbd_fov"}
+    except Exception as exc:
+        return {"ok": False, "in_fov": False, "reason": f"rgbd_error:{str(exc)[:80]}"}
+
+
 def _rgbd_diagnostic_ray_check(
     cc: ControlCoreHttp,
     cfg: dict,
@@ -1234,51 +1609,12 @@ def _rgbd_diagnostic_ray_check(
     ray_origin_base: np.ndarray,
     ray_dir_base: np.ndarray,
 ) -> float | None:
-    """Read-only diagnostic cross-check against downward foot RGB-D when target happens to be inside its FoV.
-    NEVER overrides pure binocular stereo localization (future shelf/forward scenes are outside foot RGB-D FoV).
-    """
-    import cv2
-
-    try:
-        dep_bytes, _ = cc.get_bytes("/v1/x2/vision/rgbd_depth/raw")
-        info = cc.get_json("/v1/x2/vision/rgbd_depth/info")
-        depth_mm = cv2.imdecode(np.frombuffer(dep_bytes, np.uint8), cv2.IMREAD_UNCHANGED)
-        if depth_mm is None or not info.get("fx"):
-            return None
-        dh, dw = depth_mm.shape[:2]
-        fx, fy, cx, cy = float(info["fx"]), float(info["fy"]), float(info["cx"]), float(info["cy"])
-        T_base_rgbd = kin.fk(base_frame, cfg["kinematics"].get("head_camera_frame", "rgbd_head_front"), head_q)
-        T_corr, _ = load_extrinsics_meta(cfg)
-        T_cal_rgbd, _ = load_head_camera_correction("rgbd_head_front")
-        T_rgbd_base = np.linalg.inv(T_cal_rgbd @ (T_base_rgbd @ T_corr))
-
-        hits: list[tuple[float, float]] = []
-        for t in np.linspace(0.24, 1.50, 100):
-            p_b = ray_origin_base + t * ray_dir_base
-            p_d = T_rgbd_base[:3, :3] @ p_b + T_rgbd_base[:3, 3]
-            if p_d[2] <= 0.18:
-                continue
-            u = int(round(fx * p_d[0] / p_d[2] + cx))
-            v = int(round(fy * p_d[1] / p_d[2] + cy))
-            if u < 6 or u >= dw - 6 or v < 6 or v >= dh - 6:
-                continue
-            patch = depth_mm[v - 4:v + 5, u - 4:u + 5]
-            valid = patch[(patch > 200) & (patch < 2200)].astype(np.float64) / 1000.0
-            if valid.size < 12:
-                continue
-            if float(np.percentile(valid, 75) - np.percentile(valid, 25)) > 0.06:
-                continue
-            err = abs(float(np.median(valid)) - p_d[2])
-            if err < 0.03:
-                hits.append((float(t), err))
-        if not hits:
-            return None
-        return float(min(hits, key=lambda x: x[1])[0])
-    except Exception:
-        return None
+    """Compatibility wrapper returning RGB-D ray depth (meters) or None."""
+    res = _rgbd_active_depth_locate(cc, cfg, kin, base_frame, head_q, ray_origin_base, ray_dir_base)
+    return float(res["t_m"]) if res.get("ok") and res.get("t_m") is not None else None
 
 
-def _front_obstacle_min_m(cc: ControlCoreHttp) -> float | None:
+def _front_obstacle_min_m(cc: ControlCoreHttp, T_base_lidar: np.ndarray | None = None) -> float | None:
     """Measure closest obstacle ahead of torso using chest 3D LiDAR (base_link-aligned)."""
     try:
         lobs = cc.get_json("/v1/x2/lidar/obstacles_3d")
@@ -1286,6 +1622,10 @@ def _front_obstacle_min_m(cc: ControlCoreHttp) -> float | None:
         if lobs.get("stale") or len(raw_mm) < 9:
             return None
         pts = np.asarray(raw_mm, dtype=np.float64).reshape(-1, 3) / 1000.0
+        frame_id = str(lobs.get("frame_id") or "")
+        if T_base_lidar is not None and frame_id and frame_id != "base_link":
+            T = np.asarray(T_base_lidar, dtype=np.float64).reshape(4, 4)
+            pts = (pts @ T[:3, :3].T) + T[:3, 3]
         front = pts[
             (pts[:, 0] >= 0.16)
             & (pts[:, 0] <= 2.50)
@@ -1303,15 +1643,22 @@ def _front_obstacle_min_m(cc: ControlCoreHttp) -> float | None:
 def _resolve_surface_to_center_m(cfg: dict, target_desc: str, depth_source: str) -> float:
     """Resolve horizontal front-surface -> object-center radius compensation (meters).
 
-    Stereo/RGB-D measures the closest visible front wall of a bottle/can/box.
+    Stereo/RGB-D measures the closest visible front wall of a bottle/can/box/fruit.
     Advancing along the horizontal viewing direction by ~half-diameter moves the target
-    from the front surface into the true grasp center.
-    Disabled automatically for flat markers/tags/calibration targets.
+    from the front surface into the nominal grasp center.
+    Disabled ONLY when the target itself is a flat calibration marker/tag/surface — NOT when
+    a 3D graspable object is merely described relative to a nearby marker (e.g. '方码左下方的红苹果').
     """
     desc = (target_desc or "").lower()
-    if any(k in desc for k in ("tag", "apriltag", "aruco", "标定", "二维码", "码", "桌面", "平面")):
-        return 0.0
     if "tag" in (depth_source or "").lower():
+        return 0.0
+    object_nouns = (
+        "苹果", "瓶", "杯", "罐", "盒", "橙", "橘", "梨", "桃", "香蕉", "果", "球",
+        "饮料", "水", "纸巾", "玩具", "物体", "物品", "零食", "袋", "包", "筒",
+        "apple", "bottle", "cup", "can", "box", "fruit", "mug", "orange", "banana", "toy",
+    )
+    marker_only_kw = ("apriltag", "aruco", "标定码", "标定板", "二维码", "calibration", "tag")
+    if any(k in desc for k in marker_only_kw) and not any(n in desc for n in object_nouns):
         return 0.0
     default_m = float(cfg.get("kinematics", {}).get("surface_to_center_m", 0.028))
     cal_data, _ = load_calibration_yaml("head_cameras_extrinsics.yaml")
@@ -1323,6 +1670,441 @@ def _resolve_surface_to_center_m(cfg: dict, target_desc: str, depth_source: str)
         except (TypeError, ValueError):
             pass
     return max(0.0, min(0.08, default_m))
+
+
+def estimate_apparent_object_size_m(
+    bbox: list[int] | None,
+    rgb_size: list[int],
+    cam_info: dict | None,
+    depth_t_m: float,
+) -> tuple[list[float] | None, float | None]:
+    """Estimate visible object physical width/height (meters) from bbox & camera intrinsics at `depth_t_m`."""
+    if not bbox or len(bbox) != 4 or not cam_info or depth_t_m <= 0.10:
+        return None, None
+    fx_raw = cam_info.get("fx")
+    fy_raw = cam_info.get("fy") or fx_raw
+    iw = float(cam_info.get("width") or rgb_size[0] or 1)
+    ih = float(cam_info.get("height") or rgb_size[1] or 1)
+    if not fx_raw or float(fx_raw) <= 1.0:
+        return None, None
+    pw = float(rgb_size[0] or iw)
+    ph = float(rgb_size[1] or ih)
+    fx_eff = float(fx_raw) * (pw / max(1.0, iw))
+    fy_eff = float(fy_raw) * (ph / max(1.0, ih))
+    bw_px = max(1.0, float(bbox[2] - bbox[0]))
+    bh_px = max(1.0, float(bbox[3] - bbox[1]))
+    w_m = round(float(np.clip((bw_px / fx_eff) * float(depth_t_m), 0.005, 0.50)), 4)
+    h_m = round(float(np.clip((bh_px / fy_eff) * float(depth_t_m), 0.005, 0.50)), 4)
+    sug_r = round(float(np.clip(0.5 * min(w_m, h_m), 0.005, 0.06)), 4)
+    return [w_m, h_m], sug_r
+
+
+def _backproject_rgbd_region_base(
+    depth_mm: np.ndarray,
+    rgbd_info: dict,
+    T_base_rgbd: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    step: int = 1,
+    min_depth_mm: int = 180,
+    max_depth_mm: int = 1650,
+    arm_spheres: list[tuple[str, str, np.ndarray, float]] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized backprojection of an aligned RGB-D depth ROI to base_link 3D points.
+    Returns `(pts_base (N,3), u_valid (N,), v_valid (N,))` after filtering invalid depths and arm spheres.
+    """
+    dh, dw = depth_mm.shape[:2]
+    cx1 = max(0, min(dw - 1, int(x1)))
+    cy1 = max(0, min(dh - 1, int(y1)))
+    cx2 = max(0, min(dw - 1, int(x2)))
+    cy2 = max(0, min(dh - 1, int(y2)))
+    if cx2 < cx1 or cy2 < cy1:
+        empty3 = np.empty((0, 3), dtype=np.float64)
+        empty1 = np.empty((0,), dtype=np.float64)
+        return empty3, empty1, empty1
+
+    iw = float(rgbd_info.get("width") or dw)
+    ih = float(rgbd_info.get("height") or dh)
+    sx = float(dw) / max(1.0, iw)
+    sy = float(dh) / max(1.0, ih)
+    fx = float(rgbd_info["fx"]) * sx
+    fy = float(rgbd_info.get("fy") or rgbd_info["fx"]) * sy
+    cx = float(rgbd_info["cx"]) * sx
+    cy = float(rgbd_info["cy"]) * sy
+
+    st = max(1, int(step))
+    ys = np.arange(cy1, cy2 + 1, st, dtype=np.int32)
+    xs = np.arange(cx1, cx2 + 1, st, dtype=np.int32)
+    sub = depth_mm[np.ix_(ys, xs)]
+    valid = (sub >= min_depth_mm) & (sub <= max_depth_mm)
+    if not np.any(valid):
+        empty3 = np.empty((0, 3), dtype=np.float64)
+        empty1 = np.empty((0,), dtype=np.float64)
+        return empty3, empty1, empty1
+
+    uu, vv = np.meshgrid(xs.astype(np.float64), ys.astype(np.float64))
+    u_v = uu[valid]
+    v_v = vv[valid]
+    z_c = sub[valid].astype(np.float64) / 1000.0
+    x_c = (u_v - cx) * z_c / fx
+    y_c = (v_v - cy) * z_c / fy
+    pts_c = np.stack([x_c, y_c, z_c], axis=1)
+    pts_b = (pts_c @ T_base_rgbd[:3, :3].T) + T_base_rgbd[:3, 3]
+
+    if arm_spheres and pts_b.shape[0] > 0:
+        keep = np.ones(pts_b.shape[0], dtype=bool)
+        for _, _, center, rad in arm_spheres:
+            d2 = np.sum((pts_b - center) ** 2, axis=1)
+            keep &= d2 > (float(rad) ** 2)
+        pts_b = pts_b[keep]
+        u_v = u_v[keep]
+        v_v = v_v[keep]
+    return pts_b, u_v, v_v
+
+
+def _dominant_local_surface_z(pts: np.ndarray, min_pts: int = 12) -> float | None:
+    """Find dominant horizontal supporting-surface Z using a 1.5 cm histogram mode + horizontal spread gate."""
+    if pts.shape[0] < min_pts:
+        return None
+    z_vals = pts[:, 2]
+    bin_w = 0.015
+    bins = np.floor(z_vals / bin_w).astype(np.int64)
+    uniq, counts = np.unique(bins, return_counts=True)
+    order = np.argsort(counts)[::-1]
+    min_peak = max(6, int(0.14 * pts.shape[0]))
+    for idx in order[:4]:
+        if int(counts[idx]) < min_peak:
+            break
+        z_bin = (float(uniq[idx]) + 0.5) * bin_w
+        inliers = pts[np.abs(z_vals - z_bin) <= 0.016]
+        if inliers.shape[0] < max(8, min_pts // 2):
+            continue
+        xy_span = float(np.ptp(inliers[:, 0]) + np.ptp(inliers[:, 1]))
+        if xy_span < 0.04:
+            continue
+        return float(np.median(inliers[:, 2]))
+    return None
+
+
+def _project_bbox_to_rgbd_depth(
+    primary_cam: str,
+    bbox: list[int] | None,
+    primary_size: list[int],
+    depth_shape: tuple[int, int],
+    rgbd_info: dict,
+    T_base_rgbd: np.ndarray,
+    p_surface_hint_base: np.ndarray | None,
+    apparent_size_m: list[float] | None,
+) -> list[int] | None:
+    """Map primary camera bbox into aligned `rgbd_depth_mm` pixel coordinates (or project from 3D hint)."""
+    dh, dw = depth_shape
+    if primary_cam == "rgbd_rgb" and bbox and len(bbox) == 4:
+        pw = max(1.0, float(primary_size[0]))
+        ph = max(1.0, float(primary_size[1]))
+        sx = float(dw) / pw
+        sy = float(dh) / ph
+        x1 = int(max(0, min(dw - 1, round(bbox[0] * sx))))
+        y1 = int(max(0, min(dh - 1, round(bbox[1] * sy))))
+        x2 = int(max(0, min(dw - 1, round(bbox[2] * sx))))
+        y2 = int(max(0, min(dh - 1, round(bbox[3] * sy))))
+        if (x2 - x1) >= 4 and (y2 - y1) >= 4:
+            return [x1, y1, x2, y2]
+        return None
+    if p_surface_hint_base is None:
+        return None
+    T_rgbd_base = np.linalg.inv(T_base_rgbd)
+    p_c = (T_rgbd_base @ np.append(p_surface_hint_base, 1.0))[:3]
+    if p_c[2] <= 0.16 or p_c[2] > 1.65:
+        return None
+    iw = float(rgbd_info.get("width") or dw)
+    ih = float(rgbd_info.get("height") or dh)
+    sx = float(dw) / max(1.0, iw)
+    sy = float(dh) / max(1.0, ih)
+    fx = float(rgbd_info["fx"]) * sx
+    fy = float(rgbd_info.get("fy") or rgbd_info["fx"]) * sy
+    cx = float(rgbd_info["cx"]) * sx
+    cy = float(rgbd_info["cy"]) * sy
+    uc = fx * p_c[0] / p_c[2] + cx
+    vc = fy * p_c[1] / p_c[2] + cy
+    if not (4 <= uc < dw - 4 and 4 <= vc < dh - 4):
+        return None
+    w_est = float(apparent_size_m[0]) if (apparent_size_m and len(apparent_size_m) == 2) else 0.08
+    h_est = float(apparent_size_m[1]) if (apparent_size_m and len(apparent_size_m) == 2) else 0.08
+    half_w_px = max(10.0, min(float(dw) * 0.30, 0.60 * w_est * fx / p_c[2]))
+    half_h_px = max(10.0, min(float(dh) * 0.30, 0.60 * h_est * fy / p_c[2]))
+    x1 = int(max(0, min(dw - 1, round(uc - half_w_px))))
+    y1 = int(max(0, min(dh - 1, round(vc - half_h_px))))
+    x2 = int(max(0, min(dw - 1, round(uc + half_w_px))))
+    y2 = int(max(0, min(dh - 1, round(vc + half_h_px))))
+    if (x2 - x1) < 8 or (y2 - y1) < 8:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def estimate_object_3d_space(
+    depth_mm: np.ndarray | None,
+    rgbd_info: dict | None,
+    T_base_rgbd: np.ndarray | None,
+    bbox_rgbd: list[int] | None,
+    p_surface_hint_base: np.ndarray | None = None,
+    arm_spheres: list[tuple[str, str, np.ndarray, float]] | None = None,
+    shelf_plane: dict | None = None,
+    cfg: dict | None = None,
+) -> dict:
+    """Estimate object 3D occupancy space in `base_link` from aligned RGB-D depth + local support ring.
+
+    Separates observed 3D surface facts (`visible_3d_bounds_m`) from geometric completion
+    (`inferred_3d_box_m`, anchored to local `support_surface_z_m` and width-symmetry back-face prior)
+    and derives OmniPicker-aligned `grasp_hints` (`side_grasp_z_band_m`, `width_fits_gripper_10cm`,
+    `top_down_recommended`). Pure NumPy (< 5 ms).
+    """
+    if depth_mm is None or rgbd_info is None or T_base_rgbd is None or not rgbd_info.get("fx"):
+        return {"ok": False, "reason": "rgbd_depth_or_info_unavailable"}
+    if not bbox_rgbd or len(bbox_rgbd) != 4:
+        return {"ok": False, "reason": "outside_rgbd_fov"}
+
+    dh, dw = depth_mm.shape[:2]
+    x1 = max(0, min(dw - 1, int(bbox_rgbd[0])))
+    y1 = max(0, min(dh - 1, int(bbox_rgbd[1])))
+    x2 = max(0, min(dw - 1, int(bbox_rgbd[2])))
+    y2 = max(0, min(dh - 1, int(bbox_rgbd[3])))
+    bw = x2 - x1
+    bh = y2 - y1
+    if bw < 6 or bh < 6:
+        return {"ok": False, "reason": "bbox_too_small_in_rgbd"}
+
+    rf_cfg = (cfg or {}).get("rgbd_fusion") or {}
+    max_depth_mm = int(round(float(rf_cfg.get("max_depth_m", 1.65)) * 1000.0))
+    claw_cfg = (cfg or {}).get("omnipicker_claw") or {}
+    gripper_max_aperture_m = float(claw_cfg.get("max_aperture_m", 0.100))
+    gripper_finger_depth_m = float(claw_cfg.get("finger_depth_m", 0.070))
+
+    p_hint = np.asarray(p_surface_hint_base, dtype=np.float64).reshape(3) if p_surface_hint_base is not None else None
+
+    # --- Step A: Local perimeter support-surface Z (handles stacked objects & box front-edges) ---
+    gap = max(4, int(round(0.06 * max(bw, bh))))
+    ring = max(14, min(44, int(round(0.32 * max(bw, bh)))))
+    ring_step = 2 if max(bw, bh) >= 60 else 1
+    ring_strips = [
+        (x1 - ring, y2 + gap, x2 + ring, y2 + gap + ring),                      # bottom (front-side of object)
+        (x1 - gap - ring, y1 + int(0.25 * bh), x1 - gap, y2 + gap + ring),      # left-side support
+        (x2 + gap, y1 + int(0.25 * bh), x2 + gap + ring, y2 + gap + ring),      # right-side support
+        (x1 - ring, y1 - gap - ring, x2 + ring, y1 - gap),                      # top-rear support (critical near box front edge!)
+    ]
+    ring_pts_list: list[np.ndarray] = []
+    for rx1, ry1, rx2, ry2 in ring_strips:
+        pts_s, _, _ = _backproject_rgbd_region_base(
+            depth_mm, rgbd_info, T_base_rgbd, rx1, ry1, rx2, ry2,
+            step=ring_step, min_depth_mm=180, max_depth_mm=max_depth_mm, arm_spheres=arm_spheres,
+        )
+        if pts_s.shape[0] > 0:
+            ring_pts_list.append(pts_s)
+    ring_pts = np.concatenate(ring_pts_list, axis=0) if ring_pts_list else np.empty((0, 3), dtype=np.float64)
+
+    if ring_pts.shape[0] > 0 and p_hint is not None:
+        d_xy = np.hypot(ring_pts[:, 0] - p_hint[0], ring_pts[:, 1] - p_hint[1])
+        ring_near = ring_pts[
+            (d_xy <= 0.28)
+            & (ring_pts[:, 2] >= p_hint[2] - 0.24)
+            & (ring_pts[:, 2] <= p_hint[2] + 0.015)
+        ]
+    else:
+        ring_near = ring_pts
+
+    z_local = _dominant_local_surface_z(ring_near, min_pts=12)
+    z_lidar = (
+        float(shelf_plane["z_mean_m"])
+        if (isinstance(shelf_plane, dict) and shelf_plane.get("ok") and shelf_plane.get("z_mean_m") is not None)
+        else None
+    )
+    support_z: float | None = None
+    support_source = "none"
+    if z_local is not None and z_lidar is not None:
+        diff_z = z_local - z_lidar
+        if abs(diff_z) <= 0.025:
+            support_z = z_local
+            support_source = "rgbd_local_ring_lidar_verified"
+        elif diff_z > 0.025:
+            # Local perimeter is higher than global LiDAR plane -> object is stacked on a box/book/riser
+            support_z = z_local
+            support_source = "rgbd_local_ring_elevated_over_lidar"
+        else:
+            # Local ring lower than LiDAR plane: prefer the plane closer underneath p_hint (protects box front-edge drop-off)
+            if p_hint is not None and (p_hint[2] - 0.24) <= z_lidar <= (p_hint[2] + 0.012):
+                support_z = z_lidar
+                support_source = "lidar_shelf_plane_preferred_over_low_ring"
+            else:
+                support_z = z_local
+                support_source = "rgbd_local_ring"
+    elif z_local is not None:
+        support_z = z_local
+        support_source = "rgbd_local_ring"
+    elif z_lidar is not None and (p_hint is None or (p_hint[2] - 0.28) <= z_lidar <= (p_hint[2] + 0.015)):
+        support_z = z_lidar
+        support_source = "lidar_shelf_plane_fallback"
+
+    # --- Step B: Foreground 3D point cloud inside bbox (with flat-object fallback) ---
+    box_step = 1 if max(bw, bh) <= 85 else (2 if max(bw, bh) <= 180 else 3)
+    pts_box, u_box, v_box = _backproject_rgbd_region_base(
+        depth_mm, rgbd_info, T_base_rgbd, x1, y1, x2, y2,
+        step=box_step, min_depth_mm=180, max_depth_mm=max_depth_mm, arm_spheres=arm_spheres,
+    )
+    if pts_box.shape[0] < 6:
+        return {
+            "ok": False,
+            "reason": "insufficient_bbox_depth_points",
+            "support_surface_z_m": round(float(support_z), 4) if support_z is not None else None,
+            "support_surface_source": support_source,
+            "bbox_rgbd": [x1, y1, x2, y2],
+        }
+
+    # Pre-filter extreme background walls / unrelated far objects peeking into bbox corners
+    if p_hint is not None:
+        near_mask = (
+            (np.abs(pts_box[:, 0] - p_hint[0]) <= 0.24)
+            & (np.abs(pts_box[:, 1] - p_hint[1]) <= 0.24)
+            & (pts_box[:, 2] <= p_hint[2] + 0.26)
+        )
+        if int(np.sum(near_mask)) >= 6:
+            pts_box = pts_box[near_mask]
+            u_box = u_box[near_mask]
+            v_box = v_box[near_mask]
+
+    uc_b = 0.5 * (x1 + x2)
+    vc_b = 0.5 * (y1 + y2)
+    ell_r2 = ((u_box - uc_b) / max(1.0, 0.44 * bw)) ** 2 + ((v_box - vc_b) / max(1.0, 0.44 * bh)) ** 2
+
+    def _cluster_foreground(pts_in: np.ndarray) -> np.ndarray:
+        if pts_in.shape[0] < 6:
+            return pts_in
+        # Keep the coherent foreground object cluster along robot +X (depth)
+        x_anchor = float(p_hint[0]) if p_hint is not None else float(np.percentile(pts_in[:, 0], 30))
+        x_p25 = float(np.percentile(pts_in[:, 0], 25))
+        x_ref = min(x_anchor, x_p25 + 0.04) if p_hint is not None else x_p25
+        fg = pts_in[(pts_in[:, 0] >= x_ref - 0.12) & (pts_in[:, 0] <= x_ref + 0.18)]
+        return fg if fg.shape[0] >= 6 else pts_in
+
+    extraction_mode = "foreground_above_surface"
+    if support_z is not None:
+        above_std = pts_box[pts_box[:, 2] >= (support_z + 0.012)]
+        p_obj = _cluster_foreground(above_std)
+        if p_obj.shape[0] < 12:
+            # Flat / low-profile object fallback (< 1.5 cm tall)
+            extraction_mode = "flat_object_fallback"
+            above_low = pts_box[(pts_box[:, 2] >= (support_z + 0.004)) & (ell_r2 <= 1.0)]
+            if above_low.shape[0] >= 8:
+                p_obj = _cluster_foreground(above_low)
+            else:
+                inner_ell = pts_box[(ell_r2 <= 0.52) & (pts_box[:, 2] >= (support_z - 0.008))]
+                p_obj = _cluster_foreground(inner_ell) if inner_ell.shape[0] >= 6 else _cluster_foreground(pts_box[ell_r2 <= 1.0])
+    else:
+        extraction_mode = "no_support_surface_cluster"
+        in_ell = pts_box[ell_r2 <= 1.0]
+        p_obj = _cluster_foreground(in_ell if in_ell.shape[0] >= 8 else pts_box)
+
+    if p_obj.shape[0] < 6:
+        return {
+            "ok": False,
+            "reason": "insufficient_object_3d_points",
+            "extraction_mode": extraction_mode,
+            "support_surface_z_m": round(float(support_z), 4) if support_z is not None else None,
+            "support_surface_source": support_source,
+            "bbox_rgbd": [x1, y1, x2, y2],
+        }
+
+    # --- Step C: Observed 3D bounds vs. geometrically completed 3D box ---
+    x_front = float(np.percentile(p_obj[:, 0], 5))
+    x_vis_back = max(x_front, float(np.percentile(p_obj[:, 0], 95)))
+    y_min = float(np.percentile(p_obj[:, 1], 5))
+    y_max = max(y_min, float(np.percentile(p_obj[:, 1], 95)))
+    z_vis_min = float(np.percentile(p_obj[:, 2], 5))
+    z_max = max(z_vis_min, float(np.percentile(p_obj[:, 2], 95)))
+
+    visible_3d_bounds_m = {
+        "x": [round(x_front, 4), round(x_vis_back, 4)],
+        "y": [round(y_min, 4), round(y_max, 4)],
+        "z": [round(z_vis_min, 4), round(z_max, 4)],
+        "point_count": int(p_obj.shape[0]),
+    }
+
+    width_y = max(0.005, y_max - y_min)
+    if support_z is not None and support_z <= (z_max - 0.003):
+        z_min = float(support_z)
+        bottom_anchored_to_support = True
+    else:
+        z_min = min(z_vis_min, float(support_z)) if support_z is not None else z_vis_min
+        z_max = max(z_max, z_min + 0.005)
+        bottom_anchored_to_support = False
+    height_z = max(0.005, z_max - z_min)
+    vis_depth_x = max(0.005, x_vis_back - x_front)
+
+    # Symmetry prior for self-occluded far back face on standing 3D objects (skipped for flat top-seen objects)
+    back_face_inferred = False
+    sym_depth_cap = min(width_y, 0.14)
+    if extraction_mode != "flat_object_fallback" and height_z >= 0.025 and vis_depth_x < 0.88 * sym_depth_cap:
+        x_back = x_front + sym_depth_cap
+        back_face_inferred = True
+    else:
+        x_back = x_vis_back
+    depth_x = max(0.005, x_back - x_front)
+
+    center = [
+        0.5 * (x_front + x_back),
+        0.5 * (y_min + y_max),
+        0.5 * (z_min + z_max),
+    ]
+    inferred_3d_box_m = {
+        "x": [round(x_front, 4), round(x_back, 4)],
+        "y": [round(y_min, 4), round(y_max, 4)],
+        "z": [round(z_min, 4), round(z_max, 4)],
+        "center": [round(center[0], 4), round(center[1], 4), round(center[2], 4)],
+        "extents_xyz": [round(depth_x, 4), round(width_y, 4), round(height_z, 4)],
+        "bottom_anchored_to_support": bottom_anchored_to_support,
+        "back_face_inferred": back_face_inferred,
+    }
+
+    # --- Step D: OmniPicker-aligned grasp_hints ---
+    z_band_lo = max(z_min + 0.022, z_min + 0.28 * height_z) if support_z is not None else (z_min + 0.25 * height_z)
+    z_band_hi = min(z_max - 0.010, z_min + 0.72 * height_z)
+    top_down_recommended = bool(extraction_mode == "flat_object_fallback" or height_z < 0.032 or z_band_hi < z_band_lo)
+    if top_down_recommended:
+        z_lo_out = min(z_band_lo, z_max)
+        z_hi_out = max(z_band_lo, z_max)
+        z_grasp = max(z_min + 0.015, center[2])
+    else:
+        z_lo_out = z_band_lo
+        z_hi_out = z_band_hi
+        z_grasp = float(np.clip(center[2], z_lo_out, z_hi_out))
+
+    width_fits_10cm = bool(width_y <= (gripper_max_aperture_m - 0.008))
+    depth_fits_7cm = bool(depth_x <= (gripper_finger_depth_m + 0.025))
+    suggested_grasp_center_m = [round(center[0], 4), round(center[1], 4), round(z_grasp, 4)]
+    z_corr_mm = round((z_grasp - float(p_hint[2])) * 1000.0, 1) if p_hint is not None else None
+
+    grasp_hints = {
+        "side_grasp_z_band_m": [round(z_lo_out, 4), round(z_hi_out, 4)],
+        "width_fits_gripper_10cm": width_fits_10cm,
+        "depth_fits_fingers_7cm": depth_fits_7cm,
+        "top_down_recommended": top_down_recommended,
+        "suggested_grasp_center_m": suggested_grasp_center_m,
+        "z_correction_vs_surface_mm": z_corr_mm,
+        "gripper_max_aperture_m": round(gripper_max_aperture_m, 4),
+        "gripper_finger_depth_m": round(gripper_finger_depth_m, 4),
+    }
+
+    return {
+        "ok": True,
+        "extraction_mode": extraction_mode,
+        "support_surface_z_m": round(float(support_z), 4) if support_z is not None else None,
+        "support_surface_source": support_source,
+        "lidar_shelf_plane_z_m": round(float(z_lidar), 4) if z_lidar is not None else None,
+        "bbox_rgbd": [x1, y1, x2, y2],
+        "visible_3d_bounds_m": visible_3d_bounds_m,
+        "inferred_3d_box_m": inferred_3d_box_m,
+        "grasp_hints": grasp_hints,
+    }
 
 
 def _finalize_result(
@@ -1341,16 +2123,30 @@ def _finalize_result(
     overlays: dict | None = None,
     front_obstacle_min_m: float | None = None,
     extra: dict | None = None,
+    object_3d_space: dict | None = None,
 ) -> dict:
     p_surface = np.asarray(p_base, dtype=np.float64).copy()
     surf_comp_m = _resolve_surface_to_center_m(cfg, target_desc, depth_source)
     p_grasp = p_surface.copy()
-    if surf_comp_m > 1e-4:
-        # Advance horizontally along the robot->target XY ray so front surface becomes object center
+    center_source = "surface_raw"
+    use_3d_box = bool(
+        isinstance(object_3d_space, dict)
+        and object_3d_space.get("ok")
+        and isinstance(object_3d_space.get("grasp_hints"), dict)
+        and isinstance(object_3d_space["grasp_hints"].get("suggested_grasp_center_m"), list)
+        and len(object_3d_space["grasp_hints"]["suggested_grasp_center_m"]) == 3
+        and surf_comp_m > 1e-4  # skip 3D center override for flat AprilTag/ArUco calibration markers
+    )
+    if use_3d_box:
+        p_grasp = np.asarray(object_3d_space["grasp_hints"]["suggested_grasp_center_m"], dtype=np.float64)
+        center_source = "inferred_3d_box"
+    elif surf_comp_m > 1e-4:
+        # Fallback when outside RGB-D FoV or 3D box unavailable: advance horizontally along robot->target XY ray
         horiz = np.array([max(0.05, p_surface[0]), p_surface[1], 0.0], dtype=np.float64)
         hnorm = float(np.linalg.norm(horiz))
         hdir = horiz / hnorm if hnorm > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
         p_grasp = p_surface + hdir * surf_comp_m
+        center_source = "surface_plus_xy_fallback"
     p_base = p_grasp
 
     recommended_arm = "left" if p_base[1] >= 0.0 else "right"
@@ -1369,7 +2165,7 @@ def _finalize_result(
     tcp_default = kin_cfg.get(f"{recommended_arm}_tcp_offset_m", [0.0, 0.0, -0.18])
     tcp_len_m = abs(float(tcp_default[2])) if isinstance(tcp_default, (list, tuple)) and len(tcp_default) == 3 else 0.18
     cal_h, _ = load_calibration_yaml("head_cameras_extrinsics.yaml")
-    if isinstance(cal_h, dict):
+    if isinstance(cal_h, dict) and (cal_h.get("physical_params_saved") or cal_h.get("calibrated")):
         saved_tcp = (cal_h.get("tcp_offsets_m") or {}).get(recommended_arm)
         if isinstance(saved_tcp, (list, tuple)) and len(saved_tcp) == 3:
             tcp_len_m = abs(float(saved_tcp[2]))
@@ -1389,12 +2185,13 @@ def _finalize_result(
         "camera": camera,
         "grounding_source": grounding_source,
         "depth_source": depth_source,
+        "center_source": center_source,
         "pixel": pixel,
         "rgb_size": rgb_size,
         "bbox": bbox,
         "overlays": overlays or {camera: {"pixel": pixel, "bbox": bbox, "size": rgb_size}},
         "surface_point_base_m": [round(float(v_), 4) for v_ in p_surface],
-        "surface_to_center_mm_applied": round(surf_comp_m * 1000.0, 1),
+        "surface_to_center_mm_applied": round(float(np.linalg.norm(p_base[:2] - p_surface[:2])) * 1000.0, 1) if use_3d_box else round(surf_comp_m * 1000.0, 1),
         "point_base_m": [round(float(v_), 4) for v_ in p_base],
         "side_in_robot_frame": side_label,
         "recommended_arm": recommended_arm,
@@ -1406,6 +2203,13 @@ def _finalize_result(
         "confidence": round(float(det_conf), 3),
         "head_q_rad": [round(head_yaw, 4), round(head_pitch, 4)],
     }
+    if isinstance(object_3d_space, dict):
+        out["object_3d_space"] = object_3d_space
+        if object_3d_space.get("ok"):
+            out["support_surface_z_m"] = object_3d_space.get("support_surface_z_m")
+            out["visible_3d_bounds_m"] = object_3d_space.get("visible_3d_bounds_m")
+            out["inferred_3d_box_m"] = object_3d_space.get("inferred_3d_box_m")
+            out["grasp_hints"] = object_3d_space.get("grasp_hints")
     if not reachable and p_base[0] > x_max and not front_clearance_blocked:
         out["recommended_step_forward_m"] = round(float(p_base[0] - 0.48), 3)
     elif not reachable and front_clearance_blocked:
@@ -1423,15 +2227,57 @@ def _finalize_result(
     return out
 
 
+def _hdr_int(hdrs: dict[str, str] | None, key: str) -> int | None:
+    if not hdrs:
+        return None
+    v = hdrs.get(key.lower())
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _diff_mm(a: float | None, b: float | None) -> float | None:
+    if a is None or b is None:
+        return None
+    return round((float(a) - float(b)) * 1000.0, 1)
+
+
+def _live_tcp_snapshot(kin, cfg: dict, base_frame: str, tel: dict) -> dict[str, list[float] | None]:
+    out: dict[str, list[float] | None] = {"left": None, "right": None}
+    q_map = extract_body_q_map(tel)
+    for side in ("left", "right"):
+        if f"{side}_shoulder_pitch_joint" not in q_map or f"{side}_elbow_joint" not in q_map:
+            continue
+        ee = cfg["kinematics"].get(f"{side}_ee_frame", f"{side}_gripper_tcp")
+        try:
+            p = kin.fk(base_frame, ee, q_map)[:3, 3]
+            out[side] = [round(float(v), 4) for v in p]
+        except Exception:
+            pass
+    return out
+
+
+def _emit_locate_probe(cfg: dict, record: dict) -> str | None:
+    diag_cfg = cfg.get("diagnostics") or {}
+    if diag_cfg.get("probe_enabled") is False:
+        return None
+    fname = str(diag_cfg.get("locate_probe_file") or "x2_locate_probe.jsonl")
+    return append_probe_jsonl(fname, record)
+
+
 def locate_target(
     cfg: dict,
     target_desc: str,
     pixel_override: tuple[int, int] | None = None,
     norm1000_point: tuple[float, float] | None = None,
     norm1000_bbox: tuple[float, float, float, float] | None = None,
-    camera: str = "stereo_left",
+    camera: str = "rgbd_rgb",
     enable_neural_stereo: bool = True,
     enable_lidar_fusion: bool = True,
+    enable_rgbd_fusion: bool = True,
 ) -> dict:
     import cv2
 
@@ -1443,318 +2289,641 @@ def locate_target(
             raise RuntimeError(f"head_joint_feedback_stale_or_missing:{req_j}")
     head_yaw = float(joints["head_yaw_joint"]["feedback"])
     head_pitch = float(joints["head_pitch_joint"]["feedback"])
+    waist_q = extract_waist_q_map(tel)
     head_q = extract_body_q_map(tel)
     head_q["head_yaw_joint"] = head_yaw
     head_q["head_pitch_joint"] = head_pitch
 
     kin = build_x2_kinematics(cfg)
     base_frame = cfg["kinematics"].get("base_frame", "base_link")
-    cam = (camera or "stereo_left").strip().lower()
-    front_obs_m = _front_obstacle_min_m(cc)
+    cam = (camera or "rgbd_rgb").strip().lower()
+    lf_cfg = cfg.get("lidar_fusion") or {}
+    rf_cfg = cfg.get("rgbd_fusion") or {}
+    ns_cfg = cfg.get("neural_stereo") or {}
+
+    lidar_mount_xyz = lf_cfg.get("chest_lidar_in_torso_m") or [0.102633, 0.0, 0.181587]
+    try:
+        T_base_torso = kin.fk(base_frame, "torso_link", head_q)
+        T_base_lidar = T_base_torso @ make_transform(lidar_mount_xyz, [0.0, 0.0, 0.0])
+    except Exception:
+        T_base_lidar = None
+
+    front_obs_m = _front_obstacle_min_m(cc, T_base_lidar=T_base_lidar)
     arm_spheres = _collect_live_arm_spheres(cfg, kin, tel)
+    live_tcps = _live_tcp_snapshot(kin, cfg, base_frame, tel)
 
-    # Primary Path: Plan A (Virtual-Pinhole Neural Stereo) + Plan B (Multi-Frame Chest E1R LiDAR Fusion)
-    # Covers low, eye-level, and upper shelves with ZERO dependency on downward foot RGB-D.
-    if cam in ("front_center", "stereo_left", "stereo_right"):
+    # Fetch head stereo/center camera infos (best-effort when camera == rgbd_rgb so RGB-D+LiDAR still works if stereo info absent)
+    hinfos: dict = {}
+    baseline_m = 0.0582
+    stereo_available = False
+    stereo_info_ready = False
+    stereo_streams_fresh: bool | None = None
+    stereo_offline_reason: str | None = None
+    T_map: dict[str, np.ndarray] = {}
+    cal_active = False
+    try:
         hinfo_resp = cc.get_json("/v1/x2/vision/head_cameras/info")
-        hinfos = hinfo_resp.get("cameras") or {}
+        hinfos = dict(hinfo_resp.get("cameras") or {})
         baseline_m = float(hinfo_resp.get("stereo_baseline_m") or 0.0582)
-
-        if cam not in hinfos or "stereo_left" not in hinfos or "stereo_right" not in hinfos:
-            raise RuntimeError(f"head_stereo_camera_info_unavailable:camera={cam}")
-
-        T_base_center, T_base_sl, T_base_sr, cal_active = compute_head_eye_transforms(
-            kin, base_frame, head_q, hinfos["stereo_left"], hinfos["stereo_right"], baseline_m
-        )
-        T_map = {
-            "front_center": T_base_center,
-            "stereo_left": T_base_sl,
-            "stereo_right": T_base_sr,
-        }
-
-        primary_bytes, _ = cc.get_bytes(f"/v1/x2/vision/{cam}/frame.jpg")
-        primary_img = cv2.imdecode(np.frombuffer(primary_bytes, np.uint8), cv2.IMREAD_COLOR)
-        if primary_img is None:
-            raise RuntimeError(f"failed_to_decode_camera_frame:{cam}")
-        ph, pw = primary_img.shape[:2]
-
-        sl_bytes, _ = cc.get_bytes("/v1/x2/vision/stereo_left/frame.jpg") if cam != "stereo_left" else (primary_bytes, {})
-        sr_bytes, _ = cc.get_bytes("/v1/x2/vision/stereo_right/frame.jpg") if cam != "stereo_right" else (primary_bytes, {})
-        img_sl = primary_img if cam == "stereo_left" else cv2.imdecode(np.frombuffer(sl_bytes, np.uint8), cv2.IMREAD_COLOR)
-        img_sr = primary_img if cam == "stereo_right" else cv2.imdecode(np.frombuffer(sr_bytes, np.uint8), cv2.IMREAD_COLOR)
-        if img_sl is None or img_sr is None:
-            raise RuntimeError("failed_to_decode_head_stereo_frames")
-
-        u, v, bbox, det_conf, grounding_source = _resolve_2d_coords(
-            primary_bytes, pw, ph, target_desc, pixel_override, norm1000_point, norm1000_bbox, allow_waist_adjust=True
-        )
-        ray_origin_base, ray_dir_base = camera_pixel_to_ray_base(cam, u, v, pw, ph, hinfos, T_map)
-        occ_arm, occ_t = _ray_arm_occlusion(ray_origin_base, ray_dir_base, arm_spheres, t_max=0.80)
-
-        # ---- PLAN A: Central Virtual-Pinhole Rectification + TensorRT Fast-FoundationStereo ----
-        ns_cfg = cfg.get("neural_stereo") or {}
-        use_vp = bool(ns_cfg.get("virtual_pinhole", True))
-        vp_w = int(ns_cfg.get("input_width", 736))
-        vp_h = int(ns_cfg.get("input_height", 480))
-        vp_fov = float(ns_cfg.get("fov_h_deg", 88.0))
-
-        R_L_arr = (
-            np.asarray(hinfos["stereo_left"]["r"], dtype=np.float64).reshape(3, 3)
-            if len(hinfos["stereo_left"].get("r") or []) == 9
-            else np.eye(3)
-        )
-        T_sl_base = np.linalg.inv(T_base_sl)
-        target_dir_rect = R_L_arr @ (T_sl_base[:3, :3] @ ray_dir_base)
-
-        if use_vp:
-            stereo_ctx = prepare_virtual_pinhole_stereo(
-                img_sl,
-                img_sr,
-                hinfos["stereo_left"],
-                hinfos["stereo_right"],
-                out_w=vp_w,
-                out_h=vp_h,
-                fov_h_deg=vp_fov,
-                target_dir_rect=target_dir_rect,
+        if "stereo_streams_fresh" in hinfo_resp:
+            stereo_streams_fresh = bool(hinfo_resp.get("stereo_streams_fresh"))
+        if "stereo_left" in hinfos and "stereo_right" in hinfos:
+            stereo_info_ready = True
+            T_base_center, T_base_sl, T_base_sr, cal_head = compute_head_eye_transforms(
+                kin, base_frame, head_q, hinfos["stereo_left"], hinfos["stereo_right"], baseline_m
             )
+            T_map["front_center"] = T_base_center
+            T_map["stereo_left"] = T_base_sl
+            T_map["stereo_right"] = T_base_sr
+            cal_active = cal_active or cal_head
+            stereo_available = True
         else:
-            stereo_ctx = _prepare_rectified_stereo(img_sl, img_sr, hinfos["stereo_left"], hinfos["stereo_right"], scale=0.5)
+            stereo_offline_reason = "stereo_camera_info_missing"
+    except Exception as exc:
+        stereo_offline_reason = f"stereo_info_fetch_error:{exc}"
+        if cam in ("front_center", "stereo_left", "stereo_right"):
+            raise
 
-        neural_ctx = None
-        dense_ctx = None
-        st_res = None
-        if enable_neural_stereo and bool(ns_cfg.get("enabled", True)) and stereo_ctx.get("rect_L_bgr") is not None:
-            neural_ctx = compute_neural_stereo_depth(stereo_ctx, baseline_m, cfg=cfg, cc=cc)
-            if neural_ctx is not None:
-                dense_ctx = neural_ctx
-                neural_res = _stereo_dense_sgbm_locate(
-                    stereo_ctx, neural_ctx, cam, pw, ph, u, v, bbox, hinfos, T_map, arm_spheres=arm_spheres
+    if cam in ("front_center", "stereo_left", "stereo_right") and (cam not in hinfos or not stereo_available):
+        raise RuntimeError(f"head_stereo_camera_info_unavailable:camera={cam}")
+
+    # Track any legacy calibration physical-gate rejections across head cameras
+    cal_rejected_by_cam: dict[str, str] = {}
+    for _cname in ("rgbd_head_front", "front_center", "stereo_left"):
+        _, _, _, _rej = load_head_camera_extrinsic_spec_with_meta(_cname)
+        if _rej:
+            cal_rejected_by_cam[_cname] = _rej
+    calibration_rejected_reason: str | None = (
+        cal_rejected_by_cam.get("rgbd_head_front")
+        or next(iter(cal_rejected_by_cam.values()), None)
+    )
+
+    # Load downward 43-deg head RGB-D transform & optional pre-fetched info/depth
+    T_base_rgbd, rgbd_cal_ok, rgbd_ext_src = compute_head_rgbd_transform(kin, cfg, base_frame, head_q)
+    T_map["rgbd_rgb"] = T_base_rgbd
+    cal_active = cal_active or rgbd_cal_ok
+
+    rgbd_depth_mm: np.ndarray | None = None
+    rgbd_info: dict | None = None
+    rgbd_depth_hdrs: dict[str, str] = {}
+    if cam == "rgbd_rgb" or (enable_rgbd_fusion and bool(rf_cfg.get("enabled", True))):
+        try:
+            dep_bytes, rgbd_depth_hdrs = cc.get_bytes("/v1/x2/vision/rgbd_depth/raw")
+            rgbd_info = cc.get_json("/v1/x2/vision/rgbd_depth/info")
+            rgbd_depth_mm = cv2.imdecode(np.frombuffer(dep_bytes, np.uint8), cv2.IMREAD_UNCHANGED)
+            if rgbd_info and rgbd_info.get("fx"):
+                hinfos["rgbd_rgb"] = rgbd_info
+        except Exception:
+            if cam == "rgbd_rgb":
+                raise RuntimeError("rgbd_depth_or_info_unavailable")
+
+    if cam == "rgbd_rgb" and "rgbd_rgb" not in hinfos:
+        raise RuntimeError("rgbd_camera_info_unavailable")
+
+    # Fetch primary image and head stereo pair (capturing frame sequence & age headers for sync diagnostics)
+    primary_bytes, primary_hdrs = cc.get_bytes(f"/v1/x2/vision/{cam}/frame.jpg")
+    primary_img = cv2.imdecode(np.frombuffer(primary_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if primary_img is None:
+        raise RuntimeError(f"failed_to_decode_camera_frame:{cam}")
+    ph, pw = primary_img.shape[:2]
+
+    # Legacy 180-deg handling ONLY if rgbd stream is somehow un-rectified
+    if cam == "rgbd_rgb" and rgbd_info is not None:
+        _, cfg_rotated_180 = load_extrinsics_meta(cfg)
+        stream_upright = bool(rgbd_info.get("upright_rectified", True))
+        need_local_180 = (not stream_upright) and cfg_rotated_180
+    else:
+        need_local_180 = False
+
+    u, v, bbox, det_conf, grounding_source = _resolve_2d_coords(
+        primary_bytes, pw, ph, target_desc, pixel_override, norm1000_point, norm1000_bbox, allow_waist_adjust=True
+    )
+    if need_local_180 and pixel_override is None:
+        u, v, bbox = upright_to_raw_180(u, v, bbox, pw, ph)
+
+    ray_origin_base, ray_dir_base = camera_pixel_to_ray_base(cam, u, v, pw, ph, hinfos, T_map)
+    occ_arm, occ_t = _ray_arm_occlusion(ray_origin_base, ray_dir_base, arm_spheres, t_max=0.80)
+
+    # ---- PLAN C: Downward 43-deg Head RGB-D Active Depth (direct for rgbd_rgb, cross-ray for head cams) ----
+    rgbd_res: dict | None = None
+    if (cam == "rgbd_rgb" or (enable_rgbd_fusion and bool(rf_cfg.get("enabled", True)))) and rgbd_depth_mm is not None and rgbd_info is not None:
+        rgbd_res = _rgbd_active_depth_locate(
+            cc,
+            cfg,
+            kin,
+            base_frame,
+            head_q,
+            ray_origin_base,
+            ray_dir_base,
+            primary_cam=cam,
+            direct_pixel=(u, v) if cam == "rgbd_rgb" else None,
+            direct_rgb_size=(pw, ph) if cam == "rgbd_rgb" else None,
+            direct_bbox=bbox if cam == "rgbd_rgb" else None,
+            arm_spheres=arm_spheres,
+            depth_mm_pre=rgbd_depth_mm,
+            info_pre=rgbd_info,
+        )
+
+    # ---- PLAN A: Baseline-Axis Pitch-Rotated Virtual-Pinhole + TensorRT Fast-FoundationStereo ----
+    stereo_ctx: dict = {}
+    neural_ctx: dict | None = None
+    dense_ctx: dict | None = None
+    st_res: dict | None = None
+    sl_hdrs: dict[str, str] = {}
+    sr_hdrs: dict[str, str] = {}
+    stereo_lr_age_diff_ms: int | None = None
+
+    if stereo_available:
+        try:
+            sl_bytes, sl_hdrs = cc.get_bytes("/v1/x2/vision/stereo_left/frame.jpg") if cam != "stereo_left" else (primary_bytes, primary_hdrs)
+            sr_bytes, sr_hdrs = cc.get_bytes("/v1/x2/vision/stereo_right/frame.jpg") if cam != "stereo_right" else (primary_bytes, primary_hdrs)
+            age_l = _hdr_int(sl_hdrs, "x-frame-age-ms")
+            age_r = _hdr_int(sr_hdrs, "x-frame-age-ms")
+            if age_l is not None and age_r is not None:
+                stereo_lr_age_diff_ms = abs(age_l - age_r)
+            img_sl = primary_img if cam == "stereo_left" else cv2.imdecode(np.frombuffer(sl_bytes, np.uint8), cv2.IMREAD_COLOR)
+            img_sr = primary_img if cam == "stereo_right" else cv2.imdecode(np.frombuffer(sr_bytes, np.uint8), cv2.IMREAD_COLOR)
+            if img_sl is not None and img_sr is not None:
+                use_vp = bool(ns_cfg.get("virtual_pinhole", True))
+                use_vp_rot = bool(ns_cfg.get("virtual_pitch_rotate", True))
+                vp_w = int(ns_cfg.get("input_width", 480))
+                vp_h = int(ns_cfg.get("input_height", 320))
+                vp_fov = float(ns_cfg.get("fov_h_deg", 56.0))
+
+                R_L_arr = (
+                    np.asarray(hinfos["stereo_left"]["r"], dtype=np.float64).reshape(3, 3)
+                    if len(hinfos["stereo_left"].get("r") or []) == 9
+                    else np.eye(3)
                 )
-                if neural_res.get("ok"):
-                    st_res = neural_res
-                    st_res["total_samples"] = 25
+                T_sl_base = np.linalg.inv(T_map["stereo_left"])
+                # Aim virtual pinhole directly at target 3D direction as seen from stereo_left (incorporating RGB-D hint if known)
+                if rgbd_res and rgbd_res.get("ok") and rgbd_res.get("t_m") is not None:
+                    p_aim_b = ray_origin_base + float(rgbd_res["t_m"]) * ray_dir_base
+                    p_aim_sl = T_sl_base[:3, :3] @ p_aim_b + T_sl_base[:3, 3]
+                    target_dir_rect = R_L_arr @ p_aim_sl
+                else:
+                    target_dir_rect = R_L_arr @ (T_sl_base[:3, :3] @ ray_dir_base)
 
-        # Fallback inside Plan A: Virtual-Pinhole StereoSGBM+WLS -> Multi-point Gradient+ZNCC+LRC
-        if st_res is None:
-            sgbm_ctx = _compute_dense_sgbm_wls(stereo_ctx, baseline_m)
-            if dense_ctx is None:
-                dense_ctx = sgbm_ctx
-            sgbm_res = _stereo_dense_sgbm_locate(
-                stereo_ctx, sgbm_ctx, cam, pw, ph, u, v, bbox, hinfos, T_map, arm_spheres=arm_spheres
-            )
-            if sgbm_res.get("ok"):
-                st_res = sgbm_res
-                st_res["total_samples"] = 25
-            else:
-                st_res = _stereo_triangulate_multi_point(
-                    cam, primary_img, u, v, bbox, img_sl, img_sr, hinfos, T_map, baseline_m,
-                    arm_spheres=arm_spheres, stereo_ctx=stereo_ctx,
-                )
-                st_res["dense_sgbm_diag"] = sgbm_res
+                if use_vp:
+                    stereo_ctx = prepare_virtual_pinhole_stereo(
+                        img_sl,
+                        img_sr,
+                        hinfos["stereo_left"],
+                        hinfos["stereo_right"],
+                        out_w=vp_w,
+                        out_h=vp_h,
+                        fov_h_deg=vp_fov,
+                        target_dir_rect=target_dir_rect,
+                        virtual_pitch_rotate=use_vp_rot,
+                    )
+                else:
+                    stereo_ctx = _prepare_rectified_stereo(img_sl, img_sr, hinfos["stereo_left"], hinfos["stereo_right"], scale=0.5)
 
-        # ---- PLAN B: Multi-Frame Vertical Chest E1R 3D LiDAR Cone + Shelf Plane Fusion ----
-        lf_cfg = cfg.get("lidar_fusion") or {}
-        lidar_ctx: dict = {"ok": False, "frames_used": 0, "point_count": 0}
-        lidar_res: dict | None = None
-        shelf_plane: dict | None = None
-        plane_hit: dict | None = None
-        if enable_lidar_fusion and bool(lf_cfg.get("enabled", True)):
-            # Live X2 verified frame: `/aima/hal/sensor/lidar_chest_front/lidar_pointcloud_down_sampling`
-            # is already un-rolled to upright axes (+X fwd, +Y left, +Z up) originating at the chest
-            # LiDAR mount on `torso_link` ([0.102633, 0.0, 0.181587]). Applying live waist FK brings
-            # chest E1R points into exact `base_link` alignment (<1mm..3cm vs head stereo & RGB-D).
-            lidar_mount_xyz = lf_cfg.get("chest_lidar_in_torso_m") or [0.102633, 0.0, 0.181587]
-            try:
-                T_base_torso = kin.fk(base_frame, "torso_link", head_q)
-                T_base_lidar = T_base_torso @ make_transform(lidar_mount_xyz, [0.0, 0.0, 0.0])
-            except Exception:
-                T_base_lidar = None
-            lidar_ctx = fetch_dense_lidar_cloud(
-                cc,
-                arm_spheres=arm_spheres,
-                frames=int(lf_cfg.get("frames", 8)),
-                voxel_mm=int(lf_cfg.get("voxel_mm", 12)),
-                T_base_lidar=T_base_lidar,
-            )
-            if lidar_ctx.get("ok"):
-                pts_lidar = lidar_ctx["points"]
-                # Coarse depth hint (from Plan A or initial LiDAR cone) focuses RANSAC on the target shelf
-                coarse_lidar = extract_lidar_ray_target_depth(pts_lidar, ray_origin_base, ray_dir_base)
-                t_hint = (
+                if enable_neural_stereo and bool(ns_cfg.get("enabled", True)) and stereo_ctx.get("rect_L_bgr") is not None:
+                    neural_ctx = compute_neural_stereo_depth(stereo_ctx, baseline_m, cfg=cfg, cc=cc)
+                    if neural_ctx is not None:
+                        dense_ctx = neural_ctx
+                        neural_res = _stereo_dense_sgbm_locate(
+                            stereo_ctx, neural_ctx, cam, pw, ph, u, v, bbox, hinfos, T_map, arm_spheres=arm_spheres
+                        )
+                        if neural_res.get("ok"):
+                            st_res = neural_res
+                            st_res["total_samples"] = 25
+
+                if st_res is None:
+                    sgbm_ctx = _compute_dense_sgbm_wls(stereo_ctx, baseline_m)
+                    if dense_ctx is None:
+                        dense_ctx = sgbm_ctx
+                    sgbm_res = _stereo_dense_sgbm_locate(
+                        stereo_ctx, sgbm_ctx, cam, pw, ph, u, v, bbox, hinfos, T_map, arm_spheres=arm_spheres
+                    )
+                    if sgbm_res.get("ok"):
+                        st_res = sgbm_res
+                        st_res["total_samples"] = 25
+                    else:
+                        st_res = _stereo_triangulate_multi_point(
+                            cam, primary_img, u, v, bbox, img_sl, img_sr, hinfos, T_map, baseline_m,
+                            arm_spheres=arm_spheres, stereo_ctx=stereo_ctx,
+                        )
+                        st_res["dense_sgbm_diag"] = sgbm_res
+        except Exception as exc:
+            stereo_offline_reason = f"stereo_stream_offline:{exc}"
+            if cam != "rgbd_rgb":
+                raise
+    else:
+        if stereo_offline_reason is None:
+            stereo_offline_reason = "stereo_stream_offline"
+
+    # ---- PLAN B: Multi-Frame Vertical Chest E1R 3D LiDAR Cone + Shelf Plane Fusion ----
+    lidar_ctx: dict = {"ok": False, "frames_used": 0, "point_count": 0}
+    lidar_res: dict | None = None
+    shelf_plane: dict | None = None
+    plane_hit: dict | None = None
+    if enable_lidar_fusion and bool(lf_cfg.get("enabled", True)):
+        lidar_ctx = fetch_dense_lidar_cloud(
+            cc,
+            arm_spheres=arm_spheres,
+            frames=int(lf_cfg.get("frames", 8)),
+            voxel_mm=int(lf_cfg.get("voxel_mm", 12)),
+            T_base_lidar=T_base_lidar,
+        )
+        if lidar_ctx.get("ok"):
+            pts_lidar = lidar_ctx["points"]
+            coarse_lidar = extract_lidar_ray_target_depth(pts_lidar, ray_origin_base, ray_dir_base)
+            t_hint = (
+                float(rgbd_res["t_m"])
+                if (rgbd_res and rgbd_res.get("ok") and rgbd_res.get("t_m") is not None)
+                else (
                     float(st_res["t_m"])
                     if (st_res and st_res.get("ok") and st_res.get("t_m") is not None)
                     else (float(coarse_lidar["t_m"]) if coarse_lidar.get("ok") else None)
                 )
-                if t_hint is not None:
-                    p_hint = ray_origin_base + t_hint * ray_dir_base
-                    center_xy_hint = (float(p_hint[0]), float(p_hint[1]))
-                    z_max_hint = float(p_hint[2])
-                else:
-                    center_xy_hint = None
-                    z_max_hint = None
-
-                shelf_plane = fit_support_plane_ransac(
-                    pts_lidar,
-                    center_xy_hint=center_xy_hint,
-                    z_max_hint=z_max_hint,
-                    inlier_thresh_m=float(lf_cfg.get("plane_inlier_thresh_m", 0.015)),
-                    min_inliers=int(lf_cfg.get("plane_min_inliers", 14)),
-                )
-                if shelf_plane.get("ok"):
-                    bx1, by1, bx2, by2 = bbox
-                    u_bot = int(round(0.5 * (bx1 + bx2)))
-                    v_bot = int(min(ph - 1, round(by2 - 0.04 * max(1, by2 - by1))))
-                    bot_o, bot_d = camera_pixel_to_ray_base(cam, u_bot, v_bot, pw, ph, hinfos, T_map)
-                    plane_hit = intersect_bottom_ray_with_plane(bot_o, bot_d, ray_origin_base, ray_dir_base, shelf_plane)
-
-                # Refine LiDAR ray-cone cluster strictly above the fitted shelf surface
-                bw_px = max(1, bbox[2] - bbox[0])
-                cone_half = float(np.clip(0.32 * bw_px / max(300.0, float(pw)), 0.032, 0.062))
-                lidar_res = extract_lidar_ray_target_depth(
-                    pts_lidar,
-                    ray_origin_base,
-                    ray_dir_base,
-                    cone_half_angle_rad=cone_half,
-                    z_shelf_m=shelf_plane["z_mean_m"] if (shelf_plane and shelf_plane.get("ok")) else None,
-                )
-
-        # ---- PLAN A + PLAN B JOINT FUSION ----
-        fused = fuse_stereo_and_lidar_depth(st_res, lidar_res, plane_hit=plane_hit)
-
-        # Optional read-only diagnostic reading from foot RGB-D (NEVER overrides Plan A+B)
-        t_rgbd_diag = _rgbd_diagnostic_ray_check(cc, cfg, kin, base_frame, head_q, ray_origin_base, ray_dir_base)
-
-        if not fused.get("ok"):
-            err_code = "target_occluded_by_arm" if occ_arm else "plan_ab_low_confidence"
-            suggestion = (
-                f"当前{occ_arm}臂处于头部双目视线前方(约{occ_t:.2f}m)遮挡了目标！请勿在手臂挡住视线时重复头部定位，建议改看手腕微距图 wrist_{occ_arm}_rgb 用 x2_arm_reach_pose(delta_base=...) 微调，或先切回腰间准备姿 ready_pick 后再重新定位。"
-                if occ_arm
-                else "方案A(虚拟针孔神经双目/SGBM)与方案B(胸部E1R多帧点云+层板平面)均未达到置信门限（已拒绝输出不可靠 3D 坐标）。请将 norm1000_point 瞄准物体主体/标签边缘，或微调站位后重试。"
             )
-            return {
-                "ok": False,
-                "error": err_code,
-                "camera": cam,
-                "pixel": [u, v],
-                "bbox": bbox,
-                "neural_stereo_used": bool(neural_ctx is not None),
-                "stereo_score": st_res.get("score") if st_res else None,
-                "stereo_inliers": st_res.get("inliers") if st_res else None,
-                "stereo_total_samples": st_res.get("total_samples") if st_res else None,
-                "stereo_dv_global_px": stereo_ctx.get("dv_global_px"),
-                "dense_valid_ratio": dense_ctx.get("valid_ratio") if dense_ctx else None,
-                "candidate_t_stereo_m": round(st_res["t_m"], 4) if (st_res and st_res.get("t_m") is not None) else None,
-                "candidate_t_lidar_m": round(lidar_res["t_m"], 4) if (lidar_res and lidar_res.get("t_m") is not None) else None,
-                "lidar_frames_used": lidar_ctx.get("frames_used", 0),
-                "shelf_plane": shelf_plane,
-                "t_rgbd_diagnostic_m": round(t_rgbd_diag, 4) if t_rgbd_diag is not None else None,
-                "occluded_by_arm": occ_arm,
-                "occluding_arm_dist_m": round(occ_t, 4) if occ_t is not None else None,
-                "suggestion": suggestion,
-            }
+            if t_hint is not None:
+                p_hint = ray_origin_base + t_hint * ray_dir_base
+                center_xy_hint = (float(p_hint[0]), float(p_hint[1]))
+                z_max_hint = float(p_hint[2])
+            else:
+                center_xy_hint = None
+                z_max_hint = None
 
-        t_final = float(fused["t_m"])
-        p_base = ray_origin_base + t_final * ray_dir_base
-        overlays = _build_multi_eye_overlays(p_base, T_map, hinfos, cam, [u, v], bbox, [pw, ph])
-        return _finalize_result(
-            cfg,
-            target_desc,
-            camera=cam,
-            grounding_source=grounding_source,
-            depth_source=str(fused["depth_source"]),
-            p_base=p_base,
-            pixel=[u, v],
+            shelf_plane = fit_support_plane_ransac(
+                pts_lidar,
+                center_xy_hint=center_xy_hint,
+                z_max_hint=z_max_hint,
+                inlier_thresh_m=float(lf_cfg.get("plane_inlier_thresh_m", 0.015)),
+                min_inliers=int(lf_cfg.get("plane_min_inliers", 14)),
+            )
+            if shelf_plane.get("ok"):
+                bx1, by1, bx2, by2 = bbox
+                u_bot = int(round(0.5 * (bx1 + bx2)))
+                v_bot = int(min(ph - 1, round(by2 - 0.04 * max(1, by2 - by1))))
+                bot_o, bot_d = camera_pixel_to_ray_base(cam, u_bot, v_bot, pw, ph, hinfos, T_map)
+                plane_hit = intersect_bottom_ray_with_plane(bot_o, bot_d, ray_origin_base, ray_dir_base, shelf_plane)
+
+            bw_px = max(1, bbox[2] - bbox[0])
+            cone_half = float(np.clip(0.32 * bw_px / max(300.0, float(pw)), 0.032, 0.062))
+            lidar_res = extract_lidar_ray_target_depth(
+                pts_lidar,
+                ray_origin_base,
+                ray_dir_base,
+                cone_half_angle_rad=cone_half,
+                z_shelf_m=shelf_plane["z_mean_m"] if (shelf_plane and shelf_plane.get("ok")) else None,
+            )
+
+    # ---- PLAN A + PLAN B + PLAN C TRI-MODAL FUSION ----
+    st_res_for_fusion = st_res
+    if st_res_for_fusion is None and stereo_offline_reason:
+        st_res_for_fusion = {"ok": False, "reason": stereo_offline_reason}
+    fused = fuse_stereo_and_lidar_depth(
+        st_res_for_fusion,
+        lidar_res,
+        plane_hit=plane_hit,
+        rgbd_res=rgbd_res if (cam == "rgbd_rgb" or (enable_rgbd_fusion and bool(rf_cfg.get("enabled", True)))) else None,
+    )
+    arbitration = fused.get("arbitration") or {}
+    degraded_modalities = list(arbitration.get("degraded_modalities") or [])
+    conflict_warning = arbitration.get("conflict_warning")
+    stereo_ready = bool(
+        stereo_available
+        and stereo_info_ready
+        and (stereo_streams_fresh is not False)
+        and (sl_hdrs or sr_hdrs)
+    )
+    stereo_health = {
+        "stereo_ready": stereo_ready,
+        "stereo_info_ready": stereo_info_ready,
+        "stereo_streams_fresh": stereo_streams_fresh,
+        "offline_reason": stereo_offline_reason if not stereo_ready else None,
+        "lr_age_diff_ms": stereo_lr_age_diff_ms,
+    }
+    rgbd_occ_arm = rgbd_res.get("occluding_arm") if isinstance(rgbd_res, dict) else None
+    effective_occ_arm = occ_arm or rgbd_occ_arm
+
+    t_stereo_val = float(st_res["t_m"]) if (st_res and st_res.get("t_m") is not None) else None
+    t_lidar_val = float(lidar_res["t_m"]) if (lidar_res and lidar_res.get("t_m") is not None) else None
+    t_rgbd_val = float(rgbd_res["t_m"]) if (rgbd_res and rgbd_res.get("ok") and rgbd_res.get("t_m") is not None) else None
+    t_plane_val = float(plane_hit["t_m"]) if (plane_hit and plane_hit.get("ok") and plane_hit.get("t_m") is not None) else None
+
+    def _pt_at(t_val: float | None) -> list[float] | None:
+        if t_val is None:
+            return None
+        p = ray_origin_base + float(t_val) * ray_dir_base
+        return [round(float(x), 4) for x in p]
+
+    pairwise_diffs_mm = {
+        "stereo_minus_lidar_mm": _diff_mm(t_stereo_val, t_lidar_val),
+        "stereo_minus_rgbd_mm": _diff_mm(t_stereo_val, t_rgbd_val),
+        "lidar_minus_rgbd_mm": _diff_mm(t_lidar_val, t_rgbd_val),
+        "stereo_minus_plane_mm": _diff_mm(t_stereo_val, t_plane_val),
+        "lidar_minus_plane_mm": _diff_mm(t_lidar_val, t_plane_val),
+        "rgbd_minus_plane_mm": _diff_mm(t_rgbd_val, t_plane_val),
+    }
+
+    cal_h_meta, _ = load_calibration_yaml("head_cameras_extrinsics.yaml")
+    probe_payload: dict = {
+        "schema": "embodied.x2.locate_probe/v1",
+        "target": target_desc,
+        "camera": cam,
+        "grounding_source": grounding_source,
+        "pixel": [u, v],
+        "bbox": bbox,
+        "rgb_size": [pw, ph],
+        "head_q_rad": [round(head_yaw, 4), round(head_pitch, 4)],
+        "waist_q_rad": {k: round(float(waist_q.get(k, 0.0)), 4) for k in WAIST_JOINT_NAMES},
+        "live_tcps_base_m": live_tcps,
+        "ray_origin_base_m": [round(float(x), 4) for x in ray_origin_base],
+        "ray_dir_base": [round(float(x), 5) for x in ray_dir_base],
+        "calibration_active": cal_active,
+        "calibration_method": str(cal_h_meta.get("method") or "nominal_urdf"),
+        "calibration_rejected_reason": calibration_rejected_reason,
+        "calibration_rejected_by_cam": cal_rejected_by_cam or None,
+        "rgbd_extrinsics_source": rgbd_ext_src,
+        "stereo_health": stereo_health,
+        "arbitration": arbitration,
+        "frame_sync": {
+            "primary_seq": _hdr_int(primary_hdrs, "x-frame-seq"),
+            "primary_age_ms": _hdr_int(primary_hdrs, "x-frame-age-ms"),
+            "stereo_left_seq": _hdr_int(sl_hdrs, "x-frame-seq"),
+            "stereo_left_age_ms": _hdr_int(sl_hdrs, "x-frame-age-ms"),
+            "stereo_right_seq": _hdr_int(sr_hdrs, "x-frame-seq"),
+            "stereo_right_age_ms": _hdr_int(sr_hdrs, "x-frame-age-ms"),
+            "stereo_lr_age_diff_ms": stereo_lr_age_diff_ms,
+            "rgbd_depth_seq": _hdr_int(rgbd_depth_hdrs, "x-frame-seq"),
+            "rgbd_depth_age_ms": _hdr_int(rgbd_depth_hdrs, "x-frame-age-ms"),
+        },
+        "plan_a_stereo": {
+            "ok": bool(st_res and st_res.get("ok")),
+            "virtual_pinhole": bool(stereo_ctx.get("virtual_pinhole")),
+            "virtual_pitch_deg": stereo_ctx.get("virtual_pitch_deg"),
+            "fov_h_deg": stereo_ctx.get("fov_h_deg"),
+            "w_r": stereo_ctx.get("w_r"),
+            "h_r": stereo_ctx.get("h_r"),
+            "fx_r": round(float(stereo_ctx["fx_r"]), 2) if stereo_ctx.get("fx_r") is not None else None,
+            "cx_r": round(float(stereo_ctx["cx_r"]), 1) if stereo_ctx.get("cx_r") is not None else None,
+            "cy_r": round(float(stereo_ctx["cy_r"]), 1) if stereo_ctx.get("cy_r") is not None else None,
+            "dv_global_px": stereo_ctx.get("dv_global_px"),
+            "dv_local_subpx": stereo_ctx.get("dv_local_subpx"),
+            "dv_local_corr": stereo_ctx.get("dv_local_corr"),
+            "neural_stereo_used": bool(neural_ctx is not None),
+            "backend": neural_ctx.get("stereo_backend") if neural_ctx else ("sgbm_wls" if (dense_ctx and dense_ctx.get("used_wls")) else "sgbm_or_zncc"),
+            "infer_ms": neural_ctx.get("infer_ms") if neural_ctx else None,
+            "t_m": round(t_stereo_val, 4) if t_stereo_val is not None else None,
+            "p_base_m": _pt_at(t_stereo_val),
+            "score": st_res.get("score") if st_res else None,
+            "photo_consistency": st_res.get("photo_consistency") if st_res else None,
+            "spread_m": st_res.get("spread_m") if st_res else None,
+            "inliers": st_res.get("inliers") if st_res else None,
+            "valid_ratio": dense_ctx.get("valid_ratio") if dense_ctx else None,
+            "depth_source": st_res.get("depth_source") if st_res else None,
+        },
+        "plan_b_lidar": {
+            "cloud_ok": bool(lidar_ctx.get("ok")),
+            "source": lidar_ctx.get("source"),
+            "frames_used": lidar_ctx.get("frames_used", 0),
+            "point_count": lidar_ctx.get("point_count", 0),
+            "arm_filtered": lidar_ctx.get("arm_filtered", 0),
+            "ok": bool(lidar_res and lidar_res.get("ok")),
+            "t_m": round(t_lidar_val, 4) if t_lidar_val is not None else None,
+            "p_ray_base_m": _pt_at(t_lidar_val),
+            "p_cluster_centroid_base_m": lidar_res.get("p_surface_base_m") if lidar_res else None,
+            "ray_to_lidar_perp_mm": round(float(lidar_res["ray_to_lidar_perp_m"]) * 1000.0, 1)
+            if (lidar_res and lidar_res.get("ray_to_lidar_perp_m") is not None)
+            else None,
+            "ray_to_lidar_delta_xyz_mm": [round(float(x) * 1000.0, 1) for x in lidar_res["ray_to_lidar_delta_xyz_m"]]
+            if (lidar_res and isinstance(lidar_res.get("ray_to_lidar_delta_xyz_m"), list))
+            else None,
+            "inliers": lidar_res.get("inliers") if lidar_res else 0,
+            "spread_m": lidar_res.get("spread_m") if lidar_res else None,
+            "score": lidar_res.get("score") if lidar_res else None,
+            "reason": lidar_res.get("reason") if (lidar_res and not lidar_res.get("ok")) else None,
+            "shelf_plane": shelf_plane,
+            "plane_hit": plane_hit,
+        },
+        "plan_c_rgbd": {
+            "ok": bool(rgbd_res and rgbd_res.get("ok")),
+            "in_fov": bool(rgbd_res and rgbd_res.get("in_fov")),
+            "t_m": round(t_rgbd_val, 4) if t_rgbd_val is not None else None,
+            "p_base_m": rgbd_res.get("p_base_m") if rgbd_res else None,
+            "score": rgbd_res.get("score") if rgbd_res else None,
+            "spread_m": rgbd_res.get("spread_m") if rgbd_res else None,
+            "valid_px": rgbd_res.get("valid_px") if rgbd_res else None,
+            "depth_info_estimated": rgbd_res.get("depth_info_estimated") if rgbd_res else None,
+            "depth_source": rgbd_res.get("depth_source") if rgbd_res else None,
+            "reason": rgbd_res.get("reason") if (rgbd_res and not rgbd_res.get("ok")) else None,
+        },
+        "pairwise_diffs_mm": pairwise_diffs_mm,
+        "fusion": fused,
+        "occluded_by_arm": effective_occ_arm,
+        "occluding_arm_dist_m": round(occ_t, 4) if occ_t is not None else None,
+    }
+
+    if not fused.get("ok"):
+        is_arm_occ = (
+            fused.get("error") == "head_view_occluded_by_arm"
+            or (isinstance(rgbd_res, dict) and rgbd_res.get("reason") == "rgbd_hit_own_arm")
+            or bool(effective_occ_arm)
+        )
+        err_code = "head_view_occluded_by_arm" if is_arm_occ else "plan_abc_low_confidence"
+        probe_payload["ok"] = False
+        probe_payload["error"] = err_code
+        probe_file = _emit_locate_probe(cfg, probe_payload)
+        arm_hint = effective_occ_arm or "right"
+        suggestion = (
+            f"当前{arm_hint}臂已遮挡头部视觉视线（rgbd_hit_own_arm），已禁止回退到不可靠层板平面兜底！"
+            f"请立刻切换 Stage-3 手部近距测距工具：调用 x2_wrist_measure_gap(mode='active_self', active_arm='{arm_hint}', target_norm1000=[u,v]) "
+            f"用操作手自带 D405 0.1mm 深度一步算出精确 delta_base；若操作手画面也看不清目标，再调用 x2_aim_observer_arm + x2_wrist_measure_gap(mode='observer_side', ...)。"
+            if is_arm_occ
+            else "三源融合（旋转虚拟针孔神经双目 + 胸部E1R多帧点云/层板平面 + 头部RGB-D深度）均未达到置信门限（已拒绝输出不可靠 3D 坐标）。请将 norm1000_point 瞄准物体主体/标签边缘，或微调站位后重试。"
+        )
+        return {
+            "ok": False,
+            "error": err_code,
+            "camera": cam,
+            "pixel": [u, v],
+            "bbox": bbox,
+            "stereo_ready": stereo_ready,
+            "stereo_health": stereo_health,
+            "calibration_rejected_reason": calibration_rejected_reason,
+            "rgbd_extrinsics_source": rgbd_ext_src,
+            "arbitration": arbitration,
+            "degraded_modalities": degraded_modalities,
+            "conflict_warning": conflict_warning,
+            "neural_stereo_used": bool(neural_ctx is not None),
+            "stereo_score": st_res.get("score") if st_res else None,
+            "stereo_inliers": st_res.get("inliers") if st_res else None,
+            "stereo_total_samples": st_res.get("total_samples") if st_res else None,
+            "stereo_dv_global_px": stereo_ctx.get("dv_global_px"),
+            "stereo_dv_local_subpx": stereo_ctx.get("dv_local_subpx"),
+            "dense_valid_ratio": dense_ctx.get("valid_ratio") if dense_ctx else None,
+            "candidate_t_stereo_m": round(t_stereo_val, 4) if t_stereo_val is not None else None,
+            "candidate_t_lidar_m": round(t_lidar_val, 4) if t_lidar_val is not None else None,
+            "candidate_t_rgbd_m": round(t_rgbd_val, 4) if t_rgbd_val is not None else None,
+            "lidar_frames_used": lidar_ctx.get("frames_used", 0),
+            "shelf_plane": shelf_plane,
+            "t_rgbd_diagnostic_m": round(t_rgbd_val, 4) if t_rgbd_val is not None else None,
+            "pairwise_diffs_mm": pairwise_diffs_mm,
+            "occluded_by_arm": effective_occ_arm,
+            "occluding_arm": effective_occ_arm,
+            "occluding_arm_dist_m": round(occ_t, 4) if occ_t is not None else None,
+            "recommended_next_tool": "x2_wrist_measure_gap" if is_arm_occ else None,
+            "probe_log_file": probe_file,
+            "suggestion": suggestion,
+        }
+
+    t_final = float(fused["t_m"])
+    p_base = ray_origin_base + t_final * ray_dir_base
+    apparent_size_m, suggested_radius_m = estimate_apparent_object_size_m(bbox, [pw, ph], hinfos.get(cam), t_final)
+
+    object_3d_space: dict = {"ok": False, "reason": "rgbd_depth_unavailable"}
+    if rgbd_depth_mm is not None and rgbd_info is not None:
+        bbox_rgbd = _project_bbox_to_rgbd_depth(
+            primary_cam=cam,
             bbox=bbox,
-            rgb_size=[pw, ph],
-            head_yaw=head_yaw,
-            head_pitch=head_pitch,
-            det_conf=min(det_conf, float(fused["score"])),
-            overlays=overlays,
-            front_obstacle_min_m=front_obs_m,
-            extra={
-                "fusion_mode": fused.get("fusion_mode"),
-                "virtual_pinhole_used": bool(stereo_ctx.get("virtual_pinhole")),
-                "neural_stereo_used": bool(neural_ctx is not None),
-                "stereo_backend": neural_ctx.get("stereo_backend") if neural_ctx else ("sgbm_wls" if (dense_ctx and dense_ctx.get("used_wls")) else "sgbm_or_zncc"),
-                "neural_stereo_infer_ms": neural_ctx.get("infer_ms") if neural_ctx else None,
-                "neural_stereo_load_ms": neural_ctx.get("load_ms") if neural_ctx else None,
-                "stereo_score": st_res.get("score") if st_res else None,
-                "stereo_inliers": st_res.get("inliers") if st_res else None,
-                "stereo_total_samples": st_res.get("total_samples") if st_res else None,
-                "stereo_spread_m": st_res.get("spread_m") if st_res else None,
-                "stereo_photo_consistency": st_res.get("photo_consistency") if st_res else None,
-                "stereo_dv_global_px": stereo_ctx.get("dv_global_px"),
-                "dense_wls_used": dense_ctx.get("used_wls") if dense_ctx else False,
-                "dense_valid_ratio": dense_ctx.get("valid_ratio") if dense_ctx else None,
-                "t_stereo_m": round(float(st_res["t_m"]), 4) if (st_res and st_res.get("t_m") is not None) else None,
-                "t_lidar_m": round(float(lidar_res["t_m"]), 4) if (lidar_res and lidar_res.get("t_m") is not None) else None,
-                "lidar_inliers": lidar_res.get("inliers") if lidar_res else 0,
-                "lidar_spread_m": lidar_res.get("spread_m") if lidar_res else None,
-                "lidar_frames_used": lidar_ctx.get("frames_used", 0),
-                "lidar_source": lidar_ctx.get("source"),
-                "stereo_lidar_diff_m": fused.get("stereo_lidar_diff_m"),
-                "t_plane_m": round(float(plane_hit["t_m"]), 4) if (plane_hit and plane_hit.get("ok")) else None,
-                "shelf_plane": shelf_plane if (shelf_plane and shelf_plane.get("ok")) else None,
-                "t_rgbd_diagnostic_m": round(t_rgbd_diag, 4) if t_rgbd_diag is not None else None,
-                "occluded_by_arm_near_ray": occ_arm,
-                "stereo_baseline_m": baseline_m,
-                "calibration_active": cal_active,
-            },
+            primary_size=[pw, ph],
+            depth_shape=rgbd_depth_mm.shape[:2],
+            rgbd_info=rgbd_info,
+            T_base_rgbd=T_base_rgbd,
+            p_surface_hint_base=p_base,
+            apparent_size_m=apparent_size_m,
+        )
+        object_3d_space = estimate_object_3d_space(
+            depth_mm=rgbd_depth_mm,
+            rgbd_info=rgbd_info,
+            T_base_rgbd=T_base_rgbd,
+            bbox_rgbd=bbox_rgbd,
+            p_surface_hint_base=p_base,
+            arm_spheres=arm_spheres,
+            shelf_plane=shelf_plane,
+            cfg=cfg,
         )
 
-    # Explicit Legacy Path: downward foot rgbd_rgb + rgbd_depth/raw (only when --camera rgbd_rgb is explicitly selected)
-    rgb_bytes, _ = cc.get_bytes("/v1/x2/vision/rgbd_rgb/frame.jpg")
-    depth_bytes, _ = cc.get_bytes("/v1/x2/vision/rgbd_depth/raw")
-    info = cc.get_json("/v1/x2/vision/rgbd_depth/info")
-    rgb_img = cv2.imdecode(np.frombuffer(rgb_bytes, np.uint8), cv2.IMREAD_COLOR)
-    depth_mm = cv2.imdecode(np.frombuffer(depth_bytes, np.uint8), cv2.IMREAD_UNCHANGED)
-    if rgb_img is None or depth_mm is None:
-        raise RuntimeError("failed_to_decode_rgb_or_depth")
-    rgb_h, rgb_w = rgb_img.shape[:2]
-    dep_h, dep_w = depth_mm.shape[:2]
+    if object_3d_space.get("ok"):
+        ib = object_3d_space["inferred_3d_box_m"]
+        gh = object_3d_space["grasp_hints"]
+        ex = ib["extents_xyz"]
+        zb = gh["side_grasp_z_band_m"]
+        sup_z = object_3d_space.get("support_surface_z_m")
+        sup_txt = f"局部支撑面 z={sup_z:.3f}m，" if sup_z is not None else ""
+        back_txt = "（背面由宽度对称先验补全，深长物体请结合视觉画面修正）" if ib.get("back_face_inferred") else "（42°俯视已直接看到顶部纵深）"
+        td_txt = " ⚠物体极矮/扁平，侧抓易刮桌面，建议谨慎下探或调整策略。" if gh.get("top_down_recommended") else ""
+        w_txt = "" if gh.get("width_fits_gripper_10cm") else " ⚠物体左右宽度超出OmniPicker 10cm张口，请换窄边/朝向！"
+        envelope_guidance = (
+            f"3D占据空间已估算：{sup_txt}推断3D框尺寸约 {ex[0]*100:.1f}×{ex[1]*100:.1f}×{ex[2]*100:.1f} cm{back_txt}，"
+            f"腰部推荐侧抓Z带=[{zb[0]:.3f}, {zb[1]:.3f}]m（point_base_m 已按腰部中心修正，同时保留实测前沿 surface_point_base_m）。"
+            f"OmniPicker TCP 位于两指指腹中心（有效指深~7cm、最大开口~10cm），pre_grasp 到位后请对照双指与推荐Z带自主定夺最终包络位移！{td_txt}{w_txt}"
+        )
+    elif apparent_size_m is not None:
+        envelope_guidance = (
+            f"实测前沿表面位于 surface_point_base_m，由包围框与深度测得物体表观宽×高约 "
+            f"{apparent_size_m[0]*100:.1f}×{apparent_size_m[1]*100:.1f} cm（估算半厚/半径约 {suggested_radius_m*100:.1f} cm）。"
+            f"OmniPicker TCP 位于两指指腹中心（有效指深约 7 cm、最大开口约 10 cm）：pre_grasp 到位后，"
+            f"请结合物体真实形状与腕部/俯视画面，自主定夺最终需要深入到物体质心包络区的 delta_base！"
+        )
+    else:
+        envelope_guidance = (
+            "实测前沿表面位于 surface_point_base_m；OmniPicker TCP 位于两指指腹中心（有效指深约 7 cm、最大开口约 10 cm），"
+            "pre_grasp 后请结合物体形状与画面自主定夺最终深入质心包络区的位移。"
+        )
 
-    T_corr, cfg_rotated_180 = load_extrinsics_meta(cfg)
-    stream_upright = bool(info.get("upright_rectified", False))
-    need_local_180 = (not stream_upright) and cfg_rotated_180
-
-    u, v, bbox, det_conf, grounding_source = _resolve_2d_coords(
-        rgb_bytes, rgb_w, rgb_h, target_desc, pixel_override, norm1000_point, norm1000_bbox
+    inferred_box_for_overlay = object_3d_space.get("inferred_3d_box_m") if object_3d_space.get("ok") else None
+    p_overlay_ref = (
+        np.asarray(object_3d_space["grasp_hints"]["suggested_grasp_center_m"], dtype=np.float64)
+        if object_3d_space.get("ok")
+        else p_base
     )
-    if need_local_180 and pixel_override is None:
-        u, v, bbox = upright_to_raw_180(u, v, bbox, rgb_w, rgb_h)
-
-    sx = dep_w / max(1.0, float(rgb_w))
-    sy = dep_h / max(1.0, float(rgb_h))
-    du, dv = int(round(u * sx)), int(round(v * sy))
-    bbox_depth = [int(round(bbox[0] * sx)), int(round(bbox[1] * sy)), int(round(bbox[2] * sx)), int(round(bbox[3] * sy))]
-
-    z_m, depth_ratio, used_radius, valid_px = robust_depth_m(depth_mm, du, dv, bbox_depth=bbox_depth)
-    fx, fy, cx, cy = float(info["fx"]), float(info["fy"]), float(info["cx"]), float(info["cy"])
-    p_cam = np.array([(du - cx) * z_m / fx, (dv - cy) * z_m / fy, z_m], dtype=np.float64)
-    p_base = cam_to_base(p_cam=p_cam, cfg=cfg, head_yaw=head_yaw, head_pitch=head_pitch, T_cam_corr=T_corr)
-
-    return _finalize_result(
+    overlays = _build_multi_eye_overlays(
+        p_overlay_ref, T_map, hinfos, cam, [u, v], bbox, [pw, ph], inferred_3d_box_m=inferred_box_for_overlay
+    )
+    result = _finalize_result(
         cfg,
         target_desc,
-        camera="rgbd_rgb",
+        camera=cam,
         grounding_source=grounding_source,
-        depth_source="rgbd_depth",
+        depth_source=str(fused["depth_source"]),
         p_base=p_base,
         pixel=[u, v],
         bbox=bbox,
-        rgb_size=[rgb_w, rgb_h],
+        rgb_size=[pw, ph],
         head_yaw=head_yaw,
         head_pitch=head_pitch,
-        det_conf=min(det_conf, max(depth_ratio, 0.25)),
+        det_conf=min(det_conf, float(fused["score"])),
+        overlays=overlays,
         front_obstacle_min_m=front_obs_m,
+        object_3d_space=object_3d_space,
         extra={
-            "stream_upright_rectified": stream_upright,
-            "p_cam_m": [round(float(v_), 4) for v_ in p_cam],
-            "depth_sampling_radius": used_radius,
-            "depth_valid_pixels": valid_px,
-            "depth_info_estimated": bool(info.get("estimated", False)),
+            "fusion_mode": fused.get("fusion_mode"),
+            "fusion_weights": fused.get("weights"),
+            "rejected_outlier": fused.get("rejected_outlier"),
+            "virtual_pinhole_used": bool(stereo_ctx.get("virtual_pinhole")),
+            "virtual_pitch_deg": stereo_ctx.get("virtual_pitch_deg"),
+            "virtual_fx_px": round(float(stereo_ctx["fx_r"]), 2) if stereo_ctx.get("fx_r") is not None else None,
+            "neural_stereo_used": bool(neural_ctx is not None),
+            "stereo_backend": neural_ctx.get("stereo_backend") if neural_ctx else ("sgbm_wls" if (dense_ctx and dense_ctx.get("used_wls")) else "sgbm_or_zncc"),
+            "neural_stereo_infer_ms": neural_ctx.get("infer_ms") if neural_ctx else None,
+            "neural_stereo_load_ms": neural_ctx.get("load_ms") if neural_ctx else None,
+            "stereo_score": st_res.get("score") if st_res else None,
+            "stereo_inliers": st_res.get("inliers") if st_res else None,
+            "stereo_total_samples": st_res.get("total_samples") if st_res else None,
+            "stereo_spread_m": st_res.get("spread_m") if st_res else None,
+            "stereo_photo_consistency": st_res.get("photo_consistency") if st_res else None,
+            "stereo_dv_global_px": stereo_ctx.get("dv_global_px"),
+            "stereo_dv_local_subpx": stereo_ctx.get("dv_local_subpx"),
+            "stereo_lr_age_diff_ms": stereo_lr_age_diff_ms,
+            "dense_wls_used": dense_ctx.get("used_wls") if dense_ctx else False,
+            "dense_valid_ratio": dense_ctx.get("valid_ratio") if dense_ctx else None,
+            "t_stereo_m": round(t_stereo_val, 4) if t_stereo_val is not None else None,
+            "t_lidar_m": round(t_lidar_val, 4) if t_lidar_val is not None else None,
+            "t_rgbd_m": round(t_rgbd_val, 4) if t_rgbd_val is not None else None,
+            "rgbd_in_fov": bool(rgbd_res and rgbd_res.get("in_fov")),
+            "rgbd_extrinsics_source": rgbd_ext_src,
+            "lidar_inliers": lidar_res.get("inliers") if lidar_res else 0,
+            "lidar_spread_m": lidar_res.get("spread_m") if lidar_res else None,
+            "lidar_frames_used": lidar_ctx.get("frames_used", 0),
+            "lidar_source": lidar_ctx.get("source"),
+            "ray_to_lidar_perp_mm": round(float(lidar_res["ray_to_lidar_perp_m"]) * 1000.0, 1)
+            if (lidar_res and lidar_res.get("ray_to_lidar_perp_m") is not None)
+            else None,
+            "ray_to_lidar_delta_xyz_mm": [round(float(x) * 1000.0, 1) for x in lidar_res["ray_to_lidar_delta_xyz_m"]]
+            if (lidar_res and isinstance(lidar_res.get("ray_to_lidar_delta_xyz_m"), list))
+            else None,
+            "stereo_lidar_diff_m": fused.get("stereo_lidar_diff_m"),
+            "pairwise_diffs_mm": pairwise_diffs_mm,
+            "t_plane_m": round(t_plane_val, 4) if t_plane_val is not None else None,
+            "shelf_plane": shelf_plane if (shelf_plane and shelf_plane.get("ok")) else None,
+            "t_rgbd_diagnostic_m": round(t_rgbd_val, 4) if t_rgbd_val is not None else None,
+            "waist_q_rad": {k: round(float(waist_q.get(k, 0.0)), 4) for k in WAIST_JOINT_NAMES},
+            "occluded_by_arm_near_ray": effective_occ_arm,
+            "stereo_baseline_m": baseline_m,
+            "stereo_ready": stereo_ready,
+            "stereo_health": stereo_health,
+            "calibration_active": cal_active,
+            "calibration_rejected_reason": calibration_rejected_reason,
+            "arbitration": arbitration,
+            "degraded_modalities": degraded_modalities,
+            "conflict_warning": conflict_warning,
+            "apparent_size_m": apparent_size_m,
+            "suggested_center_offset_m": suggested_radius_m,
+            "envelope_guidance": envelope_guidance,
         },
     )
+    probe_payload["ok"] = True
+    probe_payload["t_final_m"] = round(t_final, 4)
+    probe_payload["center_source"] = result.get("center_source")
+    probe_payload["surface_point_base_m"] = result["surface_point_base_m"]
+    probe_payload["point_base_m"] = result["point_base_m"]
+    probe_payload["surface_to_center_mm_applied"] = result["surface_to_center_mm_applied"]
+    probe_payload["apparent_size_m"] = apparent_size_m
+    probe_payload["suggested_center_offset_m"] = suggested_radius_m
+    probe_payload["object_3d_space"] = object_3d_space
+    probe_payload["recommended_arm"] = result["recommended_arm"]
+    probe_payload["reachable"] = result["reachable"]
+    probe_payload["distance_from_shoulder_m"] = result["distance_from_shoulder_m"]
+    probe_payload["max_shoulder_reach_m"] = result["max_shoulder_reach_m"]
+    probe_file = _emit_locate_probe(cfg, probe_payload)
+    if probe_file:
+        result["probe_log_file"] = probe_file
+    return result
 
 
 if __name__ == "__main__":
@@ -1762,12 +2931,13 @@ if __name__ == "__main__":
     ap.add_argument("--config", default="skills/x2-ik-manipulation/config/ik_config.yaml")
     ap.add_argument("--control-core-url", default=None)
     ap.add_argument("--target", required=True)
-    ap.add_argument("--camera", choices=["front_center", "stereo_left", "stereo_right", "rgbd_rgb"], default="stereo_left")
+    ap.add_argument("--camera", choices=["front_center", "stereo_left", "stereo_right", "rgbd_rgb"], default="rgbd_rgb")
     ap.add_argument("--pixel", nargs=2, type=int, default=None, help="Direct pixel (u v) override")
     ap.add_argument("--norm1000-point", nargs=2, type=float, default=None, help="Upright 0..1000 [u v] from main LLM")
     ap.add_argument("--norm1000-bbox", nargs=4, type=float, default=None, help="Upright 0..1000 [x1 y1 x2 y2] from main LLM")
     ap.add_argument("--disable-neural-stereo", action="store_true", help="Disable TensorRT neural stereo (force SGBM fallback)")
     ap.add_argument("--disable-lidar-fusion", action="store_true", help="Disable Plan B chest E1R multi-frame LiDAR fusion")
+    ap.add_argument("--disable-rgbd-fusion", action="store_true", help="Disable Plan C downward head RGB-D depth fusion")
     args = ap.parse_args()
     try:
         cfg = load_yaml_config(args.config)
@@ -1784,6 +2954,7 @@ if __name__ == "__main__":
                     camera=args.camera,
                     enable_neural_stereo=not args.disable_neural_stereo,
                     enable_lidar_fusion=not args.disable_lidar_fusion,
+                    enable_rgbd_fusion=not args.disable_rgbd_fusion,
                 ),
                 ensure_ascii=False,
             )

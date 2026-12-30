@@ -88,8 +88,8 @@
             <article class="x2-cam-card" data-x2-stream="rear"><header class="x2-cam-head"><span>3. 头部后视 RGB</span><span class="x2-cam-meta" id="x2-meta-rear">—</span></header><div class="x2-cam-box"><img id="x2-img-rear" alt="头部后视 RGB" data-x2-zoom="rear"></div></article>
             <article class="x2-cam-card" data-x2-stream="stereo_left"><header class="x2-cam-head"><span>4. 前视双目左 RGB（双目测距）</span><span class="x2-cam-meta" id="x2-meta-stereo_left">—</span></header><div class="x2-cam-box"><img id="x2-img-stereo_left" alt="前视双目左 RGB" data-x2-zoom="stereo_left"><canvas id="x2-vision-overlay-stereo_left" class="x2-vision-overlay"></canvas></div></article>
             <article class="x2-cam-card" data-x2-stream="stereo_right"><header class="x2-cam-head"><span>5. 前视双目右 RGB（双目测距）</span><span class="x2-cam-meta" id="x2-meta-stereo_right">—</span></header><div class="x2-cam-box"><img id="x2-img-stereo_right" alt="前视双目右 RGB" data-x2-zoom="stereo_right"><canvas id="x2-vision-overlay-stereo_right" class="x2-vision-overlay"></canvas></div></article>
-            <article class="x2-cam-card" data-x2-stream="wrist_left_rgb"><header class="x2-cam-head"><span>6. 左夹爪 D405 RGB</span><span class="x2-cam-meta" id="x2-meta-wrist_left_rgb">—</span></header><div class="x2-cam-box"><img id="x2-img-wrist_left_rgb" alt="左夹爪 D405 RGB" data-x2-zoom="wrist_left_rgb"></div></article>
-            <article class="x2-cam-card" data-x2-stream="wrist_right_rgb"><header class="x2-cam-head"><span>7. 右夹爪 D405 RGB</span><span class="x2-cam-meta" id="x2-meta-wrist_right_rgb">—</span></header><div class="x2-cam-box"><img id="x2-img-wrist_right_rgb" alt="右夹爪 D405 RGB" data-x2-zoom="wrist_right_rgb"></div></article>
+            <article class="x2-cam-card" data-x2-stream="wrist_left_rgb"><header class="x2-cam-head"><span>6. 左夹爪 D405 RGB</span><span class="x2-cam-meta" id="x2-meta-wrist_left_rgb">—</span></header><div class="x2-cam-box"><img id="x2-img-wrist_left_rgb" alt="左夹爪 D405 RGB" data-x2-zoom="wrist_left_rgb"><canvas id="x2-vision-overlay-wrist_left_rgb" class="x2-vision-overlay"></canvas></div></article>
+            <article class="x2-cam-card" data-x2-stream="wrist_right_rgb"><header class="x2-cam-head"><span>7. 右夹爪 D405 RGB</span><span class="x2-cam-meta" id="x2-meta-wrist_right_rgb">—</span></header><div class="x2-cam-box"><img id="x2-img-wrist_right_rgb" alt="右夹爪 D405 RGB" data-x2-zoom="wrist_right_rgb"><canvas id="x2-vision-overlay-wrist_right_rgb" class="x2-vision-overlay"></canvas></div></article>
             <article class="x2-cam-card" data-x2-stream="rgbd_depth_color"><header class="x2-cam-head"><span>8. RGB-D 深度伪彩</span><span class="x2-cam-meta" id="x2-meta-rgbd_depth_color">—</span></header><div class="x2-cam-box"><img id="x2-img-rgbd_depth_color" alt="RGB-D 深度伪彩" data-x2-zoom="rgbd_depth_color"></div><footer class="x2-cam-foot" id="x2-depth-stats">中心: — m · 最近: — m · 有效率: —</footer></article>
           </div>
           <article class="x2-lidar-card">
@@ -341,6 +341,10 @@
         <div class="agent-wb-topbar">
           <div class="agent-wb-title-row">
             <h2>Agent · 对话与工具/动作可视化测试台</h2>
+            <div class="agent-route-switcher" id="agent-route-switcher" role="group" aria-label="Agent 运行模式切换">
+              <button type="button" class="agent-route-btn is-active" data-route-mode="classic" id="agent-route-classic-btn">传统回合 Classic</button>
+              <button type="button" class="agent-route-btn" data-route-mode="video_duplex" id="agent-route-duplex-btn">⚡ 实时双工 Duplex</button>
+            </div>
             <span class="agent-chip" id="agent-conn-chip">Agent: 连接中…</span>
             <span class="agent-chip" id="agent-asr-chip">ASR: —</span>
             <span class="agent-chip" id="agent-queue-chip">Task Queue: 0 排队</span>
@@ -356,6 +360,16 @@
             <button type="button" id="agent-neutral-stand-btn" class="secondary">↺ 恢复中位站姿（含手部）</button>
             <button type="button" id="agent-interrupt-btn" class="x2-estop-btn">■ 打断当前任务 (Preempt)</button>
           </div>
+        </div>
+
+        <div class="agent-duplex-strip" id="agent-duplex-telemetry-strip" hidden aria-label="实时双工流与 4x4090 遥测">
+          <span class="agent-chip" id="agent-duplex-ws-chip">Duplex WS: IDLE</span>
+          <span class="agent-chip" id="agent-duplex-gw-chip">4090 后端: 未探测</span>
+          <span class="agent-chip blue" id="agent-duplex-stream-chip">3图流: T型3图 · 512×384 · 0.0Hz</span>
+          <span class="agent-chip" id="agent-duplex-metrics-chip">Epoch #0 (0/50帧) · Cache — · TTFT —</span>
+          <span class="agent-chip" id="agent-duplex-watch-chip">Watch 巡检: ON</span>
+          <button type="button" id="agent-duplex-healthz-btn" class="secondary" style="padding:3px 8px;font-size:11px;">↻ 探测 4090</button>
+          <button type="button" id="agent-duplex-preview-btn" class="secondary" style="padding:3px 8px;font-size:11px;">👁 预览3图帧</button>
         </div>
 
         <div class="agent-wb-grid">
@@ -384,6 +398,17 @@
                     <option value="medium">Medium (中)</option>
                     <option value="high">High (高)</option>
                   </select>
+                </label>
+                <label class="agent-inline-select" id="agent-chat-duplex-profile-wrap" hidden><span>画质档位</span>
+                  <select id="agent-chat-duplex-profile">
+                    <option value="cruise">Cruise (384×288)</option>
+                    <option value="default" selected>Default (512×384)</option>
+                    <option value="roi_hd">ROI HD (640×480)</option>
+                  </select>
+                </label>
+                <label class="agent-inline-select" id="agent-chat-duplex-watch-wrap" hidden style="gap:4px;">
+                  <input type="checkbox" id="agent-chat-duplex-watch" checked>
+                  <span>Watch巡检</span>
                 </label>
               </div>
               <div class="agent-quick-row">
@@ -437,6 +462,7 @@
                 <div class="agent-kv-row"><span>API 通道</span><span id="agent-hand-api">—</span></div>
                 <div class="agent-kv-row"><span>活跃臂 / 序列</span><span id="agent-hand-seq">—</span></div>
                 <div class="agent-kv-row"><span>目标 vs 硬件反馈</span><span id="agent-hand-joints">—</span></div>
+                <div class="agent-kv-row"><span>TCP-目标三维残差</span><span id="agent-hand-tcp-delta">—</span></div>
                 <div style="margin-top:6px;">
                   <div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;">
                     <span id="agent-hand-claw-text">OmniPicker 夹爪：—</span>
@@ -622,9 +648,21 @@
                 <option value="openai_compat">OpenAI 兼容 (/chat/completions)</option>
                 <option value="gemini_native">Google Gemini 原生 (generateContent)</option>
                 <option value="amazon_bedrock">Amazon Bedrock (OpenAI 兼容)</option>
+                <option value="video_duplex">4×4090 实时双工视频流 (WS /v1/video-agent/session)</option>
               </select>
             </label>
             <label>模型名 (model)<input type="text" id="agent-m-model" placeholder="如 gemini-2.5-flash / gpt-4o-mini / qwen-plus"></label>
+            <div id="agent-m-duplex-wrap" class="span-2 agent-duplex-subgrid" hidden>
+              <label>机器人标识 (robot_id，用于单机独占锁)
+                <input type="text" id="agent-m-duplex-robot-id" value="x2-01" placeholder="x2-01">
+              </label>
+              <label>自定义 /healthz 地址（留空按 WS 地址自动推导）
+                <input type="text" id="agent-m-duplex-healthz" placeholder="如 http://192.168.3.239:31234/healthz">
+              </label>
+              <label class="agent-cfg-check span-2">
+                <input type="checkbox" id="agent-m-duplex-evict" checked> 新会话自动抢占旧连接 (<code>evict_previous=true</code>)
+              </label>
+            </div>
             <label id="agent-m-aws-region-wrap" class="span-2" hidden>AWS 区域 (Region，自动生成 Bedrock OpenAI 端点，留空则按 Base URL 推断)
               <input type="text" id="agent-m-aws-region" list="agent-m-aws-region-list" placeholder="如 us-east-1 / us-west-2 / ap-northeast-1">
               <datalist id="agent-m-aws-region-list">
@@ -666,7 +704,16 @@
           <div class="agent-cfg-form">
             <label class="agent-cfg-check span-2"><input type="checkbox" id="agent-cfg-action-only" checked> <strong>调用工具时精简文本输出（Tool-First · 普通对话自由交流，执行工具减少冗余播报）</strong></label>
             <label class="agent-cfg-check span-2"><input type="checkbox" id="agent-cfg-dryrun-default"> 默认开启 Dry-Run 演练（不下发硬件动作）</label>
-            <label>默认对话模型<select id="agent-cfg-default-model"></select></label>
+            <label>默认运行模式
+              <select id="agent-cfg-interaction-mode">
+                <option value="classic">传统回合模式 (Classic HTTP)</option>
+                <option value="video_duplex">⚡ 实时双工视频流模式 (4×4090 WS)</option>
+              </select>
+            </label>
+            <label>默认双工服务端 Profile
+              <select id="agent-cfg-default-duplex-model"></select>
+            </label>
+            <label>默认传统对话模型<select id="agent-cfg-default-model"></select></label>
             <label>默认 CoT 思考等级
               <select id="agent-cfg-default-thinking">
                 <option value="off">Off (关闭思考)</option>
@@ -697,9 +744,53 @@
             <label>视觉帧最大宽度 px (240~1280)
               <input type="number" id="agent-cfg-vision-maxw" value="640" min="240" max="1280" step="32">
             </label>
-            <label class="span-2">常驻相机列表（逗号分隔，默认 <code>front_center, stereo_left, stereo_right</code>）
+            <label class="span-2">常驻相机列表（传统模式，逗号分隔）
               <input type="text" id="agent-cfg-vision-cameras" value="front_center, stereo_left, stereo_right" placeholder="front_center, stereo_left, stereo_right">
             </label>
+            <div class="span-2 agent-duplex-policy-box">
+              <h4>⚡ 实时双工模式（3 图流 + 动态 1–3 Hz）策略</h4>
+              <div class="agent-cfg-form">
+                <label>3 图传输布局
+                  <select id="agent-cfg-duplex-layout">
+                    <option value="t_mosaic_3cam">T 型单帧三视图（中眼+双腕，推荐）</option>
+                    <option value="separate_3cam">3 路独立帧（对比测试）</option>
+                  </select>
+                </label>
+                <label>默认画面档位
+                  <select id="agent-cfg-duplex-profile">
+                    <option value="cruise">cruise (384×288 · 108 tok)</option>
+                    <option value="default">default (512×384 · 192 tok)</option>
+                    <option value="roi_hd">roi_hd (640×480 · 300 tok)</option>
+                  </select>
+                </label>
+                <label>待机推流帧率 Hz (0.5~2.0)
+                  <input type="number" id="agent-cfg-duplex-idle-fps" value="1.0" step="0.5" min="0.5" max="2.0">
+                </label>
+                <label>底盘移动帧率 Hz (1.0~4.0)
+                  <input type="number" id="agent-cfg-duplex-loco-fps" value="2.5" step="0.5" min="1.0" max="4.0">
+                </label>
+                <label>机械臂操作帧率 Hz (1.0~3.0)
+                  <input type="number" id="agent-cfg-duplex-manip-fps" value="1.5" step="0.5" min="1.0" max="3.0">
+                </label>
+                <label>尾帧稳像延时 ms (40~400)
+                  <input type="number" id="agent-cfg-duplex-settle-ms" value="100" step="10" min="40" max="400">
+                </label>
+                <label>Epoch 降频退避帧数 (15~45)
+                  <input type="number" id="agent-cfg-duplex-backoff" value="32" step="1" min="15" max="45">
+                </label>
+                <label>双工默认思考档位
+                  <select id="agent-cfg-duplex-effort">
+                    <option value="off">off (亚秒极速，推荐)</option>
+                    <option value="low">low (轻量规划)</option>
+                    <option value="high">high (深度规划)</option>
+                    <option value="xhigh">xhigh</option>
+                  </select>
+                </label>
+                <label class="agent-cfg-check span-2">
+                  <input type="checkbox" id="agent-cfg-duplex-watch" checked> 长动作期开启 Watch-While-Acting 900ms 后台安全巡检
+                </label>
+              </div>
+            </div>
             <label class="span-2">L0 急停关键词（逗号分隔，命中立即触发 POST /v1/stop）
               <input type="text" id="agent-cfg-safety-keywords" placeholder="停下, 停止, 别动, 急停, stop, halt">
             </label>

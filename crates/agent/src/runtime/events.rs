@@ -82,6 +82,8 @@ pub struct UiEvent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnRuntimeStatus {
     pub phase: String, // "idle" | "thinking" | "executing_tool" | "finished" | "interrupted" | "error"
+    #[serde(default)]
+    pub route: Option<String>, // "classic" | "video_duplex"
     pub step: usize,
     pub max_steps: usize,
     pub task_id: Option<String>,
@@ -98,6 +100,7 @@ impl TurnRuntimeStatus {
     pub fn idle(max_steps: usize) -> Self {
         Self {
             phase: "idle".into(),
+            route: None,
             step: 0,
             max_steps,
             task_id: None,

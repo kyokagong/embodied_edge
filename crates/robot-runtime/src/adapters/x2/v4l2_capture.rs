@@ -15,6 +15,7 @@ use std::{
 };
 
 // Linux V4L2 ioctl numbers (same on x86_64 and aarch64)
+const VIDIOC_G_FMT: libc::c_ulong = 0xC0D0_5604;
 const VIDIOC_S_FMT: libc::c_ulong = 0xC0D0_5605;
 const VIDIOC_REQBUFS: libc::c_ulong = 0xC014_5608;
 const VIDIOC_QUERYBUF: libc::c_ulong = 0xC058_5609;
@@ -45,6 +46,7 @@ struct V4l2StreamParm {
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 const V4L2_MEMORY_MMAP: u32 = 1;
 const V4L2_PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
+const V4L2_PIX_FMT_Z16: u32 = u32::from_le_bytes(*b"Z16 ");
 
 #[repr(C)]
 struct V4l2PixFormat {
@@ -123,18 +125,18 @@ pub fn detect_hub_version() -> &'static str {
     "V4"
 }
 
-/// Discover RealSense D405 V4L2 RGB capture devices (`index == 4`, YUYV).
-pub fn discover_wrist_v4l2_devices() -> Vec<(String, u32)> {
+/// Discover RealSense D405 V4L2 devices matching a specific UVC `index` ("4" for YUYV RGB, "0" for Z16 Depth).
+fn discover_wrist_v4l2_by_index(target_index: &str, left_id: &str, right_id: &str) -> Vec<(String, u32)> {
     let hub = detect_hub_version();
     let port_map: [(&str, &[&str]); 2] = if hub == "V3" {
         [
-            ("wrist_left_rgb", &["2-2.2:1.0", "2-2.3:1.0"]),
-            ("wrist_right_rgb", &["2-2.1:1.0"]),
+            (left_id, &["2-2.2:1.0", "2-2.3:1.0"]),
+            (right_id, &["2-2.1:1.0"]),
         ]
     } else {
         [
-            ("wrist_left_rgb", &["2-2.1:1.0", "2-2.4:1.0"]),
-            ("wrist_right_rgb", &["2-2.2:1.0", "2-2.3:1.0"]),
+            (left_id, &["2-2.1:1.0", "2-2.4:1.0"]),
+            (right_id, &["2-2.2:1.0", "2-2.3:1.0"]),
         ]
     };
 
@@ -157,7 +159,7 @@ pub fn discover_wrist_v4l2_devices() -> Vec<(String, u32)> {
         };
         let name = fs::read_to_string(entry.join("name")).unwrap_or_default();
         let idx = fs::read_to_string(entry.join("index")).unwrap_or_default();
-        if !name.contains("RealSense") || idx.trim() != "4" {
+        if !name.contains("RealSense") || idx.trim() != target_index {
             continue;
         }
         let dev_real = fs::canonicalize(entry.join("device"))
@@ -170,6 +172,184 @@ pub fn discover_wrist_v4l2_devices() -> Vec<(String, u32)> {
         }
     }
     found
+}
+
+/// Discover RealSense D405 V4L2 RGB capture devices (`index == 4`, YUYV).
+pub fn discover_wrist_v4l2_devices() -> Vec<(String, u32)> {
+    discover_wrist_v4l2_by_index("4", "wrist_left_rgb", "wrist_right_rgb")
+}
+
+/// Discover RealSense D405 V4L2 16-bit Depth capture devices (`index == 0`, `'Z16 '`, 0.1 mm units).
+pub fn discover_wrist_depth_v4l2_devices() -> Vec<(String, u32)> {
+    discover_wrist_v4l2_by_index("0", "wrist_left_depth", "wrist_right_depth")
+}
+
+/// Pre-configure a D405 Z16 depth node to `480x270 @ 15 FPS` BEFORE starting its sibling RGB stream.
+/// Verified on live X2 D405 firmware: once the sibling RGB node is streaming, `VIDIOC_S_FMT` on Z16
+/// returns `EIO`, whereas pre-configuring `480x270 Z16 @ 15 FPS` upfront allows clean on-demand
+/// `REQBUFS + STREAMON` depth captures alongside active dual-wrist RGB streaming with zero USB errors.
+pub fn preconfigure_wrist_depth_z16(video_idx: u32) -> bool {
+    let dev_path = format!("/dev/video{video_idx}");
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&dev_path)
+    else {
+        return false;
+    };
+    let fd = file.as_raw_fd();
+    let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
+    fmt.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    fmt.pix.width = 480;
+    fmt.pix.height = 270;
+    fmt.pix.pixelformat = V4L2_PIX_FMT_Z16;
+    fmt.pix.field = 1;
+    let sfmt_ok = unsafe { libc::ioctl(fd, VIDIOC_S_FMT as _, &mut fmt) } == 0;
+    let mut parm: V4l2StreamParm = unsafe { std::mem::zeroed() };
+    parm.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    parm.capture.timeperframe_num = 1;
+    parm.capture.timeperframe_den = 15;
+    let _ = unsafe { libc::ioctl(fd, VIDIOC_S_PARM as _, &mut parm) };
+    sfmt_ok
+}
+
+/// On-demand single-shot D405 Z16 depth capture (~200 ms, releases USB bandwidth immediately).
+/// Returns `(raw_u16_samples, width, height)` in native D405 units (`0.1 mm`, `depth_scale_m = 0.0001`).
+pub fn capture_wrist_depth_oneshot(video_idx: u32) -> Result<(Vec<u16>, u32, u32), String> {
+    let dev_path = format!("/dev/video{video_idx}");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&dev_path)
+        .map_err(|e| format!("open_{dev_path}:{e}"))?;
+    let fd = file.as_raw_fd();
+
+    let mut fmt: V4l2Format = unsafe { std::mem::zeroed() };
+    fmt.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if unsafe { libc::ioctl(fd, VIDIOC_G_FMT as _, &mut fmt) } != 0
+        || fmt.pix.pixelformat != V4L2_PIX_FMT_Z16
+        || fmt.pix.width == 0
+        || fmt.pix.height == 0
+    {
+        fmt = unsafe { std::mem::zeroed() };
+        fmt.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        fmt.pix.width = 480;
+        fmt.pix.height = 270;
+        fmt.pix.pixelformat = V4L2_PIX_FMT_Z16;
+        fmt.pix.field = 1;
+        if unsafe { libc::ioctl(fd, VIDIOC_S_FMT as _, &mut fmt) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("s_fmt_{dev_path}:{err}"));
+        }
+    }
+    let w = fmt.pix.width as usize;
+    let h = fmt.pix.height as usize;
+    if w == 0 || h == 0 {
+        return Err(format!("invalid_depth_dims:{w}x{h}"));
+    }
+
+    let mut req: V4l2RequestBuffers = unsafe { std::mem::zeroed() };
+    req.count = 3;
+    req.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if unsafe { libc::ioctl(fd, VIDIOC_REQBUFS as _, &mut req) } != 0 || req.count == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("reqbufs_{dev_path}:{err}"));
+    }
+
+    let mut maps: Vec<(*mut libc::c_void, usize)> = Vec::new();
+    let mut setup_err: Option<String> = None;
+    for idx in 0..req.count {
+        let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
+        buf.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = idx;
+        if unsafe { libc::ioctl(fd, VIDIOC_QUERYBUF as _, &mut buf) } != 0 {
+            setup_err = Some(format!("querybuf_{dev_path}:{}", std::io::Error::last_os_error()));
+            break;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                buf.length as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                buf.m_offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            setup_err = Some(format!("mmap_{dev_path}:{}", std::io::Error::last_os_error()));
+            break;
+        }
+        maps.push((ptr, buf.length as usize));
+        if unsafe { libc::ioctl(fd, VIDIOC_QBUF as _, &mut buf) } != 0 {
+            setup_err = Some(format!("qbuf_{dev_path}:{}", std::io::Error::last_os_error()));
+            break;
+        }
+    }
+
+    let mut captured: Option<Vec<u16>> = None;
+    let mut stream_type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if setup_err.is_none() {
+        if unsafe { libc::ioctl(fd, VIDIOC_STREAMON as _, &mut stream_type) } != 0 {
+            setup_err = Some(format!("streamon_{dev_path}:{}", std::io::Error::last_os_error()));
+        } else {
+            let deadline = Instant::now() + Duration::from_millis(1400);
+            let mut got_frames = 0u32;
+            while got_frames < 3 && Instant::now() < deadline {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let pr = unsafe { libc::poll(&mut pfd, 1, 350) };
+                if pr <= 0 {
+                    continue;
+                }
+                let mut buf: V4l2Buffer = unsafe { std::mem::zeroed() };
+                buf.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                buf.memory = V4L2_MEMORY_MMAP;
+                if unsafe { libc::ioctl(fd, VIDIOC_DQBUF as _, &mut buf) } != 0 {
+                    break;
+                }
+                let idx = buf.index as usize;
+                let expected_bytes = w * h * 2;
+                if idx < maps.len() && (buf.bytesused as usize) >= expected_bytes && expected_bytes <= maps[idx].1 {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(maps[idx].0 as *const u8, expected_bytes)
+                    };
+                    let mut out = Vec::with_capacity(w * h);
+                    for chunk in slice.chunks_exact(2) {
+                        out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                    }
+                    captured = Some(out);
+                    got_frames += 1;
+                }
+                let mut qbuf: V4l2Buffer = unsafe { std::mem::zeroed() };
+                qbuf.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                qbuf.memory = V4L2_MEMORY_MMAP;
+                qbuf.index = buf.index;
+                let _ = unsafe { libc::ioctl(fd, VIDIOC_QBUF as _, &mut qbuf) };
+            }
+            let _ = unsafe { libc::ioctl(fd, VIDIOC_STREAMOFF as _, &mut stream_type) };
+        }
+    }
+
+    for (ptr, len) in maps {
+        unsafe {
+            libc::munmap(ptr, len);
+        }
+    }
+    if let Some(err) = setup_err {
+        return Err(err);
+    }
+    match captured {
+        Some(samples) => Ok((samples, w as u32, h as u32)),
+        None => Err(format!("depth_timeout_{dev_path}")),
+    }
 }
 
 fn yuyv_to_rgb(yuyv: &[u8], w: usize, h: usize) -> Vec<u8> {

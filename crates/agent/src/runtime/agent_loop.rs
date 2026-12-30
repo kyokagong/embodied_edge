@@ -1,5 +1,6 @@
 use crate::audit::recorder::AuditRecorder;
-use crate::config::{AgentConfig, ModelProfile, ThinkingLevel};
+use crate::config::{AgentConfig, AgentInteractionMode, ModelProfile, ThinkingLevel};
+use crate::duplex::session_runner::DuplexSessionRunner;
 use crate::executor::action_executor::ActionExecutor;
 use crate::memory::extractor::AsyncMemoryExtractor;
 use crate::memory::store::ContextMemoryStore;
@@ -12,6 +13,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
+#[derive(Clone, Debug)]
+struct LocalizationAnchor {
+    target_base_m: [f64; 3],
+    source: String,
+    arm: Option<String>,
+    summary: String,
+    conflict_warning: Option<String>,
+    support_surface_z_m: Option<f64>,
+    object_extents_m: Option<[f64; 3]>,
+    side_grasp_z_band_m: Option<[f64; 2]>,
+    visible_3d_bounds_m: Option<Value>,
+    inferred_3d_box_m: Option<Value>,
+    grasp_hints: Option<Value>,
+}
+
 pub struct AgentLoop {
     pub bus: Arc<DualQueueBus>,
     pub memory: Arc<ContextMemoryStore>,
@@ -23,6 +39,7 @@ pub struct AgentLoop {
     pub audit: Arc<AuditRecorder>,
     pub turn_status: Arc<RwLock<TurnRuntimeStatus>>,
     pub ui_tx: broadcast::Sender<UiEvent>,
+    pub duplex: Option<Arc<DuplexSessionRunner>>,
 }
 
 async fn wait_epoch_advanced(rx: &mut tokio::sync::watch::Receiver<u64>, active_epoch: u64) {
@@ -63,7 +80,8 @@ impl AgentLoop {
         let mut turn_dry_run: Option<bool> = None;
         let mut last_user_text: String = String::new();
         let mut last_active_arm: Option<String> = None;
-        let mut last_locate_summary: Option<String> = None;
+        let mut active_observer_arm: Option<String> = None;
+        let mut last_locate_anchor: Option<LocalizationAnchor> = None;
         let mut last_failed_tool: Option<String> = None;
         let mut consecutive_tool_fails: u32 = 0;
 
@@ -71,52 +89,91 @@ impl AgentLoop {
             let msg = self.bus.pop_message().await;
 
             match msg.kind.as_str() {
-                "task_start" => {
+                "task_start" | "user_msg" => {
                     if msg.epoch != self.bus.current_epoch() {
                         continue;
                     }
+                    // Route dispatch: Video-Duplex mode vs Classic HTTP mode (single consumer of DualQueueBus)
+                    let req_model_id = msg.payload["model_id"].as_str().map(str::to_string);
+                    let cfg_now = self.config.read().await.clone();
+                    let explicit_profile = req_model_id
+                        .as_deref()
+                        .and_then(|id| cfg_now.models.iter().find(|m| m.id == id).cloned());
+                    let want_duplex = explicit_profile
+                        .as_ref()
+                        .map(|p| p.provider.is_duplex())
+                        .unwrap_or(cfg_now.interaction_mode == AgentInteractionMode::VideoDuplex);
+
+                    if want_duplex {
+                        let duplex_profile = explicit_profile
+                            .filter(|p| p.provider.is_duplex())
+                            .or_else(|| cfg_now.resolve_duplex_model(req_model_id.as_deref()));
+                        match (duplex_profile, &self.duplex) {
+                            (Some(dprof), Some(runner)) => {
+                                runner.run_session(msg, dprof).await;
+                                let _ = self.bus.dispatch_next_task_if_any().await;
+                                continue;
+                            }
+                            (None, _) => {
+                                let err = "no_duplex_model_configured: 当前处于实时双工模式，请先在「Agent 配置」页面添加至少一个 4×4090 双工模型（video_duplex）";
+                                self.emit("agent_error", json!({ "route": "video_duplex", "error": err }));
+                                self.set_turn_status(TurnRuntimeStatus {
+                                    phase: "error".into(),
+                                    route: Some("video_duplex".into()),
+                                    step: 0,
+                                    max_steps: cfg_now.max_steps_per_turn.clamp(1, 500),
+                                    task_id: None,
+                                    model_id: None,
+                                    current_tool: None,
+                                    started_ms: None,
+                                    updated_ms: now_unix_ms(),
+                                    duration_ms: None,
+                                    reason: Some("no_duplex_model_configured".into()),
+                                    summary: Some(err.into()),
+                                })
+                                .await;
+                                continue;
+                            }
+                            (_, None) => {
+                                let err = "duplex_runner_uninitialized";
+                                self.emit("agent_error", json!({ "route": "video_duplex", "error": err }));
+                                continue;
+                            }
+                        }
+                    }
+
                     active_epoch = msg.epoch;
                     turn_active = true;
                     pending_tool_calls = 0;
                     steps_in_turn = 0;
-                    last_locate_summary = None;
+                    last_locate_anchor = None;
                     last_failed_tool = None;
                     consecutive_tool_fails = 0;
                     turn_started_ms = Some(now_unix_ms());
-                    turn_model_id = msg.payload["model_id"].as_str().map(str::to_string);
-                    turn_thinking = msg.payload["thinking_level"]
-                        .as_str()
-                        .and_then(ThinkingLevel::from_str_opt);
-                    turn_dry_run = msg.payload["dry_run"].as_bool();
-                    last_user_text = msg.payload["goal"].as_str().unwrap_or("").to_string();
-                    self.memory.start_task(msg.payload.clone()).await;
-                    self.emit("task_started", msg.payload.clone());
-                }
-                "user_msg" => {
-                    if msg.epoch != self.bus.current_epoch() {
-                        continue;
+                    if msg.kind == "task_start" {
+                        turn_model_id = req_model_id;
+                        turn_thinking = msg.payload["thinking_level"]
+                            .as_str()
+                            .and_then(ThinkingLevel::from_str_opt);
+                        turn_dry_run = msg.payload["dry_run"].as_bool();
+                        last_user_text = msg.payload["goal"].as_str().unwrap_or("").to_string();
+                        self.memory.start_task(msg.payload.clone()).await;
+                        self.emit("task_started", msg.payload.clone());
+                    } else {
+                        if let Some(mid) = req_model_id {
+                            turn_model_id = Some(mid);
+                        }
+                        if let Some(th) = msg.payload["thinking_level"]
+                            .as_str()
+                            .and_then(ThinkingLevel::from_str_opt)
+                        {
+                            turn_thinking = Some(th);
+                        }
+                        if let Some(dr) = msg.payload["dry_run"].as_bool() {
+                            turn_dry_run = Some(dr);
+                        }
+                        last_user_text = msg.payload["text"].as_str().unwrap_or("").to_string();
                     }
-                    active_epoch = msg.epoch;
-                    turn_active = true;
-                    pending_tool_calls = 0;
-                    steps_in_turn = 0;
-                    last_locate_summary = None;
-                    last_failed_tool = None;
-                    consecutive_tool_fails = 0;
-                    turn_started_ms = Some(now_unix_ms());
-                    if let Some(mid) = msg.payload["model_id"].as_str() {
-                        turn_model_id = Some(mid.to_string());
-                    }
-                    if let Some(th) = msg.payload["thinking_level"]
-                        .as_str()
-                        .and_then(ThinkingLevel::from_str_opt)
-                    {
-                        turn_thinking = Some(th);
-                    }
-                    if let Some(dr) = msg.payload["dry_run"].as_bool() {
-                        turn_dry_run = Some(dr);
-                    }
-                    last_user_text = msg.payload["text"].as_str().unwrap_or("").to_string();
                 }
                 "interrupt" => {
                     let dur = turn_started_ms.map(|s| now_unix_ms().saturating_sub(s));
@@ -129,13 +186,15 @@ impl AgentLoop {
                     turn_active = false;
                     pending_tool_calls = 0;
                     steps_in_turn = 0;
-                    last_locate_summary = None;
+                    last_locate_anchor = None;
                     last_failed_tool = None;
                     consecutive_tool_fails = 0;
                     turn_started_ms = None;
                     last_active_arm = None;
+                    active_observer_arm = None;
                     self.memory.record_interrupt(msg.payload.clone()).await;
                     self.set_turn_status(TurnRuntimeStatus {
+                        route: Some("classic".into()),
                         phase: "interrupted".into(),
                         step: 0,
                         max_steps,
@@ -179,15 +238,202 @@ impl AgentLoop {
                     }
                     let mut enriched_payload = msg.payload.clone();
                     let tool_nm = msg.payload["tool"].as_str().unwrap_or("");
+                    if tool_nm == "x2_ik_locate_target" {
+                        // Record compact cross-sensor diagnostic probe summary into agent-audit.jsonl on every call
+                        self.audit.log(
+                            if res["ok"].as_bool() == Some(true) {
+                                "INFO"
+                            } else {
+                                "WARN"
+                            },
+                            "vision",
+                            "locate_probe",
+                            msg.payload["task_id"].as_str(),
+                            format!(
+                                "x2_ik_locate_target ok={} cam={} mode={} t_stereo={:?} t_lidar={:?} t_rgbd={:?} diff_mm={}",
+                                res["ok"].as_bool().unwrap_or(false),
+                                res["camera"].as_str().unwrap_or("?"),
+                                res["fusion_mode"].as_str().unwrap_or(res["error"].as_str().unwrap_or("?")),
+                                res["t_stereo_m"].as_f64().or_else(|| res["candidate_t_stereo_m"].as_f64()),
+                                res["t_lidar_m"].as_f64().or_else(|| res["candidate_t_lidar_m"].as_f64()),
+                                res["t_rgbd_m"].as_f64().or_else(|| res["candidate_t_rgbd_m"].as_f64()),
+                                res["pairwise_diffs_mm"],
+                            ),
+                            json!({
+                                "ok": res["ok"],
+                                "camera": res["camera"],
+                                "point_base_m": res["point_base_m"],
+                                "surface_point_base_m": res["surface_point_base_m"],
+                                "depth_source": res["depth_source"],
+                                "fusion_mode": res["fusion_mode"],
+                                "virtual_pitch_deg": res["virtual_pitch_deg"],
+                                "virtual_fx_px": res["virtual_fx_px"],
+                                "stereo_photo_consistency": res["stereo_photo_consistency"],
+                                "stereo_dv_local_subpx": res["stereo_dv_local_subpx"],
+                                "stereo_lr_age_diff_ms": res["stereo_lr_age_diff_ms"],
+                                "t_stereo_m": res["t_stereo_m"],
+                                "t_lidar_m": res["t_lidar_m"],
+                                "t_rgbd_m": res["t_rgbd_m"],
+                                "t_plane_m": res["t_plane_m"],
+                                "pairwise_diffs_mm": res["pairwise_diffs_mm"],
+                                "ray_to_lidar_delta_xyz_mm": res["ray_to_lidar_delta_xyz_mm"],
+                                "waist_q_rad": res["waist_q_rad"],
+                                "calibration_active": res["calibration_active"],
+                                "probe_log_file": res["probe_log_file"],
+                            }),
+                        );
+                    }
                     if tool_nm == "x2_ik_locate_target" && res["ok"].as_bool() == Some(true) {
                         if let Some(pt) = res["point_base_m"].as_array().filter(|a| a.len() == 3) {
+                            let pt_arr = [
+                                pt[0].as_f64().unwrap_or(0.0),
+                                pt[1].as_f64().unwrap_or(0.0),
+                                pt[2].as_f64().unwrap_or(0.0),
+                            ];
                             let tgt = res["target"].as_str().unwrap_or("target");
                             let arm_rec = res["recommended_arm"].as_str().unwrap_or("?");
-                            let dsrc = res["depth_source"].as_str().unwrap_or("stereo");
+                            let dsrc = res["depth_source"].as_str().unwrap_or("tri_modal");
                             let reach = res["reachable"].as_bool().unwrap_or(false);
+                            let cw = res["conflict_warning"].as_str().map(str::to_string);
+                            let surf_str = res["surface_point_base_m"]
+                                .as_array()
+                                .filter(|a| a.len() == 3)
+                                .map(|s| {
+                                    format!(
+                                        " surface=[{:.3},{:.3},{:.3}]",
+                                        s[0].as_f64().unwrap_or(0.0),
+                                        s[1].as_f64().unwrap_or(0.0),
+                                        s[2].as_f64().unwrap_or(0.0)
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let size_str = res["apparent_size_m"]
+                                .as_array()
+                                .filter(|a| a.len() == 2)
+                                .map(|sz| {
+                                    format!(
+                                        " 表观尺寸≈{:.1}x{:.1}cm",
+                                        sz[0].as_f64().unwrap_or(0.0) * 100.0,
+                                        sz[1].as_f64().unwrap_or(0.0) * 100.0
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let support_z_m = res["support_surface_z_m"].as_f64().or_else(|| {
+                                res["object_3d_space"]["support_surface_z_m"].as_f64()
+                            });
+                            let vis_3d = res
+                                .get("visible_3d_bounds_m")
+                                .filter(|v| v.is_object())
+                                .cloned()
+                                .or_else(|| {
+                                    res["object_3d_space"]
+                                        .get("visible_3d_bounds_m")
+                                        .filter(|v| v.is_object())
+                                        .cloned()
+                                });
+                            let inf_3d = res
+                                .get("inferred_3d_box_m")
+                                .filter(|v| v.is_object())
+                                .cloned()
+                                .or_else(|| {
+                                    res["object_3d_space"]
+                                        .get("inferred_3d_box_m")
+                                        .filter(|v| v.is_object())
+                                        .cloned()
+                                });
+                            let gh_3d = res
+                                .get("grasp_hints")
+                                .filter(|v| v.is_object())
+                                .cloned()
+                                .or_else(|| {
+                                    res["object_3d_space"]
+                                        .get("grasp_hints")
+                                        .filter(|v| v.is_object())
+                                        .cloned()
+                                });
+                            let obj_extents = inf_3d
+                                .as_ref()
+                                .and_then(|b| b["extents_xyz"].as_array())
+                                .filter(|a| a.len() == 3)
+                                .map(|a| {
+                                    [
+                                        a[0].as_f64().unwrap_or(0.0),
+                                        a[1].as_f64().unwrap_or(0.0),
+                                        a[2].as_f64().unwrap_or(0.0),
+                                    ]
+                                });
+                            let z_band = gh_3d
+                                .as_ref()
+                                .and_then(|g| g["side_grasp_z_band_m"].as_array())
+                                .filter(|a| a.len() == 2)
+                                .map(|a| {
+                                    [
+                                        a[0].as_f64().unwrap_or(0.0),
+                                        a[1].as_f64().unwrap_or(0.0),
+                                    ]
+                                });
+                            let space_3d_str = if let Some(ib) = inf_3d.as_ref() {
+                                let sup_part = support_z_m
+                                    .map(|z| format!("支撑面z={z:.3}m "))
+                                    .unwrap_or_default();
+                                let vis_part = vis_3d
+                                    .as_ref()
+                                    .and_then(|vb| {
+                                        let vx = vb["x"].as_array()?;
+                                        let vy = vb["y"].as_array()?;
+                                        let vz = vb["z"].as_array()?;
+                                        if vx.len() == 2 && vy.len() == 2 && vz.len() == 2 {
+                                            Some(format!(
+                                                "实测点云X=[{:.3}..{:.3}] Y=[{:.3}..{:.3}] Z=[{:.3}..{:.3}] ",
+                                                vx[0].as_f64().unwrap_or(0.0),
+                                                vx[1].as_f64().unwrap_or(0.0),
+                                                vy[0].as_f64().unwrap_or(0.0),
+                                                vy[1].as_f64().unwrap_or(0.0),
+                                                vz[0].as_f64().unwrap_or(0.0),
+                                                vz[1].as_f64().unwrap_or(0.0),
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or_default();
+                                let ext_part = obj_extents
+                                    .map(|e| {
+                                        format!(
+                                            "推断3D框={:.1}×{:.1}×{:.1}cm{} ",
+                                            e[0] * 100.0,
+                                            e[1] * 100.0,
+                                            e[2] * 100.0,
+                                            if ib["back_face_inferred"].as_bool() == Some(true) {
+                                                "(背面对称推断)"
+                                            } else {
+                                                "(顶面实测)"
+                                            }
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                let zb_part = z_band
+                                    .map(|zb| format!("推荐侧抓Z带=[{:.3}..{:.3}]m ", zb[0], zb[1]))
+                                    .unwrap_or_default();
+                                let fit_part = gh_3d
+                                    .as_ref()
+                                    .map(|g| {
+                                        let w_ok = g["width_fits_gripper_10cm"].as_bool().unwrap_or(true);
+                                        let td = g["top_down_recommended"].as_bool().unwrap_or(false);
+                                        format!(
+                                            "10cm张口适配={}{}",
+                                            w_ok,
+                                            if td { " [极矮扁平物建议慎侧抓]" } else { "" }
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                format!(" | 3D空间: {sup_part}{vis_part}{ext_part}{zb_part}{fit_part}")
+                            } else {
+                                String::new()
+                            };
                             let mut ov_parts = Vec::new();
                             if let Some(ov) = res["overlays"].as_object() {
-                                for cam_k in ["front_center", "stereo_left", "stereo_right"] {
+                                for cam_k in ["rgbd_rgb", "front_center", "stereo_left", "stereo_right"] {
                                     if let Some(np) = ov
                                         .get(cam_k)
                                         .and_then(|v| v["norm1000_point"].as_array())
@@ -201,21 +447,153 @@ impl AgentLoop {
                                     }
                                 }
                             }
-                            last_locate_summary = Some(format!(
-                                "target='{tgt}' point_base=[{:.3},{:.3},{:.3}] arm={arm_rec} reachable={reach} src={dsrc}{}",
-                                pt[0].as_f64().unwrap_or(0.0),
-                                pt[1].as_f64().unwrap_or(0.0),
-                                pt[2].as_f64().unwrap_or(0.0),
+                            let summary = format!(
+                                "target='{tgt}'{surf_str} center=[{:.3},{:.3},{:.3}]{size_str}{space_3d_str} arm={arm_rec} reachable={reach} src={dsrc}{}{}",
+                                pt_arr[0],
+                                pt_arr[1],
+                                pt_arr[2],
                                 if ov_parts.is_empty() {
                                     String::new()
                                 } else {
                                     format!(" 投影(0..1000): {}", ov_parts.join(" "))
-                                }
-                            ));
+                                },
+                                cw.as_deref()
+                                    .map(|w| format!(" [冲突告警: {w}]"))
+                                    .unwrap_or_default()
+                            );
+                            let arm_opt = match arm_rec {
+                                "left" | "right" => Some(arm_rec.to_string()),
+                                _ => last_active_arm.clone(),
+                            };
+                            last_locate_anchor = Some(LocalizationAnchor {
+                                target_base_m: pt_arr,
+                                source: dsrc.to_string(),
+                                arm: arm_opt.clone(),
+                                summary,
+                                conflict_warning: cw.clone(),
+                                support_surface_z_m: support_z_m,
+                                object_extents_m: obj_extents,
+                                side_grasp_z_band_m: z_band,
+                                visible_3d_bounds_m: vis_3d.clone(),
+                                inferred_3d_box_m: inf_3d.clone(),
+                                grasp_hints: gh_3d.clone(),
+                            });
+                            self.emit(
+                                "localization_anchor",
+                                json!({
+                                    "tool": "x2_ik_locate_target",
+                                    "target_base_m": pt_arr,
+                                    "surface_point_base_m": res["surface_point_base_m"],
+                                    "center_source": res["center_source"],
+                                    "support_surface_z_m": support_z_m,
+                                    "visible_3d_bounds_m": vis_3d,
+                                    "inferred_3d_box_m": inf_3d,
+                                    "grasp_hints": gh_3d,
+                                    "source": dsrc,
+                                    "arm": arm_opt,
+                                    "stereo_ready": res["stereo_ready"],
+                                    "degraded_modalities": res["degraded_modalities"],
+                                    "conflict_warning": cw,
+                                }),
+                            );
                         }
-                    } else if tool_nm == "x2_locomotion_move" && res["ok"].as_bool() == Some(true) {
-                        // Base moved: invalidate pre-move 3D localization anchor
-                        last_locate_summary = None;
+                    } else if tool_nm == "x2_wrist_measure_gap" && res["ok"].as_bool() == Some(true) {
+                        if let Some(act_arm) = res["active_arm"]
+                            .as_str()
+                            .filter(|a| *a == "left" || *a == "right")
+                        {
+                            last_active_arm = Some(act_arm.to_string());
+                        }
+                        let wrist_cal = res["wrist_extrinsics_calibrated"].as_bool().unwrap_or(false);
+                        if let Some(pt) = res["target_base_m"].as_array().filter(|a| a.len() == 3) {
+                            let pt_arr = [
+                                pt[0].as_f64().unwrap_or(0.0),
+                                pt[1].as_f64().unwrap_or(0.0),
+                                pt[2].as_f64().unwrap_or(0.0),
+                            ];
+                            let method = res["method"].as_str().unwrap_or("d405_wrist");
+                            let wmode = res["mode"].as_str().unwrap_or("active_self");
+                            let act_arm = res["active_arm"].as_str().map(str::to_string);
+                            let cw = res["conflict_warning"].as_str().map(str::to_string);
+                            let raw_mm = res["raw_delta_norm_mm"].as_f64();
+                            // Only overwrite the authoritative 3D anchor when wrist extrinsics are calibrated
+                            // (or if no head anchor exists yet), so uncalibrated wrist mount tilt never corrupts
+                            // a calibrated/fused head anchor!
+                            if wrist_cal || last_locate_anchor.is_none() {
+                                let prev = last_locate_anchor.as_ref();
+                                let summary = format!(
+                                    "wrist({wmode}/{method}) target_base=[{:.3},{:.3},{:.3}] arm={} |Δ|={}mm{}",
+                                    pt_arr[0],
+                                    pt_arr[1],
+                                    pt_arr[2],
+                                    act_arm.as_deref().unwrap_or("?"),
+                                    raw_mm.map(|v| format!("{v:.1}")).unwrap_or_else(|| "?".into()),
+                                    cw.as_deref()
+                                        .map(|w| format!(" [告警: {w}]"))
+                                        .unwrap_or_default()
+                                );
+                                last_locate_anchor = Some(LocalizationAnchor {
+                                    target_base_m: pt_arr,
+                                    source: format!("{wmode}:{method}"),
+                                    arm: act_arm.clone().or_else(|| last_active_arm.clone()),
+                                    summary,
+                                    conflict_warning: cw.clone(),
+                                    support_surface_z_m: prev.and_then(|p| p.support_surface_z_m),
+                                    object_extents_m: prev.and_then(|p| p.object_extents_m),
+                                    side_grasp_z_band_m: prev.and_then(|p| p.side_grasp_z_band_m),
+                                    visible_3d_bounds_m: prev.and_then(|p| p.visible_3d_bounds_m.clone()),
+                                    inferred_3d_box_m: prev.and_then(|p| p.inferred_3d_box_m.clone()),
+                                    grasp_hints: prev.and_then(|p| p.grasp_hints.clone()),
+                                });
+                            }
+                            self.emit(
+                                "localization_anchor",
+                                json!({
+                                    "tool": "x2_wrist_measure_gap",
+                                    "mode": wmode,
+                                    "method": method,
+                                    "target_base_m": pt_arr,
+                                    "active_tcp_base_m": res["active_tcp_base_m"],
+                                    "recommended_delta_base_m": res["recommended_delta_base_m"],
+                                    "forward_gap_mm": res["forward_gap_mm"],
+                                    "lateral_offset_mm": res["lateral_offset_mm"],
+                                    "vertical_offset_mm": res["vertical_offset_mm"],
+                                    "d405_surface_z_m": res["d405_surface_z_m"],
+                                    "d405_tip_vs_fk_residual_mm": res["d405_tip_vs_fk_residual_mm"],
+                                    "rejected_candidates": res["rejected_candidates"],
+                                    "source": format!("{wmode}:{method}"),
+                                    "arm": act_arm,
+                                    "observer_arm": res["observer_arm"],
+                                    "conflict_warning": cw,
+                                }),
+                            );
+                        }
+                    } else if tool_nm == "x2_aim_observer_arm" && res["ok"].as_bool() == Some(true) {
+                        if let Some(obs_arm) = res["observer_arm"]
+                            .as_str()
+                            .filter(|a| *a == "left" || *a == "right")
+                        {
+                            active_observer_arm = Some(obs_arm.to_string());
+                            let grasping_arm = if obs_arm == "left" { "right" } else { "left" };
+                            last_active_arm = Some(grasping_arm.to_string());
+                        }
+                    } else if matches!(
+                        tool_nm,
+                        "x2_locomotion_move"
+                            | "x2_base_move_relative"
+                            | "x2_approach_target"
+                            | "x2_reset_neutral_stand"
+                            | "x2_upper_body_preset"
+                    ) && res["ok"].as_bool() == Some(true)
+                    {
+                        if matches!(
+                            tool_nm,
+                            "x2_locomotion_move" | "x2_base_move_relative" | "x2_approach_target"
+                        ) {
+                            // Base moved: invalidate pre-move 3D localization anchor
+                            last_locate_anchor = None;
+                        }
+                        active_observer_arm = None;
                     }
                     let st_str = msg.payload["status"].as_str().unwrap_or("ok");
                     let res_ok = msg.payload["result"]["ok"].as_bool();
@@ -267,6 +645,8 @@ impl AgentLoop {
                             | "x2_ik_run_place"
                             | "x2_arm_reach_pose"
                             | "x2_locomotion_move"
+                            | "x2_base_move_relative"
+                            | "x2_approach_target"
                             | "x2_reset_neutral_stand"
                     ) {
                         last_failed_tool = None;
@@ -323,6 +703,7 @@ impl AgentLoop {
                     outcome.clone(),
                 );
                 self.set_turn_status(TurnRuntimeStatus {
+                    route: Some("classic".into()),
                     phase: "finished".into(),
                     step: max_steps,
                     max_steps,
@@ -355,6 +736,7 @@ impl AgentLoop {
                     .append_session_event("llm_error", json!({ "error": err }))
                     .await;
                 self.set_turn_status(TurnRuntimeStatus {
+                    route: Some("classic".into()),
                     phase: "error".into(),
                     step: steps_in_turn,
                     max_steps,
@@ -383,6 +765,7 @@ impl AgentLoop {
                 .unwrap_or_else(|| profile.default_thinking_level.clone());
 
             self.set_turn_status(TurnRuntimeStatus {
+                route: Some("classic".into()),
                 phase: "thinking".into(),
                 step: steps_in_turn,
                 max_steps,
@@ -441,8 +824,9 @@ impl AgentLoop {
                     &cfg,
                     &profile,
                     last_active_arm.as_deref(),
+                    active_observer_arm.as_deref(),
                     active_task.is_some(),
-                    last_locate_summary.as_deref(),
+                    last_locate_anchor.as_ref(),
                 ) => v,
             };
 
@@ -505,6 +889,7 @@ impl AgentLoop {
                         json!({ "model_id": profile.id, "error": err }),
                     );
                     self.set_turn_status(TurnRuntimeStatus {
+                        route: Some("classic".into()),
                         phase: "error".into(),
                         step: steps_in_turn,
                         max_steps,
@@ -615,6 +1000,7 @@ impl AgentLoop {
                     "summary": if was_active_task { "任务已结束" } else { "本轮对话已结束" },
                 });
                 self.set_turn_status(TurnRuntimeStatus {
+                    route: Some("classic".into()),
                     phase: "finished".into(),
                     step: steps_in_turn,
                     max_steps,
@@ -736,8 +1122,12 @@ impl AgentLoop {
                     pending_tool_calls = 0;
                     break;
                 }
+                if finished_now {
+                    break;
+                }
                 if tc.name == "list_skills" || tc.name == "read_skill" {
                     self.set_turn_status(TurnRuntimeStatus {
+                        route: Some("classic".into()),
                         phase: "executing_tool".into(),
                         step: steps_in_turn,
                         max_steps,
@@ -838,6 +1228,7 @@ impl AgentLoop {
                         .await;
                 } else if tc.name.starts_with("memory_") {
                     self.set_turn_status(TurnRuntimeStatus {
+                        route: Some("classic".into()),
                         phase: "executing_tool".into(),
                         step: steps_in_turn,
                         max_steps,
@@ -899,6 +1290,23 @@ impl AgentLoop {
                             "result": { "ok": true },
                         }),
                     );
+                    // Persist matching action_result so the next turn in this session never has a
+                    // dangling function_call without function_call_output (OpenAI Responses HTTP 400).
+                    self.memory
+                        .append_session_event(
+                            "action_result",
+                            json!({
+                                "call_id": tc.id,
+                                "tool": "finish_task",
+                                "status": "ok",
+                                "result": {
+                                    "ok": true,
+                                    "status": status_str,
+                                    "summary": summary_str,
+                                },
+                            }),
+                        )
+                        .await;
                     if let Some(finished) = self.memory.finish_task(outcome.clone()).await {
                         self.extractor.schedule_post_task(finished);
                     }
@@ -913,6 +1321,7 @@ impl AgentLoop {
                         outcome.clone(),
                     );
                     self.set_turn_status(TurnRuntimeStatus {
+                        route: Some("classic".into()),
                         phase: "finished".into(),
                         step: steps_in_turn,
                         max_steps,
@@ -930,7 +1339,8 @@ impl AgentLoop {
                     turn_active = false;
                     pending_tool_calls = 0;
                     last_active_arm = None;
-                    last_locate_summary = None;
+                    active_observer_arm = None;
+                    last_locate_anchor = None;
                     self.emit(
                         "task_finished",
                         json!({ "task_id": current_tid, "outcome": outcome }),
@@ -939,6 +1349,7 @@ impl AgentLoop {
                 } else {
                     if let Some(arm) = tc.arguments["arm"]
                         .as_str()
+                        .or_else(|| tc.arguments["active_arm"].as_str())
                         .filter(|a| *a == "left" || *a == "right")
                     {
                         last_active_arm = Some(arm.to_string());
@@ -952,6 +1363,7 @@ impl AgentLoop {
                         last_active_arm = Some("right".into());
                     }
                     self.set_turn_status(TurnRuntimeStatus {
+                        route: Some("classic".into()),
                         phase: "executing_tool".into(),
                         step: steps_in_turn,
                         max_steps,
@@ -965,11 +1377,31 @@ impl AgentLoop {
                         summary: Some(format!("正在执行 {}…", tc.name)),
                     })
                     .await;
+                    // Auto-populate local support_z_m & object_extents_m from latest 3D localization anchor
+                    // when LLM invokes x2_ik_run_grasp without specifying them explicitly.
+                    let mut tool_args = tc.arguments;
+                    if tc.name == "x2_ik_run_grasp" {
+                        if let (Some(anc), Some(obj)) = (last_locate_anchor.as_ref(), tool_args.as_object_mut()) {
+                            let stage_s = obj.get("stage").and_then(|v| v.as_str()).unwrap_or("full");
+                            if stage_s != "close_lift" {
+                                if !obj.contains_key("support_z_m") {
+                                    if let Some(sz) = anc.support_surface_z_m {
+                                        obj.insert("support_z_m".into(), json!(sz));
+                                    }
+                                }
+                                if !obj.contains_key("object_extents_m") {
+                                    if let Some(ex) = anc.object_extents_m {
+                                        obj.insert("object_extents_m".into(), json!(ex));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     self.executor
                         .spawn_tool(
                             tc.id,
                             tc.name,
-                            tc.arguments,
+                            tool_args,
                             current_tid.clone(),
                             dry_run,
                             Some(profile.id.clone()),
@@ -980,6 +1412,10 @@ impl AgentLoop {
             }
 
             if finished_now {
+                let _ = self
+                    .memory
+                    .close_dangling_tool_calls("skipped_on_finish", "turn_finished")
+                    .await;
                 let _ = self.bus.dispatch_next_task_if_any().await;
             }
         }
@@ -1034,6 +1470,7 @@ impl AgentLoop {
         }
 
         self.set_turn_status(TurnRuntimeStatus {
+            route: Some("classic".into()),
             phase: "executing_tool".into(),
             step: 1,
             max_steps,
@@ -1152,8 +1589,9 @@ impl AgentLoop {
         cfg: &AgentConfig,
         profile: &ModelProfile,
         active_arm: Option<&str>,
+        observer_arm: Option<&str>,
         has_active_task: bool,
-        last_locate_summary: Option<&str>,
+        last_locate_anchor: Option<&LocalizationAnchor>,
     ) -> Vec<String> {
         let vc = &cfg.vision_context;
         if !vc.enabled || !profile.supports_vision {
@@ -1205,22 +1643,36 @@ impl AgentLoop {
             .filter(|v| v.is_object())
             .cloned();
 
-        let mut cameras = if vc.cameras.is_empty() {
-            vec![
-                "front_center".to_string(),
-                "stereo_left".to_string(),
-                "stereo_right".to_string(),
-            ]
-        } else {
-            vc.cameras.clone()
+        // Focus GPT's visual context on high-value manipulation cameras:
+        // `front_center` (room overview) + `rgbd_rgb` (42° downward top-down view of tabletop & grippers)
+        // + zoomed `rgbd_rgb_zoom*` when arm is raised + both wrist D405 macro cameras.
+        // Drop legacy horizontal fisheye `stereo_left`/`stereo_right` from persisted configs so they
+        // don't dilute attention or cut off near tabletops.
+        let mut cameras: Vec<String> = Vec::new();
+        let push_unique = |list: &mut Vec<String>, cam: &str| {
+            if !list.iter().any(|c| c == cam) {
+                list.push(cam.to_string());
+            }
         };
+        push_unique(&mut cameras, "front_center");
+        push_unique(&mut cameras, "rgbd_rgb");
+        for cam in &vc.cameras {
+            if cam != "stereo_left" && cam != "stereo_right" {
+                push_unique(&mut cameras, cam);
+            }
+        }
 
         if vc.include_active_wrist {
-            let push_unique = |list: &mut Vec<String>, cam: &str| {
-                if !list.iter().any(|c| c == cam) {
-                    list.push(cam.to_string());
+            // During upper-body manipulation, attach a 2.0x top-down RGB-D workspace zoom right
+            // alongside the wrist D405 views so GPT has unmistakable X/Y (top-down) + Z/Y (wrist)
+            // closed-loop visual feedback with zero hand-eye calibration dependency.
+            if runtime_state == "upper_body_active" || active_arm.is_some() {
+                match active_arm {
+                    Some("right") => push_unique(&mut cameras, "rgbd_rgb_zoom_right"),
+                    Some("left") => push_unique(&mut cameras, "rgbd_rgb_zoom_left"),
+                    _ => push_unique(&mut cameras, "rgbd_rgb_zoom"),
                 }
-            };
+            }
             // Always attach BOTH wrist D405 cameras (active arm first) so the VLM has full
             // first-person close-range visibility on every manipulation/reasoning step.
             match active_arm {
@@ -1239,10 +1691,30 @@ impl AgentLoop {
             }
         }
 
+        let obs_overlay_data = observer_arm.and_then(|oa| {
+            let active_tcp = if oa == "left" { right_tcp } else { left_tcp };
+            compute_x2_observer_overlay(&joint_map, oa, active_tcp)
+        });
+        let obs_cam_name = observer_arm.map(|oa| format!("wrist_{oa}_rgb"));
+        let snap_overlay = match (&obs_cam_name, &obs_overlay_data) {
+            (Some(cam), Some(ov)) => Some((
+                cam.as_str(),
+                Some(ov.axes_param.as_str()),
+                ov.tcp_param.as_deref(),
+            )),
+            _ => None,
+        };
+
         let snap = match self
             .executor
             .control_core()
-            .get_llm_vision_snapshot(&cameras, vc.max_width, vc.coord_grid_overlay, true)
+            .get_llm_vision_snapshot_with_overlay(
+                &cameras,
+                vc.max_width,
+                vc.coord_grid_overlay,
+                true,
+                snap_overlay,
+            )
             .await
         {
             Ok(v) => v,
@@ -1270,37 +1742,47 @@ impl AgentLoop {
             let grid = f["coord_grid"].as_bool().unwrap_or(false);
             let w = f["width"].as_u64().unwrap_or(0);
             let h = f["height"].as_u64().unwrap_or(0);
-            let active_tag = match (cid, active_arm) {
-                ("wrist_left_rgb", Some("left")) | ("wrist_right_rgb", Some("right")) => "[当前操作手] ",
+            let active_tag = match (cid, active_arm, observer_arm) {
+                ("wrist_left_rgb", _, Some("left")) | ("wrist_right_rgb", _, Some("right")) => {
+                    "【副手第三视角侧视观察眼】"
+                }
+                ("wrist_left_rgb", Some("left"), _) | ("wrist_right_rgb", Some("right"), _) => {
+                    "[当前操作手] "
+                }
                 _ => "",
             };
+            let is_obs_this = obs_cam_name.as_deref() == Some(cid);
             let note = match cid {
-                "front_center" if grid => format!(
-                    "图{}=front_center({w}x{h} 中眼正置辅助观察, 含0..1000网格；注意中眼无畸变参数，3D定位请优先从 stereo_left 读点)",
+                "front_center" => format!(
+                    "图{}=front_center({w}x{h} 头部平视全局观察, 用于找远处目标与看房间布局)",
                     idx + 1
                 ),
-                "front_center" => format!("图{}=front_center({w}x{h} 中眼正置前视)", idx + 1),
-                "stereo_left" if grid => format!(
-                    "图{}=stereo_left({w}x{h} 【主双目定位眼】左眼双目正置, 出厂精准鱼眼内参, 含0..1000坐标网格；调用 x2_ik_locate_target 务必优先传 camera='stereo_left' 并从本图读出目标腰部坐标)",
+                "rgbd_rgb" => format!(
+                    "图{}=rgbd_rgb({w}x{h} 【主俯视操作眼】头部42°下倾俯视全貌，可同时看清近处桌面/纸箱、目标物体与左右双爪；画面上=+X(前)、下=-X(后/胸口)、左=+Y(左)、右=-Y(右))",
                     idx + 1
                 ),
-                "stereo_left" => format!("图{}=stereo_left({w}x{h} 左眼双目正置)", idx + 1),
-                "stereo_right" if grid => format!(
-                    "图{}=stereo_right({w}x{h} 右眼双目正置, 与左眼组成纯双目立体视觉对)",
+                "rgbd_rgb_zoom" | "rgbd_rgb_zoom_right" | "rgbd_rgb_zoom_left" => format!(
+                    "图{}={cid}({w}x{h} 【主俯视工作区2.0x特写】已裁去胸口边框并放大桌面与夹爪，专门用来精准判断夹爪手指与目标的水平前后(±X)和左右(±Y)相对位置)",
                     idx + 1
                 ),
-                "stereo_right" => format!("图{}=stereo_right({w}x{h} 右眼双目正置)", idx + 1),
-                "rgbd_rgb" if grid => format!(
-                    "图{}=rgbd_rgb({w}x{h} 脚部RGB-D正置, 含0..1000网格, 主要用于近地/脚部观察)",
+                "front_center_zoom" | "front_center_zoom_right" | "front_center_zoom_left" => format!(
+                    "图{}={cid}({w}x{h} 头部前视局部放大)",
                     idx + 1
                 ),
-                "rgbd_rgb" => format!("图{}=rgbd_rgb({w}x{h} 脚部RGB-D正置)", idx + 1),
+                "wrist_left_rgb" if is_obs_this => format!(
+                    "图{}=wrist_left_rgb({active_tag}{w}x{h} 已叠加红+X/绿+Y/蓝+Z坐标轴与右主手青色TCP准星；可直接调 x2_wrist_measure_gap 用D405 0.1mm深度测出目标与主手指尖的3D差值)",
+                    idx + 1
+                ),
+                "wrist_right_rgb" if is_obs_this => format!(
+                    "图{}=wrist_right_rgb({active_tag}{w}x{h} 已叠加红+X/绿+Y/蓝+Z坐标轴与左主手青色TCP准星；可直接调 x2_wrist_measure_gap 用D405 0.1mm深度测出目标与主手指尖的3D差值)",
+                    idx + 1
+                ),
                 "wrist_left_rgb" => format!(
-                    "图{}=wrist_left_rgb({active_tag}{w}x{h} 左夹爪D405正置微距, 含0..1000网格与绿色抓口十字准星GRASP(500,450), 夹爪从画面正下方伸入、抓口在中上方(500,450); 用于抓前2~4cm精对准与抓后确认悬空)",
+                    "图{}=wrist_left_rgb({active_tag}{w}x{h} 左夹爪D405平视微距, 画面下方伸出真实两根黑色夹爪手指；用于判断高度差(±Z)和目标是否居中在两指开口之间)",
                     idx + 1
                 ),
                 "wrist_right_rgb" => format!(
-                    "图{}=wrist_right_rgb({active_tag}{w}x{h} 右夹爪D405正置微距, 含0..1000网格与绿色抓口十字准星GRASP(500,450), 夹爪从画面正下方伸入、抓口在中上方(500,450); 用于抓前2~4cm精对准与抓后确认悬空)",
+                    "图{}=wrist_right_rgb({active_tag}{w}x{h} 右夹爪D405平视微距, 画面下方伸出真实两根黑色夹爪手指；用于判断高度差(±Z)和目标是否居中在两指开口之间)",
                     idx + 1
                 ),
                 other => format!("图{}={other}({w}x{h})", idx + 1),
@@ -1353,22 +1835,140 @@ impl AgentLoop {
             _ => "—".to_string(),
         };
         let arm_self_occ_hint = if runtime_state == "upper_body_active" {
-            "（注意：当前抬臂态下 chest_lidar 前向 <0.45m 多为自身前臂遮挡，前方真实地面空旷度请看 floor_rgbd_corridor；调用 x2_locomotion_move 会自动先收臂回 stand 再检测障碍）"
+            "（注意：当前抬臂态下 chest_lidar 前向 <0.45m 多为自身前臂遮挡，前方真实地面空旷度请看 floor_rgbd_corridor；调用 x2_base_move_relative / x2_approach_target 会自动先收臂回 stand 再检测障碍）"
         } else {
             ""
         };
-        let locate_note = match last_locate_summary {
+        let floor_corridor_m = floor_nearest_val.as_ref().and_then(|fl| {
+            if fl["stale"].as_bool().unwrap_or(true) {
+                None
+            } else {
+                fl["corridor_front"]
+                    .as_f64()
+                    .or_else(|| fl["front"].as_f64())
+                    .filter(|v| v.is_finite())
+            }
+        });
+        let eff_active_arm = active_arm.or_else(|| {
+            last_locate_anchor.and_then(|a| a.arm.as_deref())
+        });
+        let eff_active_tcp = match eff_active_arm {
+            Some("left") => left_tcp,
+            Some("right") => right_tcp,
+            _ => right_tcp.or(left_tcp),
+        };
+        let tcp_to_target: Option<([f64; 3], f64)> = match (eff_active_tcp, last_locate_anchor) {
+            (Some(tcp), Some(anc)) => {
+                let dx = anc.target_base_m[0] - tcp[0];
+                let dy = anc.target_base_m[1] - tcp[1];
+                let dz = anc.target_base_m[2] - tcp[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                Some(([dx, dy, dz], dist))
+            }
+            _ => None,
+        };
+        let tcp_z_vs_3d_hint = match (eff_active_tcp, last_locate_anchor) {
+            (Some(tcp), Some(anc)) => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some([zlo, zhi]) = anc.side_grasp_z_band_m {
+                    let z_status = if tcp[2] > zhi {
+                        format!("偏高{:+.1}cm（建议降Z进腰部带）", (tcp[2] - zhi) * 100.0)
+                    } else if tcp[2] < zlo {
+                        format!("偏低{:+.1}cm（建议抬Z防刮面）", (tcp[2] - zlo) * 100.0)
+                    } else {
+                        "已落入推荐腰部Z带内✓".to_string()
+                    };
+                    parts.push(format!(
+                        "当前TCP_Z={:.3}m vs 推荐侧抓Z带[{:.3}..{:.3}]m -> {}",
+                        tcp[2], zlo, zhi, z_status
+                    ));
+                }
+                if let Some(sz) = anc.support_surface_z_m {
+                    parts.push(format!("离局部支撑面{:+.1}cm", (tcp[2] - sz) * 100.0));
+                }
+                if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!("【3D高度标尺: {}】", parts.join(" | "))
+                }
+            }
+            _ => String::new(),
+        };
+
+        let stage_routing_hint = if let Some(oa) = observer_arm {
+            format!(
+                "[定位阶段建议: Stage-3B 副手侧视包络确认] 副手 wrist_{oa}_rgb 已就位（主手重力前馈已锁定不下坠）。{tcp_z_vs_3d_hint}请对照副手侧视与操作手双指画面，结合物体3D占据空间自主定夺将物体质心送入 OmniPicker 两指指腹中心（指深~7cm）所需的最终 delta_base，一步包住目标最宽处后 close_lift。"
+            )
+        } else if runtime_state == "upper_body_active"
+            && tcp_to_target.map(|(_, d)| d < 0.18).unwrap_or(false)
+        {
+            let ([dx, dy, dz], dist) = tcp_to_target.unwrap();
+            let arm_nm = eff_active_arm.unwrap_or("right");
+            format!(
+                "[定位阶段建议: Stage-3A 大模型主导质心包络推进] TCP 距上次3D中心锚点 Δ=[{:+.0},{:+.0},{:+.0}]mm (|Δ|={:.0}mm)。{tcp_z_vs_3d_hint}请结合物体3D空间（支撑面/实测边界/推断框）与 rgbd_rgb_zoom* / wrist_{arm_nm}_rgb 真实黑色双指，由你自主定夺让物体质心落入两指指腹中心（有效指深~7cm）的最终 delta_base 并调用 x2_arm_reach_pose 一步包住目标（可按需用 x2_wrist_measure_gap(mode='active_self') 查 D405 表面直距，切勿再用头部重测）。",
+                dx * 1000.0,
+                dy * 1000.0,
+                dz * 1000.0,
+                dist * 1000.0,
+            )
+        } else if runtime_state == "upper_body_active" && eff_active_arm.is_some() {
+            let arm_nm = eff_active_arm.unwrap_or("right");
+            format!(
+                "[定位阶段建议: Stage-3A 大模型主导质心包络推进] 当前处于抬臂态。{tcp_z_vs_3d_hint}请结合头部3D占据空间与 wrist_{arm_nm}_rgb 双指画面自主定夺最终 delta_base 包住物体质心（切勿在手臂遮挡视线时重测 x2_ik_locate_target）。"
+            )
+        } else if floor_corridor_m.map(|v| v <= 0.55).unwrap_or(false) && last_locate_anchor.is_some() {
+            "[定位阶段建议: Stage-2B 双手准备姿入场] 已完成桌面3D空间定位，建议先调 x2_upper_body_preset(preset='ready_pick') 让双手进入腰间高位准备姿（或直接调 x2_ik_run_grasp(stage='pre_grasp')，底层也会自动先执行双手 ready_pick 再入场），确保双臂均高于桌面、避免单臂从垂落态起手受限或副手抬不起来。".to_string()
+        } else if floor_corridor_m.map(|v| v <= 0.55).unwrap_or(false) {
+            "[定位阶段建议: Stage-2 桌面3D空间定位入场] 优先在手臂下垂态用 x2_ik_locate_target(camera='rgbd_rgb', norm1000_point=..., norm1000_bbox=...) 估算物体3D占据空间（支撑面、实测边界、推断3D框与推荐侧抓Z带），再进入双手 ready_pick 准备姿并 pre_grasp 到位。".to_string()
+        } else {
+            "[定位阶段建议: Stage-1 远距导航] 优先用 x2_ik_locate_target(camera='front_center', ...) 测出远处目标 3D 坐标，再调用闭环停靠工具 x2_approach_target(target_base=..., standoff_x_m=0.46)（或 x2_base_move_relative）精准安全走近至抓取工作带，切勿盲估速度与时间。".to_string()
+        };
+
+        if let Some(anc) = last_locate_anchor {
+            self.emit(
+                "localization_anchor",
+                json!({
+                    "tool": "live_telemetry_sync",
+                    "target_base_m": anc.target_base_m,
+                    "support_surface_z_m": anc.support_surface_z_m,
+                    "visible_3d_bounds_m": anc.visible_3d_bounds_m,
+                    "inferred_3d_box_m": anc.inferred_3d_box_m,
+                    "grasp_hints": anc.grasp_hints,
+                    "source": anc.source,
+                    "arm": eff_active_arm,
+                    "observer_arm": observer_arm,
+                    "active_tcp_base_m": eff_active_tcp,
+                    "tcp_to_target_delta_m": tcp_to_target.map(|(d, _)| d),
+                    "tcp_to_target_dist_m": tcp_to_target.map(|(_, dist)| dist),
+                    "stage_hint": stage_routing_hint,
+                    "conflict_warning": anc.conflict_warning,
+                }),
+            );
+        }
+
+        let locate_note = match last_locate_anchor {
             Some(loc) if runtime_state == "upper_body_active" => format!(
-                "\n[上次有效定位锚点] {loc}（当前已抬臂：请结合上方 left_tcp/right_tcp 实测坐标与 wrist_rgb 绿色准星 GRASP(500,450) 判断相对偏差并用 x2_arm_reach_pose(delta_base=...) 微调，切勿在未核对当前 TCP 高度时盲目大步抬高）"
+                "\n[上次 3D 定位锚点] {}（已抬臂时请结合上述3D占据空间与双指画面微调，切勿在手臂遮挡视线时反复头部重测）",
+                loc.summary
             ),
-            Some(loc) => format!("\n[上次有效定位锚点] {loc}"),
+            Some(loc) => format!("\n[上次 3D 定位锚点] {}", loc.summary),
             None => String::new(),
+        };
+        let observer_note = match (observer_arm, &obs_overlay_data) {
+            (Some(oa), Some(ov)) => format!(
+                "\n[GPT-Ada 副手第三视角激活] observer_arm={oa} (wrist_{oa}_rgb) | {} | 可直接调用 x2_wrist_measure_gap(mode='observer_side', observer_arm='{oa}', target_norm1000=[u,v], fingertip_norm1000=[u,v]) 用 D405 0.1mm 深度精确算出 delta_base。",
+                ov.axis_summary_cn
+            ),
+            _ => String::new(),
         };
         let caption = format!(
             "[实时视觉观测 | mode={runtime_state} | head=(yaw={head_yaw:.2}, pitch={head_pitch:.2})rad | claws=({claws_str})]\n\
              [本体与激光雷达实测] left_tcp={} | right_tcp={} | chest_lidar_nearest=({lidar_str})m | floor_rgbd_corridor={floor_str}{arm_self_occ_hint}\n\
-             第一人称正置坐标系：画面左半边=机器人左手侧(+Y)，右半边=机器人右手侧(-Y)；腕部图 GRASP(500,450) 目标在准星右方→-Y、左方→+Y、上方→+Z、下方→-Z（近距 10~15cm 处约 100 网格 ≈ 2.2cm，推荐按 2~5cm 稳健渐进微调，确认瓶身进入两指正中央后再闭爪）。\n\
-             {}{locate_note}",
+             {stage_routing_hint}\n\
+             操控坐标系（base_link）：+X向前、-X向后、+Y向左、-Y向右、+Z向上、-Z向下。\n\
+             - 阶段1/2（未伸臂）：调 `x2_ik_locate_target(camera='front_center' 或 'rgbd_rgb', norm1000_point, norm1000_bbox)` 测出局部支撑面 `support_surface_z_m`、实测前景点云 `visible_3d_bounds_m`、推断3D框 `inferred_3d_box_m` 与腰部推荐侧抓Z带 `side_grasp_z_band_m`（`point_base_m` 已按腰部中心修正），再用 `x2_ik_run_grasp(stage='pre_grasp', point_base=..., arm=...)` 一步到位至物体前沿正前方。\n\
+             - 阶段3（最后 8~12 cm 由你主导质心包络）：OmniPicker TCP 位于两指指腹中心（有效指深~7cm，最大开口~10cm）。请直接对照上述 3D 空间体检单（区分实测 `visible_3d_bounds_m` 与背面推断 `inferred_3d_box_m`）、`TCP_Z vs 推荐侧抓Z带` 以及俯视/腕部真实黑色双指画面，由你自主定夺最终 `delta_base`，调 `x2_arm_reach_pose` 一步包过物体最宽处后再 `close_lift`（可按需用 `x2_wrist_measure_gap` 查 D405 表面直距，若未标定勿盲从其世界投影坐标）。\n\
+             {}{locate_note}{observer_note}",
             fmt_tcp(left_tcp),
             fmt_tcp(right_tcp),
             cam_notes.join("；")
@@ -1377,9 +1977,13 @@ impl AgentLoop {
             "cameras": labels,
             "runtime_state": runtime_state,
             "head_q_rad": [head_yaw, head_pitch],
-            "active_arm": active_arm,
+            "active_arm": eff_active_arm,
+            "observer_arm": observer_arm,
             "left_tcp_base_m": left_tcp,
             "right_tcp_base_m": right_tcp,
+            "tcp_to_target_delta_m": tcp_to_target.map(|(d, _)| d),
+            "tcp_to_target_dist_m": tcp_to_target.map(|(_, dist)| dist),
+            "stage_hint": stage_routing_hint,
             "lidar_nearest_m": lidar_nearest_val,
             "floor_nearest_m": floor_nearest_val,
             "coord_grid": vc.coord_grid_overlay,
@@ -1474,11 +2078,11 @@ pub fn compute_x2_tcp_base_m(joints: &BTreeMap<String, f64>, side: &str) -> Opti
     compute_x2_tcp_base_m_with_offset(joints, side, -0.14)
 }
 
-pub fn compute_x2_tcp_base_m_with_offset(
+/// Exact URDF forward kinematics for `{left,right}_wrist_roll_link` in `base_link`.
+pub fn compute_x2_wrist_pose_base(
     joints: &BTreeMap<String, f64>,
     side: &str,
-    tcp_z_m: f64,
-) -> Option<[f64; 3]> {
+) -> Option<([[f64; 3]; 3], [f64; 3])> {
     struct RevoluteLink {
         joint: &'static str,
         xyz: [f64; 3],
@@ -1662,9 +2266,220 @@ pub fn compute_x2_tcp_base_m_with_offset(
         rot = mat3_mul(rot, axis_angle_to_mat3(link.axis, q));
     }
 
+    Some((rot, pos))
+}
+
+pub fn compute_x2_tcp_base_m_with_offset(
+    joints: &BTreeMap<String, f64>,
+    side: &str,
+    tcp_z_m: f64,
+) -> Option<[f64; 3]> {
+    let (rot, pos) = compute_x2_wrist_pose_base(joints, side)?;
     // OmniPicker TCP offset [0.0, 0.0, tcp_z_m] in {left,right}_wrist_roll_link
-    let tcp_dp = mat3_vec(rot, [0.0, 0.0, tcp_z_m]);
+    let tcp_dp = [
+        rot[0][2] * tcp_z_m,
+        rot[1][2] * tcp_z_m,
+        rot[2][2] * tcp_z_m,
+    ];
     Some([pos[0] + tcp_dp[0], pos[1] + tcp_dp[1], pos[2] + tcp_dp[2]])
+}
+
+struct ObserverOverlayData {
+    axes_param: String,
+    tcp_param: Option<String>,
+    axis_summary_cn: String,
+}
+
+fn load_wrist_d405_extrinsics(side: &str) -> ([f64; 3], [f64; 3], f64) {
+    let mut t = [0.045, 0.0, -0.055];
+    let mut rpy = [std::f64::consts::PI, 0.0, -std::f64::consts::FRAC_PI_2];
+    let mut fov_h = 84.0;
+    let cal_path = std::env::var("X2_CALIBRATION_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/home/agi/embodied_edge/config/calibration"))
+        .join("wrist_d405_extrinsics.yaml");
+    let Ok(raw) = std::fs::read_to_string(cal_path) else {
+        return (t, rpy, fov_h);
+    };
+    let mut in_side = false;
+    let mut field = "";
+    let mut seq = 0usize;
+    let hdr = format!("{side}:");
+    for line in raw.lines() {
+        let tr = line.trim();
+        if tr.is_empty() || tr.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            in_side = tr == hdr;
+            field = "";
+            continue;
+        }
+        if !in_side {
+            continue;
+        }
+        if tr.starts_with("translation_m:") {
+            field = "t";
+            seq = 0;
+            if let Some(inline) = tr.strip_prefix("translation_m:").map(str::trim) {
+                if inline.starts_with('[') && inline.ends_with(']') {
+                    let nums: Vec<f64> = inline[1..inline.len() - 1]
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect();
+                    if nums.len() == 3 {
+                        t = [nums[0], nums[1], nums[2]];
+                    }
+                }
+            }
+        } else if tr.starts_with("rpy_rad:") {
+            field = "r";
+            seq = 0;
+            if let Some(inline) = tr.strip_prefix("rpy_rad:").map(str::trim) {
+                if inline.starts_with('[') && inline.ends_with(']') {
+                    let nums: Vec<f64> = inline[1..inline.len() - 1]
+                        .split(',')
+                        .filter_map(|s| s.trim().parse().ok())
+                        .collect();
+                    if nums.len() == 3 {
+                        rpy = [nums[0], nums[1], nums[2]];
+                    }
+                }
+            }
+        } else if let Some(rest) = tr.strip_prefix("fov_deg_h:") {
+            if let Ok(v) = rest.trim().parse::<f64>() {
+                if (40.0..=130.0).contains(&v) {
+                    fov_h = v;
+                }
+            }
+            field = "";
+        } else if let Some(rest) = tr.strip_prefix("- ") {
+            if let Ok(v) = rest.trim().parse::<f64>() {
+                if field == "t" && seq < 3 {
+                    t[seq] = v;
+                } else if field == "r" && seq < 3 {
+                    rpy[seq] = v;
+                }
+                seq += 1;
+            }
+        } else if tr.ends_with(':') {
+            field = "";
+        }
+    }
+    (t, rpy, fov_h)
+}
+
+fn compute_x2_observer_overlay(
+    joints: &BTreeMap<String, f64>,
+    observer_arm: &str,
+    active_tcp_base: Option<[f64; 3]>,
+) -> Option<ObserverOverlayData> {
+    let (r_bw, p_bw) = compute_x2_wrist_pose_base(joints, observer_arm)?;
+    let (t_wc, rpy_wc, fov_h) = load_wrist_d405_extrinsics(observer_arm);
+    let (sr, cr) = rpy_wc[0].sin_cos();
+    let (sp, cp) = rpy_wc[1].sin_cos();
+    let (sy, cy) = rpy_wc[2].sin_cos();
+    let rx = [[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]];
+    let ry = [[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]];
+    let rz = [[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]];
+    let mul3 = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| -> [[f64; 3]; 3] {
+        let mut c = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                c[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            }
+        }
+        c
+    };
+    let mv = |m: [[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] {
+        [
+            m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        ]
+    };
+    let r_wc = mul3(mul3(rz, ry), rx);
+    let r_bc = mul3(r_bw, r_wc);
+    let dt = mv(r_bw, t_wc);
+    let p_bc = [p_bw[0] + dt[0], p_bw[1] + dt[1], p_bw[2] + dt[2]];
+
+    // R_cb = R_bc^T maps base_link vectors into observer camera optical frame (+x right, +y down, +z depth)
+    let r_cb = [
+        [r_bc[0][0], r_bc[1][0], r_bc[2][0]],
+        [r_bc[0][1], r_bc[1][1], r_bc[2][1]],
+        [r_bc[0][2], r_bc[1][2], r_bc[2][2]],
+    ];
+
+    // Compass in bottom-right corner (norm1000: ox=865, oy=825); project base +X, +Y, +Z onto image plane
+    let (ox, oy) = (865.0_f64, 825.0_f64);
+    let aspect = 480.0 / 270.0;
+    let arm_len_u = 82.0_f64;
+    let arm_len_v = arm_len_u * aspect;
+    let proj_axis = |v_base: [f64; 3]| -> (f64, f64) {
+        let vc = mv(r_cb, v_base);
+        (
+            (ox + vc[0] * arm_len_u).clamp(20.0, 980.0),
+            (oy + vc[1] * arm_len_v).clamp(20.0, 980.0),
+        )
+    };
+    let (xx, xy) = proj_axis([1.0, 0.0, 0.0]);
+    let (yx, yy) = proj_axis([0.0, 1.0, 0.0]);
+    let (zx, zy) = proj_axis([0.0, 0.0, 1.0]);
+    let axes_param = format!("{ox:.1},{oy:.1},{xx:.1},{xy:.1},{yx:.1},{yy:.1},{zx:.1},{zy:.1}");
+
+    // Project active arm TCP into observer wrist image (480x270, 84 deg HFOV)
+    let tcp_param = active_tcp_base.and_then(|pt| {
+        let dp = [pt[0] - p_bc[0], pt[1] - p_bc[1], pt[2] - p_bc[2]];
+        let pc = mv(r_cb, dp);
+        if pc[2] <= 0.05 {
+            return None;
+        }
+        let fx_norm = 500.0 / (fov_h.to_radians() / 2.0).tan();
+        let fy_norm = fx_norm * aspect;
+        let u_n = 500.0 + fx_norm * (pc[0] / pc[2]);
+        let v_n = 500.0 + fy_norm * (pc[1] / pc[2]);
+        if (0.0..=1000.0).contains(&u_n) && (0.0..=1000.0).contains(&v_n) {
+            Some(format!("{u_n:.1},{v_n:.1}"))
+        } else {
+            None
+        }
+    });
+
+    // Human-readable image-to-base_link axis summary
+    let fmt_vec = |v: [f64; 3]| -> String {
+        let labels = [("+X前", "-X后"), ("+Y左", "-Y右"), ("+Z上", "-Z下")];
+        let mut comps: Vec<(f64, &str, f64)> = (0..3)
+            .map(|i| (v[i].abs(), if v[i] >= 0.0 { labels[i].0 } else { labels[i].1 }, v[i]))
+            .collect();
+        comps.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let parts: Vec<String> = comps
+            .iter()
+            .filter(|(m, _, _)| *m >= 0.25)
+            .take(2)
+            .map(|(_, l, val)| format!("{l}({val:+.2})"))
+            .collect();
+        if parts.is_empty() {
+            format!("{}({:+.2})", comps[0].1, comps[0].2)
+        } else {
+            parts.join("+")
+        }
+    };
+    let v_right = [r_bc[0][0], r_bc[1][0], r_bc[2][0]];
+    let v_up = [-r_bc[0][1], -r_bc[1][1], -r_bc[2][1]];
+    let v_depth = [r_bc[0][2], r_bc[1][2], r_bc[2][2]];
+    let axis_summary_cn = format!(
+        "画面向右≈{}；画面向上≈{}；画面变深(远离副手)≈{}",
+        fmt_vec(v_right),
+        fmt_vec(v_up),
+        fmt_vec(v_depth)
+    );
+
+    Some(ObserverOverlayData {
+        axes_param,
+        tcp_param,
+        axis_summary_cn,
+    })
 }
 
 #[cfg(test)]

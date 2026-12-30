@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import time
 import urllib.error
 import urllib.request
 import yaml
@@ -47,6 +48,19 @@ ARM_URDF_LIMITS = [
 HEAD_JOINT_NAMES = ["head_yaw_joint", "head_pitch_joint"]
 HEAD_URDF_LIMITS = [(-0.366, 0.366), (-0.3838, 0.3838)]
 WAIST_JOINT_NAMES = ["waist_yaw_joint", "waist_pitch_joint", "waist_roll_joint"]
+
+
+def extract_waist_q_map(tel: dict | None) -> dict[str, float]:
+    """Extract live 3-DOF waist joint feedback angles from telemetry (0.0 fallback if absent)."""
+    q_map: dict[str, float] = {n: 0.0 for n in WAIST_JOINT_NAMES}
+    if not isinstance(tel, dict):
+        return q_map
+    for j in tel.get("joints", []):
+        name = j.get("name")
+        fb = j.get("feedback")
+        if name in q_map and fb is not None and not j.get("stale"):
+            q_map[name] = float(fb)
+    return q_map
 
 
 def extract_body_q_map(tel: dict) -> dict[str, float]:
@@ -168,6 +182,51 @@ def save_calibration_yaml(filename: str, data: dict) -> Path:
     p = d / filename
     p.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return p
+
+
+def probe_log_dir() -> Path:
+    """Resolve persistent diagnostic probe directory (survives release upgrades on X2).
+
+    Priority:
+      1) EMBODIED_EDGE_PROBE_DIR env var
+      2) <EMBODIED_EDGE_LOG_DIR>/probes env var
+      3) <base_dir>/logs/probes when running under <base_dir>/releases/<sha>/...
+      4) <repo_root>/artifacts/x2/probes
+    """
+    env_probe = os.environ.get("EMBODIED_EDGE_PROBE_DIR", "").strip()
+    if env_probe:
+        return Path(env_probe)
+    env_log = os.environ.get("EMBODIED_EDGE_LOG_DIR", "").strip()
+    if env_log:
+        return Path(env_log) / "probes"
+    root = repo_root().resolve()
+    if root.parent.name == "releases":
+        return root.parent.parent / "logs" / "probes"
+    return root / "artifacts" / "x2" / "probes"
+
+
+def append_probe_jsonl(filename: str, record: dict) -> str | None:
+    """Best-effort JSONL diagnostic probe writer; never raises into perception/control paths."""
+    if os.environ.get("EMBODIED_EDGE_DISABLE_PROBES", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        d = probe_log_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / filename
+        envelope = {
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "mono_ms": round(time.monotonic() * 1000.0, 1),
+            "pid": os.getpid(),
+        }
+        envelope.update(record)
+        line = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line)
+        return str(path)
+    except Exception:
+        return None
 
 
 class ControlCoreHttp:

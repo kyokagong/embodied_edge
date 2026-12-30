@@ -13,6 +13,8 @@ allowed-tools:
   - x2_ik_solve_grasp_sequence
   - x2_ik_execute_sequence
   - x2_ik_run_grasp
+  - x2_aim_observer_arm
+  - x2_wrist_measure_gap
   - x2_arm_reach_pose
   - x2_arm_gesture
   - x2_hand_claw_control
@@ -50,17 +52,27 @@ tools:
 2. `GET /v1/capabilities` 返回 `runtime_connected == true`、`execution_available == true`、`blockers == []`。
 3. 若处于只读环境（`runtime_read_only == true`）或开启了 `dry_run`，**只能**做视觉定位与 IK 求解预览，严禁报告动作已完成。
 
-## 2. 推荐执行流程（Observe & Locate → Reposition if Needed → Waist Ready → Pre-Grasp → Wrist Align → Close & Verify）
-1. **Observe & Locate（实时多目观测与纯双目 3D 定位 — 优先 `stereo_left`）**：每轮对话自动附带头部中眼 `front_center`、双目 `stereo_left`/`stereo_right`、腕部 `wrist_left_rgb`/`wrist_right_rgb`（带 `GRASP(500,450)` 准星）与 LiDAR/RGB-D 障碍距离。先在站立态直接从 `stereo_left` 网格读出目标 `norm1000_point` / `norm1000_bbox` 传入 `x2_ik_locate_target(camera="stereo_left", ...)`，**以返回的 `reachable` 和 `distance_from_shoulder_m / max_shoulder_reach_m`（约 `0.595 m`）为可达性依据**。
-2. **Reposition（按需自主调位）**：若 `reachable == false` 或目标偏斜/被遮挡，自由调用 `x2_locomotion_move` 走近、后退（`vx < 0`）、侧移（`vy = ±0.50`）或转向（`wz = ±0.78`）调整身位（前向内置 LiDAR+RGB-D 自动刹车留出抓取净空，不会撞上纸箱/桌子），停稳后再复测定位。
-3. **Waist Ready（进入可达区后再抬臂）**：确认 `reachable == true` 后，若双臂仍在站立态，先调 `x2_arm_preset(preset="ready_pick")` 切入「腰间后肘水平准备姿」并张开双爪，腕部 D405 平视前方桌面。
-4. **水平直进两段式腕部视觉闭环抓取**：
-   - **Stage A — `pre_grasp`（从腰间准备姿水平直进至预抓取点并悬停看腕部图）**：调用 `x2_ik_run_grasp(stage="pre_grasp", point_base=..., arm=..., approach="front")`。机械臂从腰间准备姿水平平稳前推到目标正前方约 `8~10cm` 处并完成重力下垂补偿，返回当前真实 `current_tcp_base_m`（切勿使用 `top_down` 高空下压）。
-   - **Stage B — 腕部 `GRASP(500,450)` 准星精对准**：查看下一轮自动附带的 `wrist_{arm}_rgb` 微距画面（夹爪从画面正下方伸入，抓口在中上方绿色十字 `GRASP(500,450)` 处）与实测 `left_tcp`/`right_tcp` 坐标：
-     - 目标在准星右侧 → `-Y`；在左侧 → `+Y`；在上方 → `+Z`；在下方 → `-Z`（近距 `10~15 cm` 处约 **100 网格 ≈ 2.2 cm**，可作步长参考）。
-     - 若有偏移，调用 `x2_arm_reach_pose(arm=..., delta_base=[dx, dy, dz], claw=1.0)` 做 **`2~5 cm` 稳健渐进微调**，逐步将瓶身对正并推进到两指包裹位置（连续重力前馈已开启，微调平滑不掉臂；切勿一次大步跨过或盲目 `+Z` 抬高）。
-   - **Stage C — `close_lift`（原地闭爪验证再抬升）**：确认目标已稳稳落在夹爪两指之间后，调用 `x2_ik_run_grasp(stage="close_lift", arm=...)`（可省略 `point_base`）。工具会**原地闭合夹爪并读取 `claw_feedback` 校验 `grasp_detected`**：只有确认夹住物体才垂直抬升 `+8cm`；若抓空则原地重新张开并停在目标附近（`stayed_near_target=true`），**严禁空抓时盲目抬高或撤回**。
-   - 若简单场景需单步完成，仍可调用 `stage="full"`（默认），同样具备“腰间水平直进 + 先原地闭爪检验 + 空抓不盲抬”保护。
+## 2. 三阶段分权定位与“大模型主导终段质心包络”执行流程
+
+> **核心分工（3D 占据空间标尺 vs 大脑）**：传统单点俯视定位会打在物体前上肩导致 Z 系统性偏高 2~4 cm。现由 `x2_ik_locate_target` 利用 `bbox` 外圈局部支撑面 `support_surface_z_m` + 前景 3D 点云输出完整的 **3D 空间体检单**：实测包络 `visible_3d_bounds_m`、锚定底面并补全背面的 `inferred_3d_box_m`（含 `center`、`extents_xyz`、`back_face_inferred`）以及对齐 OmniPicker（**TCP = 指腹夹持中心、有效指深 ~7 cm、最大开口 ~10 cm、指尖超出 TCP 前方 ~3.5 cm**）的 `grasp_hints`（`side_grasp_z_band_m`、`width_fits_gripper_10cm`、`top_down_recommended`），并将 `point_base_m` 直接修正到物体腰部中心（同时保留实测前沿 `surface_point_base_m`）。最后 8~12 cm 由大模型对照 3D 空间、当前 `TCP_Z vs 推荐侧抓Z带` 与双视角真实双指画面自主定夺最终 `delta_base`！
+
+| 阶段 | 工况 | 工具与角色 | 权威源与红线 |
+| --- | --- | --- | --- |
+| **Stage-1** | 远距（`> 0.60 m`）或高层货架，手臂下垂 | `x2_ik_locate_target(camera="front_center")` + `x2_approach_target`（或 `x2_base_move_relative`） | 双目 TRT + 胸部 LiDAR；闭环停靠至工作带（箱前硬净空 `>= 0.45 m` 绝不撞箱） |
+| **Stage-2** | 中近距桌面（`0.35~0.58 m`），手臂未遮挡 | `x2_ik_locate_target(camera="rgbd_rgb", norm1000_bbox=...)` → `x2_ik_run_grasp(stage="pre_grasp")` | 输出局部支撑面 `support_surface_z_m` + `visible_3d_bounds_m` + `inferred_3d_box_m` + `side_grasp_z_band_m`；**手臂遮挡严禁重测** |
+| **Stage-3A（3D 体检单 + 大模型包络）** | `pre_grasp` 到位（`< 15 cm`），结合双视角画面 | `x2_arm_reach_pose(delta_base=...)`（可按需用 `x2_wrist_measure_gap(mode="active_self")` 查 D405 表面直距与指尖余量） | 对照 `TCP_Z vs 推荐侧抓Z带`、区分实测与背面推断、结合腕部真实黑色双指自主定夺包络位移；若 `wrist_extrinsics_calibrated=false`，仅信 D405 相机直距 `d405_surface_z_m` |
+| **Stage-3B（副手补盲）** | 目标被挡 / 侧偏不明 / 空抓 1 次 | `x2_aim_observer_arm`（自动锁定主手重力前馈不下坠）+ 侧视画面与可选 `mode="observer_side"` | 用副手侧视看清双指与物体包络关系，再由大模型拍板最终微调 |
+
+1. **Stage-1 Observe & Approach（观察并闭环贴近目标）**：观察 `front_center`、`rgbd_rgb` 与 `floor_rgbd_corridor`。若目标在远处（`> 0.60 m`），用 `x2_ik_locate_target(camera="front_center")` 测出 3D 坐标后调用 `x2_approach_target(target_base=..., standoff_x_m=0.46)`（或 `x2_base_move_relative` 精确步进）闭环安全走近，全程受 360° 全向 AEB（前硬停 `0.45 m`）保护绝不撞箱。
+2. **Stage-2 Tabletop 3D Space Locate & Bimanual Ready-Pick（无遮挡 3D 定位 → 双手准备姿 → 一步入场）**：
+   - 先在手臂下垂态用 `x2_ik_locate_target(camera="rgbd_rgb", norm1000_point=..., norm1000_bbox=...)`（务必传紧密 `norm1000_bbox`）测出局部支撑面 `support_surface_z_m`、实测 `visible_3d_bounds_m`、推断 `inferred_3d_box_m`、`grasp_hints` 与腰部中心 `point_base_m`。
+   - 随后调 `x2_upper_body_preset(preset="ready_pick")` 让**双手同时抬至腰间高位准备姿**（`z ≈ 0.30 m` 高于桌面、双肘收在腰侧，确保主手与副手均脱离桌沿约束、大幅提高 IK 成功率），再调 `x2_ik_run_grasp(stage="pre_grasp", point_base=..., arm=...)`（框架会自动继承 `support_z_m` 与 `object_extents_m`，动态退距至物体前沿前方并采用 3D 框 ACM 豁免；即使直接调 `pre_grasp`，底层也会自动先执行双手 `ready_pick` 抬升）。**抬臂后严禁反复调用头部 `x2_ik_locate_target`**。
+3. **Stage-3 LLM-Led 3D Centroid Envelope Closure（对照 3D 空间与双指画面包络）**：
+   - 结合 `support_surface_z_m`、`visible_3d_bounds_m`、`inferred_3d_box_m`、`side_grasp_z_band_m`、每轮自动计算的 `TCP_Z vs 推荐侧抓Z带` 以及俯视特写 `rgbd_rgb_zoom*` 与腕部真实黑色双指 `wrist_{arm}_rgb`，**由你自主定夺最终 `delta_base`**，调用 `x2_arm_reach_pose(arm=..., delta_base=..., claw=1.0)` 一步（或 1~2 步）把两指指腹中心送至物体腰部质心。
+   - 若 `width_fits_gripper_10cm=false` 则换窄边抓取；若 `back_face_inferred=true` 且物体为深长条形，请结合画面判断实际纵深。
+   - 若需确认表面余距，可调 `x2_wrist_measure_gap(mode="active_self", active_arm=..., target_norm1000=[u,v])` 获取 `d405_surface_z_m` 与 `fingertip_to_surface_est_m`；若返回 `wrist_extrinsics_calibrated=false`，仅信相机直距与指尖余量，不要被未标定投影坐标带偏。
+   - 仅当主视被挡或抓空 1 次时，才调 `x2_aim_observer_arm` 抬起副手从侧面辅助确认包络（主手重力前馈自动锁定，不会下坠）。
+4. **Close & Verify（亲眼确认双指包住再原地闭爪）**：确认两根张开手指已从两侧包住物体主体且落入腰部 Z 带后，调用 `x2_ik_run_grasp(stage="close_lift", arm=...)` 原地闭合夹爪并通过 `claw_feedback` 校验 `grasp_detected` 后抬升 `+8 cm`，同步记录 `pre_close_tcp_base_m`、`pre_close_tcp_z_vs_z_band_mm`、`last_head_target_base_m` 与 `last_wrist_target_base_m` 到 `x2_grasp_probe.jsonl`。
 5. **Calibrate（按需动态标定）**：当场景中放置了 AprilTag / ArUco 标定码时，可调用 `x2_calibrate_cameras(mode="inspect" | "auto_8pt_hand_eye" | "auto_5pt_wrist_eye_in_hand")`，结果持久化在 `/home/agi/embodied_edge/config/calibration/` 并自动生效于定位与避障。
 6. **Verify（视觉闭环复核）**：动作完成后，结合下一轮自动附带的 `wrist_{arm}_rgb`、`front_center`、实测 `tcp` 以及 `claw_feedback`、`grasp_detected` 确认物体确实随爪悬空；需要复位时调用 `x2_reset_neutral_stand`，完成后调用 `finish_task`。
 

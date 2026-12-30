@@ -8,9 +8,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 
-from common import ARM_JOINT_NAMES, ControlCoreHttp
-from kinematics import build_x2_kinematics
-from vision_locate import load_extrinsics_meta, load_head_camera_correction
+from common import ARM_JOINT_NAMES, ControlCoreHttp, extract_body_q_map, extract_waist_q_map
+from kinematics import build_x2_kinematics, make_transform
+from vision_locate import compute_head_rgbd_transform
 
 
 class CollisionBlockedError(RuntimeError):
@@ -19,6 +19,81 @@ class CollisionBlockedError(RuntimeError):
     def __init__(self, payload: dict) -> None:
         super().__init__(payload.get("error", "collision_blocked"))
         self.payload = payload
+
+
+@dataclass(frozen=True)
+class GraspContactAllowance:
+    """Robot-centric Allowed Collision Matrix (ACM) rule for controlled contact phases.
+
+    Defined purely by robot kinematics & gripper aperture (zero object-height/width assumptions):
+    - Arm body links (upper_arm, elbow, forearm, wrist, gripper_base) ALWAYS remain
+      100% strictly collision-checked against the complete unfiltered obstacle cloud.
+    - Open fingertip links (gripper_mid, gripper_tip) are permitted to enter the local contact
+      envelope around `target_point` (bounded by the gripper's physical aperture), while still
+      enforcing a supporting-surface floor guard so the gripper never plunges below the surface.
+    """
+
+    target_point: np.ndarray
+    aperture_radius_m: float = 0.095
+    z_surface_floor: float | None = None
+    floor_penetration_tol_m: float = 0.015
+    allow_mid_contact: bool = True
+    object_half_extents: tuple[float, float, float] | None = None
+
+
+def _estimate_supporting_surface_z(pts: np.ndarray, tp: np.ndarray | None) -> float | None:
+    """Estimate the dominant horizontal supporting-plane Z (table/box/shelf) in an object-agnostic way.
+
+    Uses a 1.5 cm Z-histogram mode rather than an upper percentile so short/flat objects sitting
+    directly on a surface never pollute `z_surface` with the object's own points.
+    """
+    if pts.shape[0] < 12:
+        return None
+
+    def _dominant_plane_z(subset: np.ndarray, min_pts: int = 12) -> float | None:
+        if subset.shape[0] < min_pts:
+            return None
+        z_vals = subset[:, 2]
+        bin_w = 0.015
+        bins = np.floor(z_vals / bin_w).astype(np.int64)
+        uniq, counts = np.unique(bins, return_counts=True)
+        # Prefer the most populated horizontal slab; require meaningful concentration
+        best_i = int(np.argmax(counts))
+        peak_count = int(counts[best_i])
+        if peak_count < max(6, int(0.18 * subset.shape[0])):
+            return None
+        z_center = (float(uniq[best_i]) + 0.5) * bin_w
+        inliers = subset[np.abs(z_vals - z_center) <= 0.018]
+        if inliers.shape[0] < max(8, min_pts // 2):
+            return None
+        # Ensure horizontal spread (reject thin vertical posts/walls that happen to share a bin)
+        xy_span = float(np.ptp(inliers[:, 0]) + np.ptp(inliers[:, 1]))
+        if xy_span < 0.08:
+            return None
+        return float(np.median(inliers[:, 2]))
+
+    if tp is not None:
+        d_xy = np.hypot(pts[:, 0] - tp[0], pts[:, 1] - tp[1])
+        # Primary: dominant flat surface strictly below the target grasp center
+        below = pts[(d_xy <= 0.36) & (pts[:, 2] >= tp[2] - 0.34) & (pts[:, 2] <= tp[2] - 0.010)]
+        z_plane = _dominant_plane_z(below, min_pts=12)
+        if z_plane is not None:
+            return z_plane
+        # Fallback for very flat/low objects lying almost flush on a surface:
+        # inspect surrounding ring at or below target height
+        ring = pts[(d_xy >= 0.055) & (d_xy <= 0.36) & (pts[:, 2] >= tp[2] - 0.25) & (pts[:, 2] <= tp[2] + 0.008)]
+        z_plane = _dominant_plane_z(ring, min_pts=12)
+        if z_plane is not None:
+            return z_plane
+        return None
+
+    front = pts[(pts[:, 0] >= 0.22) & (pts[:, 0] <= 0.72) & (np.abs(pts[:, 1]) <= 0.35)]
+    z_plane = _dominant_plane_z(front, min_pts=20)
+    if z_plane is not None:
+        return z_plane
+    if front.shape[0] >= 20:
+        return float(np.percentile(front[:, 2], 75))
+    return None
 
 
 @dataclass
@@ -83,36 +158,14 @@ class ObstacleMap:
         if pts.shape[0] == 0:
             return cls.empty(voxel_size_m)
 
-        # Estimate supporting surface height (e.g. cardboard box / tabletop) around target
-        z_surface: float | None = None
-        if target_point_base is not None:
-            tp = np.asarray(target_point_base, dtype=np.float64).reshape(3)
-            d_xy = np.hypot(pts[:, 0] - tp[0], pts[:, 1] - tp[1])
-            ring = pts[(d_xy >= target_exclusion_radius_m) & (d_xy <= 0.26) & (pts[:, 2] <= tp[2] + 0.02)]
-            if ring.shape[0] >= 12:
-                z_surface = float(np.percentile(ring[:, 2], 82))
-            else:
-                below = pts[(d_xy <= 0.28) & (pts[:, 2] < tp[2] - 0.03)]
-                if below.shape[0] >= 8:
-                    z_surface = float(np.percentile(below[:, 2], 85))
-
-            # Carve ONLY the target object's own column strictly ABOVE the supporting surface.
-            # Extend slightly forward along -X (up to 9.5cm toward robot, within target Y width)
-            # so minor stereo-vs-LiDAR depth residuals on transparent bottles never self-block grasp entry.
-            z_cut = (z_surface + surface_keep_offset_m) if z_surface is not None else (tp[2] - 0.09)
-            in_target_cyl = d_xy <= target_exclusion_radius_m
-            in_target_front_face = (
-                (pts[:, 0] >= tp[0] - max(target_exclusion_radius_m, 0.095))
-                & (pts[:, 0] <= tp[0] + target_exclusion_radius_m)
-                & (np.abs(pts[:, 1] - tp[1]) <= target_exclusion_radius_m)
-            )
-            in_target = (in_target_cyl | in_target_front_face) & (pts[:, 2] > z_cut)
-            pts = pts[~in_target]
-        else:
-            # Estimate dominant front table/box height in front workspace
-            front = pts[(pts[:, 0] >= 0.22) & (pts[:, 0] <= 0.72) & (np.abs(pts[:, 1]) <= 0.35)]
-            if front.shape[0] >= 20:
-                z_surface = float(np.percentile(front[:, 2], 85))
+        # Estimate dominant horizontal supporting surface (table/box/shelf) WITHOUT destructively
+        # carving out the target point cloud using hardcoded bottle-height/radius assumptions.
+        # Contact allowance during final grasp/place entry is handled robot-centrically via
+        # ArmCollisionChecker's GraspContactAllowance (ACM), keeping arm-body checks 100% strict
+        # against the complete raw environment cloud.
+        _ = (target_exclusion_radius_m, surface_keep_offset_m)
+        tp = np.asarray(target_point_base, dtype=np.float64).reshape(3) if target_point_base is not None else None
+        z_surface = _estimate_supporting_surface_z(pts, tp)
 
         if pts.shape[0] == 0:
             return cls(
@@ -211,14 +264,15 @@ class ObstacleMap:
 
         kin = build_x2_kinematics(cfg)
         joints = {j["name"]: float(j["feedback"]) for j in tel.get("joints", []) if j.get("feedback") is not None and not j.get("stale")}
-        head_yaw = joints.get("head_yaw_joint", 0.0)
-        head_pitch = joints.get("head_pitch_joint", 0.0)
+        body_q = extract_body_q_map(tel)
+        waist_q = extract_waist_q_map(tel)
+        base_frame = cfg["kinematics"].get("base_frame", "base_link")
 
         clouds: list[np.ndarray] = []
         depth_pts_n = 0
         lidar_pts_n = 0
 
-        # 1) Dense head RGB-D 16-bit depth -> base_link
+        # 1) Dense head RGB-D 16-bit depth -> base_link (including live 3-DOF waist + calibrated extrinsics)
         try:
             import cv2
 
@@ -253,12 +307,7 @@ class ObstacleMap:
                     y_c = (v_px - cy) * z_m / fy
                     p_cam = np.stack([x_c, y_c, z_m], axis=1)
 
-                    base_frame = cfg["kinematics"].get("base_frame", "base_link")
-                    cam_frame = cfg["kinematics"].get("head_camera_frame", "rgbd_head_front")
-                    T_base_cam = kin.fk(base_frame, cam_frame, {"head_yaw_joint": head_yaw, "head_pitch_joint": head_pitch})
-                    T_corr, _ = load_extrinsics_meta(cfg)
-                    T_cal_rgbd, _ = load_head_camera_correction("rgbd_head_front")
-                    T_total = T_cal_rgbd @ (T_base_cam @ T_corr)
+                    T_total, _, _ = compute_head_rgbd_transform(kin, cfg, base_frame, body_q)
                     p_base = (p_cam @ T_total[:3, :3].T) + T_total[:3, 3]
                     clouds.append(p_base)
                     depth_pts_n = int(p_base.shape[0])
@@ -266,7 +315,7 @@ class ObstacleMap:
             pass
 
         # 2) Chest 3D LiDAR near-field obstacles (prefer multi-frame dense_3d for crisp shelf boards,
-        # falling back cleanly to single-frame obstacles_3d).
+        # transformed from `lidar_chest_front` to exact `base_link` using live waist FK!).
         if use_lidar:
             try:
                 lobs = None
@@ -279,7 +328,14 @@ class ObstacleMap:
                 raw_mm = lobs.get("points_mm") or []
                 if not lobs.get("stale") and len(raw_mm) >= 3:
                     arr = np.asarray(raw_mm, dtype=np.float64).reshape(-1, 3) / 1000.0
-                    # Exclude near-chest bezel/torso scatter (x < 0.22m)
+                    frame_id = str(lobs.get("frame_id") or "")
+                    if frame_id and frame_id != "base_link":
+                        lf_cfg = cfg.get("lidar_fusion") or {}
+                        lidar_mount_xyz = lf_cfg.get("chest_lidar_in_torso_m") or [0.102633, 0.0, 0.181587]
+                        T_base_torso = kin.fk(base_frame, "torso_link", body_q)
+                        T_base_lidar = T_base_torso @ make_transform(lidar_mount_xyz, [0.0, 0.0, 0.0])
+                        arr = (arr @ T_base_lidar[:3, :3].T) + T_base_lidar[:3, 3]
+                    # Exclude near-chest bezel/torso scatter (x < 0.22m in base_link)
                     arr = arr[arr[:, 0] >= 0.22]
                     if arr.shape[0] > 0:
                         clouds.append(arr)
@@ -296,7 +352,7 @@ class ObstacleMap:
         # while strictly keeping the table/box surface underneath intact.
         try:
             q14 = np.array([joints.get(n, 0.0) for n in ARM_JOINT_NAMES], dtype=np.float64)
-            checker = ArmCollisionChecker(kin, cfg)
+            checker = ArmCollisionChecker(kin, cfg, waist_q=waist_q)
             keep_mask = np.ones(merged.shape[0], dtype=bool)
             for arm_side in ("left", "right"):
                 spheres = checker.arm_spheres(arm_side, q14)
@@ -357,14 +413,17 @@ class ObstacleMap:
 class ArmCollisionChecker:
     """Fast URDF link-sphere collision checker for X2 left or right 7-DOF arm."""
 
-    def __init__(self, kin, cfg: dict) -> None:
+    def __init__(self, kin, cfg: dict, waist_q: dict[str, float] | None = None) -> None:
         self.kin = kin
         self.base_frame = cfg["kinematics"].get("base_frame", "base_link")
         self.left_ee = cfg["kinematics"].get("left_ee_frame", "left_gripper_tcp")
         self.right_ee = cfg["kinematics"].get("right_ee_frame", "right_gripper_tcp")
+        self.waist_q: dict[str, float] = {k: float(v) for k, v in (waist_q or {}).items()}
 
     def arm_spheres(self, arm: str, q14: np.ndarray) -> list[tuple[str, np.ndarray, float]]:
-        q_map = {ARM_JOINT_NAMES[i]: float(q14[i]) for i in range(14)}
+        q_map = dict(self.waist_q)
+        for i in range(14):
+            q_map[ARM_JOINT_NAMES[i]] = float(q14[i])
         prefix = "left" if arm == "left" else "right"
         ee_frame = self.left_ee if arm == "left" else self.right_ee
 
@@ -378,10 +437,11 @@ class ArmCollisionChecker:
             (f"{prefix}_elbow_link", p_el, 0.052),
             (f"{prefix}_forearm_1", 0.67 * p_el + 0.33 * p_wr, 0.048),
             (f"{prefix}_forearm_2", 0.33 * p_el + 0.67 * p_wr, 0.046),
-            (f"{prefix}_wrist_roll_link", p_wr, 0.046),
-            (f"{prefix}_gripper_base", 0.65 * p_wr + 0.35 * p_tcp, 0.046),
-            (f"{prefix}_gripper_mid", 0.30 * p_wr + 0.70 * p_tcp, 0.042),
-            (f"{prefix}_gripper_tip", p_tcp, 0.032),
+            (f"{prefix}_wrist_roll_link", p_wr, 0.044),
+            (f"{prefix}_gripper_base", 0.65 * p_wr + 0.35 * p_tcp, 0.040),
+            # Physical OmniPicker finger linkage & pad half-thickness (open jaw gap is centered at p_tcp)
+            (f"{prefix}_gripper_mid", 0.30 * p_wr + 0.70 * p_tcp, 0.026),
+            (f"{prefix}_gripper_tip", p_tcp, 0.016),
         ]
 
     def check_pose(
@@ -390,17 +450,83 @@ class ArmCollisionChecker:
         q14: np.ndarray,
         obs: ObstacleMap | None,
         margin_m: float = 0.025,
+        contact_allowance: GraspContactAllowance | None = None,
+        arm_to_arm_margin_m: float = 0.030,
     ) -> tuple[bool, float, str, list[float] | None]:
-        if obs is None or obs.voxels.shape[0] == 0:
-            return True, 1.0, "none", None
-        vox = obs.voxels
         spheres = self.arm_spheres(arm, q14)
         min_clear = 999.0
         worst_link = "none"
         worst_pt: list[float] | None = None
 
+        # 1) ALWAYS enforce bimanual arm-to-arm self-collision guard (essential when the free arm
+        #    moves into an active third-person observer pose alongside the grasping arm).
+        other_arm = "right" if arm == "left" else "left"
+        other_spheres = self.arm_spheres(other_arm, q14)
+        eff_arm_margin = max(float(arm_to_arm_margin_m), min(float(margin_m), 0.035))
         for name, center, rad in spheres:
-            diffs = vox - center
+            for oname, ocenter, orad in other_spheres:
+                dist = float(np.linalg.norm(center - ocenter))
+                clr = dist - (rad + orad + eff_arm_margin)
+                if clr < min_clear:
+                    min_clear = clr
+                    worst_link = f"{name}<-arm2arm->{oname}"
+                    worst_pt = [round(float(v), 4) for v in ocenter]
+
+        if obs is None or obs.voxels.shape[0] == 0:
+            return (min_clear >= 0.0), float(min_clear), worst_link, worst_pt
+        vox = obs.voxels
+
+        # Precompute target-contact voxel exclusion mask ONLY for open fingertip links under ACM
+        outside_contact_vox: np.ndarray | None = None
+        if contact_allowance is not None:
+            tp = np.asarray(contact_allowance.target_point, dtype=np.float64).reshape(3)
+            ap_r = float(contact_allowance.aperture_radius_m)
+            if contact_allowance.object_half_extents is not None and len(contact_allowance.object_half_extents) == 3:
+                hx = float(np.clip(contact_allowance.object_half_extents[0], 0.015, 0.12)) + 0.025
+                hy = float(np.clip(contact_allowance.object_half_extents[1], 0.015, 0.12)) + 0.025
+                hz = float(np.clip(contact_allowance.object_half_extents[2], 0.015, 0.14))
+                in_box = (
+                    (np.abs(vox[:, 0] - tp[0]) <= hx)
+                    & (np.abs(vox[:, 1] - tp[1]) <= hy)
+                    & (vox[:, 2] >= tp[2] - hz - 0.012)
+                    & (vox[:, 2] <= tp[2] + hz + 0.045)
+                )
+                d_tgt_3d = np.linalg.norm(vox - tp, axis=1)
+                in_envelope = in_box | (d_tgt_3d <= min(ap_r, max(hx, hy)))
+            else:
+                d_tgt_3d = np.linalg.norm(vox - tp, axis=1)
+                d_tgt_xy = np.hypot(vox[:, 0] - tp[0], vox[:, 1] - tp[1])
+                in_envelope = (d_tgt_3d <= ap_r) | (
+                    (d_tgt_xy <= ap_r) & (vox[:, 2] >= tp[2] - 0.06) & (vox[:, 2] <= tp[2] + 0.14)
+                )
+            outside_contact_vox = vox[~in_envelope]
+
+        for name, center, rad in spheres:
+            is_tip = name.endswith("_gripper_tip")
+            is_mid = name.endswith("_gripper_mid")
+
+            # Arm body links (upper_arm .. gripper_base) ALWAYS check against 100% of raw voxels!
+            if contact_allowance is not None and (is_tip or (is_mid and contact_allowance.allow_mid_contact)):
+                active_vox = outside_contact_vox
+                # Enforce object-agnostic supporting-surface floor guard so fingers never plunge into table/box
+                if contact_allowance.z_surface_floor is not None:
+                    z_floor = float(contact_allowance.z_surface_floor)
+                    if is_tip:
+                        floor_limit = z_floor - float(contact_allowance.floor_penetration_tol_m)
+                    else:
+                        # Finger base/mid linkage stays above supporting surface
+                        floor_limit = z_floor + 0.008
+                    floor_clr = float(center[2]) - floor_limit
+                    if floor_clr < min_clear:
+                        min_clear = floor_clr
+                        worst_link = name
+                        worst_pt = [round(float(center[0]), 4), round(float(center[1]), 4), round(z_floor, 4)]
+            else:
+                active_vox = vox
+
+            if active_vox is None or active_vox.shape[0] == 0:
+                continue
+            diffs = active_vox - center
             d2 = np.einsum("ij,ij->i", diffs, diffs)
             idx = int(np.argmin(d2))
             dist = float(np.sqrt(d2[idx]))
@@ -408,7 +534,7 @@ class ArmCollisionChecker:
             if clearance < min_clear:
                 min_clear = clearance
                 worst_link = name
-                worst_pt = [round(float(v), 4) for v in vox[idx]]
+                worst_pt = [round(float(v), 4) for v in active_vox[idx]]
 
         return (min_clear >= 0.0), float(min_clear), worst_link, worst_pt
 
@@ -419,8 +545,10 @@ class ArmCollisionChecker:
         obs: ObstacleMap | None,
         margin_m: float = 0.025,
         stride: int = 2,
+        contact_allowance: GraspContactAllowance | None = None,
     ) -> dict:
-        if obs is None or obs.voxels.shape[0] == 0:
+        n = len(frames)
+        if n == 0:
             return {
                 "collision_free": True,
                 "min_clearance_m": 1.0,
@@ -430,9 +558,8 @@ class ArmCollisionChecker:
                 "checked_frames": 0,
                 "obstacle_map": obs.summary() if obs else None,
             }
-        n = len(frames)
         indices = list(range(0, n, max(1, stride)))
-        if n > 0 and (n - 1) not in indices:
+        if (n - 1) not in indices:
             indices.append(n - 1)
 
         min_clear = 999.0
@@ -442,7 +569,9 @@ class ArmCollisionChecker:
 
         for fi in indices:
             q14 = np.asarray(frames[fi]["arm_pos"], dtype=np.float64)
-            _, clr, link, pt = self.check_pose(arm, q14, obs, margin_m=margin_m)
+            _, clr, link, pt = self.check_pose(
+                arm, q14, obs, margin_m=margin_m, contact_allowance=contact_allowance
+            )
             if clr < min_clear:
                 min_clear = clr
                 worst_frame = fi
@@ -456,5 +585,5 @@ class ArmCollisionChecker:
             "worst_link": worst_link,
             "worst_obstacle_pt": worst_pt,
             "checked_frames": len(indices),
-            "obstacle_map": obs.summary(),
+            "obstacle_map": obs.summary() if obs else None,
         }

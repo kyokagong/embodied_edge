@@ -5,7 +5,10 @@ use crate::memory::store::ContextMemoryStore;
 use crate::runtime::events::{now_unix_ms, JudgeDecision, PerceptionEvent, Priority, UiEvent};
 use crate::runtime::queues::DualQueueBus;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::sync::{broadcast, RwLock};
 
 pub struct TaskJudger {
@@ -15,6 +18,7 @@ pub struct TaskJudger {
     config: Arc<RwLock<AgentConfig>>,
     audit: Arc<AuditRecorder>,
     ui_tx: broadcast::Sender<UiEvent>,
+    active_duplex: Arc<AtomicBool>,
 }
 
 impl TaskJudger {
@@ -26,6 +30,26 @@ impl TaskJudger {
         audit: Arc<AuditRecorder>,
         ui_tx: broadcast::Sender<UiEvent>,
     ) -> Self {
+        Self::with_duplex_flag(
+            bus,
+            memory,
+            executor,
+            config,
+            audit,
+            ui_tx,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn with_duplex_flag(
+        bus: Arc<DualQueueBus>,
+        memory: Arc<ContextMemoryStore>,
+        executor: Arc<ActionExecutor>,
+        config: Arc<RwLock<AgentConfig>>,
+        audit: Arc<AuditRecorder>,
+        ui_tx: broadcast::Sender<UiEvent>,
+        active_duplex: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             bus,
             memory,
@@ -33,7 +57,62 @@ impl TaskJudger {
             config,
             audit,
             ui_tx,
+            active_duplex,
         }
+    }
+
+    pub fn is_duplex_session_active(&self) -> bool {
+        self.active_duplex.load(Ordering::SeqCst)
+    }
+
+    pub async fn submit_steer(
+        &self,
+        text: &str,
+        preempt: bool,
+        reasoning_effort: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("empty_steer_text".into());
+        }
+        // Still enforce L0 stop keywords even on explicit steer endpoint!
+        let text_lower = trimmed.to_lowercase();
+        let keywords = self.config.read().await.safety_keywords.clone();
+        if keywords
+            .iter()
+            .any(|k| !k.trim().is_empty() && text_lower.contains(&k.to_lowercase()))
+        {
+            self.manual_interrupt(&format!("l0_stop_keyword:{trimmed}"))
+                .await;
+            return Ok(None);
+        }
+        if !self.is_duplex_session_active() {
+            return Err("no_active_duplex_session".into());
+        }
+        let tid = self.memory.active_task_id().await;
+        self.bus
+            .push_message(
+                Priority::P2ActiveMessage,
+                "steer",
+                json!({
+                    "text": trimmed,
+                    "preempt": preempt,
+                    "reasoning_effort": reasoning_effort,
+                }),
+                tid.clone(),
+            )
+            .await;
+        self.emit(
+            "judger_decision",
+            json!({
+                "source": "console.steer",
+                "text": trimmed,
+                "decision": "enqueue_message",
+                "label": "实时双工纠偏 (task.steer)",
+                "task_id": tid,
+            }),
+        );
+        Ok(tid)
     }
 
     fn emit(&self, event: &str, data: Value) {
@@ -130,6 +209,44 @@ impl TaskJudger {
                 json!({ "event_id": ev.event_id, "text": text }),
             );
             return (JudgeDecision::EnqueueMessage, None);
+        }
+
+        // In active Video-Duplex mode, route any non-stop user text directly as real-time task.steer
+        // so the 4x4090 gateway can preempt in-flight inference (~20ms) and replan immediately.
+        if self.is_duplex_session_active() {
+            let tid = view
+                .active_task
+                .as_ref()
+                .and_then(|t| t["task_id"].as_str().map(str::to_string));
+            let mut steer_payload = ev.payload.clone();
+            if let Some(obj) = steer_payload.as_object_mut() {
+                obj.entry("preempt").or_insert(json!(true));
+            }
+            self.bus
+                .push_message(
+                    Priority::P2ActiveMessage,
+                    "steer",
+                    steer_payload,
+                    tid.clone(),
+                )
+                .await;
+            self.emit(
+                "judger_decision",
+                json!({
+                    "event_id": ev.event_id,
+                    "source": ev.source,
+                    "text": text,
+                    "decision": "enqueue_message",
+                    "label": "实时双工纠偏 (task.steer)",
+                    "task_id": tid,
+                }),
+            );
+            self.audit.record(
+                "judger_route_steer",
+                tid.as_deref(),
+                json!({ "event_id": ev.event_id, "text": text }),
+            );
+            return (JudgeDecision::EnqueueMessage, tid);
         }
 
         let is_supplement = text_lower.starts_with("改为")

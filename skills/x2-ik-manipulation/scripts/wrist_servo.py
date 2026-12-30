@@ -193,7 +193,7 @@ def estimate_wrist_alignment(
     T_bw = kin.fk(base_frame, wrist_frame, q_map)
     T_wc = make_transform(
         arm_cal.get("translation_m", [0.045, 0.0, -0.055]),
-        arm_cal.get("rpy_rad", [0.0, 0.0, -math.pi / 2.0]),
+        arm_cal.get("rpy_rad", [math.pi, 0.0, -math.pi / 2.0]),
     )
     R_bc = (T_bw @ T_wc)[:3, :3]
     delta_base = R_bc @ d_cam

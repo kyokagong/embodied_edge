@@ -118,6 +118,107 @@ def estimate_vertical_epipolar_shift(rect_L_gray: np.ndarray, rect_R_gray: np.nd
     return int(best_dv)
 
 
+def estimate_local_vertical_epipolar_shift(
+    rect_L_gray: np.ndarray,
+    rect_R_gray: np.ndarray,
+    center_uv: tuple[float, float] | None = None,
+    max_dv: int = 4,
+) -> tuple[float, float, int]:
+    """Estimate sub-pixel vertical epipolar residual (pixels) near target ROI, plus global integer dv.
+
+    Returns `(dv_applied_subpx, peak_corr, dv_global_int)`.
+    Positive dv means `rect_R` sits lower than `rect_L` so `rect_R` must be shifted upward by `-dv`.
+    """
+    dv_global = estimate_vertical_epipolar_shift(rect_L_gray, rect_R_gray, max_dv=max_dv)
+    h, w = rect_L_gray.shape[:2]
+    if center_uv is not None:
+        cu, cv_p = float(center_uv[0]), float(center_uv[1])
+        half_h = max(32, int(round(h * 0.34)))
+        half_w = max(48, int(round(w * 0.36)))
+        y1 = max(4, int(round(cv_p)) - half_h)
+        y2 = min(h - 4, int(round(cv_p)) + half_h)
+        x1 = max(4, int(round(cu)) - half_w)
+        x2 = min(w - 4, int(round(cu)) + half_w)
+    else:
+        y1, y2 = int(h * 0.18), int(h * 0.82)
+        x1, x2 = int(w * 0.18), int(w * 0.82)
+
+    if (y2 - y1) < 28 or (x2 - x1) < 28:
+        return float(dv_global), 0.0, int(dv_global)
+
+    prof_L = rect_L_gray[y1:y2, x1:x2].astype(np.float32).mean(axis=1)
+    prof_R = rect_R_gray[y1:y2, x1:x2].astype(np.float32).mean(axis=1)
+    dL = np.diff(prof_L)
+    dR = np.diff(prof_R)
+    n = dL.size
+    if n < 20:
+        return float(dv_global), 0.0, int(dv_global)
+
+    dvs = list(range(-max_dv, max_dv + 1))
+    scores: list[float] = []
+    for dv in dvs:
+        if dv >= 0:
+            a = dL[: n - dv]
+            b = dR[dv:]
+        else:
+            a = dL[-dv:]
+            b = dR[: n + dv]
+        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+        scores.append(float(np.dot(a, b)) / denom if denom >= 1e-6 else -1.0)
+
+    best_idx = int(np.argmax(scores))
+    best_dv = dvs[best_idx]
+    best_sc = float(scores[best_idx])
+    if best_sc < 0.30:
+        return float(dv_global), round(best_sc, 4), int(dv_global)
+
+    sub_dv = float(best_dv)
+    if 0 < best_idx < len(scores) - 1:
+        s_m = scores[best_idx - 1]
+        s_0 = scores[best_idx]
+        s_p = scores[best_idx + 1]
+        denom_p = s_m - 2.0 * s_0 + s_p
+        if denom_p < -1e-6:
+            offset = float(np.clip(0.5 * (s_m - s_p) / denom_p, -0.5, 0.5))
+            sub_dv = float(best_dv) + offset
+    return float(np.clip(sub_dv, -float(max_dv), float(max_dv))), round(best_sc, 4), int(dv_global)
+
+
+def compute_virtual_pitch_rotation(
+    target_dir_rect: np.ndarray | None,
+    max_pitch_rad: float = 0.95,
+    deadband_deg: float = 4.0,
+) -> tuple[np.ndarray, float]:
+    """Compute a common rotation `R_x(theta)` around the rectified stereo baseline axis (+X).
+
+    Because `R_x(theta) @ [B, 0, 0]^T == [B, 0, 0]^T`, rotating BOTH left and right rectified
+    cameras by `R_x(theta)` preserves exact horizontal epipolar geometry (`v_L' == v_R'`,
+    `u_L' - u_R' == fx_v * B / Z'`) while aiming the virtual optical axis directly at low
+    tabletop (-45 deg) or upper-shelf (+30 deg) targets with zero oblique stretching and
+    `cy_v = H / 2` centered for Fast-FoundationStereo.
+    """
+    if target_dir_rect is None:
+        return np.eye(3, dtype=np.float64), 0.0
+    d = np.asarray(target_dir_rect, dtype=np.float64).reshape(3)
+    if d[2] <= 0.15:
+        return np.eye(3, dtype=np.float64), 0.0
+    theta = float(math.atan2(float(d[1]), float(d[2])))
+    if abs(theta) < math.radians(deadband_deg):
+        return np.eye(3, dtype=np.float64), 0.0
+    theta = float(np.clip(theta, -max_pitch_rad, max_pitch_rad))
+    c = math.cos(theta)
+    s = math.sin(theta)
+    R_x = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, c, -s],
+            [0.0, s, c],
+        ],
+        dtype=np.float64,
+    )
+    return R_x, theta
+
+
 def build_virtual_pinhole_matrix(
     out_w: int = 736,
     out_h: int = 480,
@@ -129,9 +230,9 @@ def build_virtual_pinhole_matrix(
     Using identical (fx_v, fy_v, cx_v, cy_v) for both rectified left and right cameras preserves
     exact horizontal epipolar geometry (v_L == v_R, disp = fx_v * B / Z) while dynamically
     shifting the window center (cx_v, cy_v) so eye-level, high-shelf, or low-table targets sit
-    comfortably inside the undistorted 736x480 pinhole crop.
+    comfortably inside the undistorted pinhole crop.
     """
-    fx_v = float(out_w) / (2.0 * math.tan(math.radians(max(45.0, min(115.0, fov_h_deg)) / 2.0)))
+    fx_v = float(out_w) / (2.0 * math.tan(math.radians(max(42.0, min(115.0, fov_h_deg)) / 2.0)))
     fy_v = fx_v
     cx_v = 0.5 * float(out_w)
     cy_v = 0.5 * float(out_h)
@@ -146,8 +247,8 @@ def build_virtual_pinhole_matrix(
             # u = fx_v * nx + cx_v == 0.5 * out_w => cx_v = 0.5 * out_w - fx_v * nx
             dx_shift = float(np.clip(-fx_v * nx, -0.35 * out_w, 0.35 * out_w))
             dy_shift = float(np.clip(-fy_v * ny, -0.48 * out_h, 0.48 * out_h))
-            # Only shift when target is noticeably off-center (>12% of half-frame) to keep standard framing stable
-            if abs(fx_v * nx) > 0.12 * (0.5 * out_w):
+            # Only shift when target is noticeably off-center (>10% of half-frame) to keep standard framing stable
+            if abs(fx_v * nx) > 0.10 * (0.5 * out_w):
                 cx_v = 0.5 * float(out_w) + dx_shift
             if abs(fy_v * ny) > 0.12 * (0.5 * out_h):
                 cy_v = 0.5 * float(out_h) + dy_shift
@@ -168,19 +269,34 @@ def prepare_virtual_pinhole_stereo(
     info_sr: dict,
     out_w: int = 736,
     out_h: int = 480,
-    fov_h_deg: float = 88.0,
+    fov_h_deg: float = 56.0,
     target_dir_rect: np.ndarray | None = None,
+    virtual_pitch_rotate: bool = True,
 ) -> dict:
-    """Rectify raw Kannala-Brandt fisheye stereo pair onto a distortion-free central virtual pinhole grid."""
+    """Rectify raw Kannala-Brandt fisheye stereo pair onto a distortion-free target-aimed virtual pinhole grid."""
     import cv2
 
     K_L = np.asarray(info_sl["k"], dtype=np.float64).reshape(3, 3)
     D_L = np.asarray(info_sl["d"][:4], dtype=np.float64).reshape(4, 1)
-    R_L = np.asarray(info_sl["r"], dtype=np.float64).reshape(3, 3) if len(info_sl.get("r") or []) == 9 else np.eye(3)
+    R_L_factory = np.asarray(info_sl["r"], dtype=np.float64).reshape(3, 3) if len(info_sl.get("r") or []) == 9 else np.eye(3)
 
     K_R = np.asarray(info_sr["k"], dtype=np.float64).reshape(3, 3)
     D_R = np.asarray(info_sr["d"][:4], dtype=np.float64).reshape(4, 1)
-    R_R = np.asarray(info_sr["r"], dtype=np.float64).reshape(3, 3) if len(info_sr.get("r") or []) == 9 else np.eye(3)
+    R_R_factory = np.asarray(info_sr["r"], dtype=np.float64).reshape(3, 3) if len(info_sr.get("r") or []) == 9 else np.eye(3)
+
+    # Rotate BOTH rectified frames around stereo baseline (+X) so low tabletops (-45 deg) and upper shelves
+    # sit dead-center at cy=H/2 with zero oblique stretch and strictly preserved horizontal epipolar lines!
+    if virtual_pitch_rotate and target_dir_rect is not None:
+        R_pitch, virtual_pitch_rad = compute_virtual_pitch_rotation(target_dir_rect)
+        R_L = R_pitch @ R_L_factory
+        R_R = R_pitch @ R_R_factory
+        d_for_P = R_pitch @ np.asarray(target_dir_rect, dtype=np.float64).reshape(3)
+    else:
+        R_pitch = np.eye(3, dtype=np.float64)
+        virtual_pitch_rad = 0.0
+        R_L = R_L_factory
+        R_R = R_R_factory
+        d_for_P = target_dir_rect
 
     # Scale K if delivered JPEG frame resolution differs from CameraInfo nominal resolution
     raw_h, raw_w = img_sl.shape[:2]
@@ -200,7 +316,7 @@ def prepare_virtual_pinhole_stereo(
         out_w=out_w,
         out_h=out_h,
         fov_h_deg=fov_h_deg,
-        target_dir_rect=target_dir_rect,
+        target_dir_rect=d_for_P,
     )
 
     map1_L, map2_L = cv2.fisheye.initUndistortRectifyMap(
@@ -215,9 +331,21 @@ def prepare_virtual_pinhole_stereo(
     rect_L = cv2.cvtColor(rect_L_bgr, cv2.COLOR_BGR2GRAY)
     rect_R_raw = cv2.cvtColor(rect_R_bgr_raw, cv2.COLOR_BGR2GRAY)
 
-    dv_global = estimate_vertical_epipolar_shift(rect_L, rect_R_raw, max_dv=4)
-    if dv_global != 0:
-        M_shift = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, float(-dv_global)]], dtype=np.float32)
+    # Project target center into virtual pinhole to localize sub-pixel vertical epipolar estimation
+    center_uv = (0.5 * out_w, 0.5 * out_h)
+    if d_for_P is not None:
+        dp = np.asarray(d_for_P, dtype=np.float64).reshape(3)
+        if dp[2] > 0.15:
+            center_uv = (
+                float(P_virt[0, 0] * (dp[0] / dp[2]) + P_virt[0, 2]),
+                float(P_virt[1, 1] * (dp[1] / dp[2]) + P_virt[1, 2]),
+            )
+
+    dv_local_subpx, dv_local_corr, dv_global = estimate_local_vertical_epipolar_shift(
+        rect_L, rect_R_raw, center_uv=center_uv, max_dv=4
+    )
+    if abs(dv_local_subpx) > 0.05:
+        M_shift = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, float(-dv_local_subpx)]], dtype=np.float32)
         rect_R_bgr = cv2.warpAffine(
             rect_R_bgr_raw, M_shift, (out_w, out_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
         )
@@ -247,9 +375,15 @@ def prepare_virtual_pinhole_stereo(
         "grad_L": grad_L,
         "grad_R": grad_R,
         "dv_global_px": int(dv_global),
+        "dv_local_subpx": round(float(dv_local_subpx), 3),
+        "dv_local_corr": round(float(dv_local_corr), 3),
+        "virtual_pitch_rad": round(float(virtual_pitch_rad), 5),
+        "virtual_pitch_deg": round(float(math.degrees(virtual_pitch_rad)), 2),
         "w_r": int(out_w),
         "h_r": int(out_h),
         "R_L": R_L,
+        "R_L_factory": R_L_factory,
+        "R_pitch": R_pitch,
         "K_L": K_L,
         "D_L": D_L,
         "P_L": P_virt,

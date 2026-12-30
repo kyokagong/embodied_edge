@@ -228,8 +228,65 @@ impl ContextMemoryStore {
         *self.active_task.write().await = None;
     }
 
+    /// Close any unanswered `assistant_tool_calls` in `session_turns` by appending synthetic
+    /// `action_result` events so multi-turn LLM providers (OpenAI Responses / Chat Completions /
+    /// Bedrock / Gemini) never reject the next turn with HTTP 400.
+    pub async fn close_dangling_tool_calls(&self, status: &str, reason: &str) -> usize {
+        let dangling: Vec<(String, String)> = {
+            let turns = self.session_turns.read().await;
+            let mut answered = std::collections::HashSet::<String>::new();
+            for t in turns.iter() {
+                if t["kind"].as_str() == Some("action_result") {
+                    if let Some(cid) = t["payload"]["call_id"].as_str().filter(|s| !s.is_empty()) {
+                        answered.insert(cid.to_string());
+                    }
+                }
+            }
+            let mut missing = Vec::new();
+            for t in turns.iter() {
+                if t["kind"].as_str() == Some("assistant_tool_calls") {
+                    if let Some(tcs) = t["payload"]["tool_calls"].as_array() {
+                        for tc in tcs {
+                            if let Some(cid) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                                if !answered.contains(cid) {
+                                    let name = tc["name"].as_str().unwrap_or("tool").to_string();
+                                    missing.push((cid.to_string(), name));
+                                    answered.insert(cid.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            missing
+        };
+        let count = dangling.len();
+        for (cid, tool_name) in dangling {
+            self.append_session_event(
+                "action_result",
+                json!({
+                    "call_id": cid,
+                    "tool": tool_name,
+                    "status": status,
+                    "result": {
+                        "ok": false,
+                        "interrupted": status == "interrupted",
+                        "reason": reason,
+                    },
+                }),
+            )
+            .await;
+        }
+        count
+    }
+
     pub async fn record_interrupt(&self, payload: Value) {
         *self.active_task.write().await = None;
+        let reason = payload["reason"]
+            .as_str()
+            .unwrap_or("interrupted")
+            .to_string();
+        let _ = self.close_dangling_tool_calls("interrupted", &reason).await;
         self.append_session_event("interrupt", payload).await;
     }
 
@@ -400,7 +457,30 @@ impl ContextMemoryStore {
         if turns.len() <= 8 {
             return false;
         }
-        let split = turns.len() - 6;
+        let mut split = turns.len() - 6;
+        // Avoid slicing right between an assistant_tool_calls in turns[..split] and its
+        // immediately following action_result(s) at turns[split..], without blocking compaction
+        // when turns contain standalone action_result events with no preceding tool_calls.
+        if turns[split]["kind"].as_str() == Some("action_result") {
+            let mut probe = split;
+            while probe > 0 && turns[probe - 1]["kind"].as_str() == Some("action_result") {
+                probe -= 1;
+            }
+            if probe > 0 && turns[probe - 1]["kind"].as_str() == Some("assistant_tool_calls") {
+                let mut fwd = split;
+                while fwd < turns.len() && turns[fwd]["kind"].as_str() == Some("action_result") {
+                    fwd += 1;
+                }
+                if fwd < turns.len() {
+                    split = fwd;
+                } else if probe > 1 {
+                    split = probe - 1;
+                }
+            }
+        }
+        if split == 0 || split >= turns.len() {
+            return false;
+        }
         let old: Vec<Value> = turns.drain(..split).collect();
         let compact_line = crate::memory::compactor::summarize_turns(&old);
         let mut summary = self.session_summary.write().await;

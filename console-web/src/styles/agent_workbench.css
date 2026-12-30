@@ -649,6 +649,64 @@
   font-size: 11px;
   color: #88a8c2;
 }
+
+/* Video-Duplex Mode Switcher & Telemetry Strip */
+.agent-route-switcher {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #264564;
+  border-radius: 8px;
+  background: #0a1522;
+  padding: 2px;
+  gap: 2px;
+}
+.agent-route-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: #8eb0cb;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.agent-route-btn.is-active {
+  background: linear-gradient(135deg, #1b6ea8, #199488);
+  color: #f4fbff;
+  font-weight: 600;
+}
+.agent-duplex-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 9px;
+  background: rgba(11, 27, 43, 0.78);
+}
+.agent-duplex-subgrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 8px;
+  background: rgba(10, 24, 38, 0.55);
+}
+.agent-duplex-policy-box {
+  padding: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 9px;
+  background: rgba(10, 24, 38, 0.55);
+}
+.agent-duplex-policy-box h4 {
+  margin: 0 0 10px 0;
+  font-size: 13px;
+  color: #7ee8fa;
+}
+}
 .agent-log-detail pre {
   margin: 4px 0 0;
   padding: 6px 8px;

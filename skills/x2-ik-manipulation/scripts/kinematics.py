@@ -217,11 +217,13 @@ def build_x2_kinematics(cfg: dict) -> UrdfKinematics:
     from common import load_calibration_yaml
 
     kin = cfg["kinematics"]
-    left_tcp = list(kin.get("left_tcp_offset_m", [0.0, 0.0, -0.14]))
-    right_tcp = list(kin.get("right_tcp_offset_m", [0.0, 0.0, -0.14]))
+    left_tcp = list(kin.get("left_tcp_offset_m", [0.0, 0.0, -0.18]))
+    right_tcp = list(kin.get("right_tcp_offset_m", [0.0, 0.0, -0.18]))
     cal_data, _ = load_calibration_yaml("head_cameras_extrinsics.yaml")
-    # Apply user-measured TCP offsets whenever persisted (even before full 6-DOF camera calibration)
-    tcp_cal = cal_data.get("tcp_offsets_m") or {}
+    # Apply persisted TCP offsets ONLY when explicitly calibrated or saved by the user
+    # (prevents uncalibrated repo templates from silently overriding ik_config.yaml's measured -0.18m TCP).
+    has_user_tcp = bool(cal_data.get("physical_params_saved") or cal_data.get("calibrated"))
+    tcp_cal = (cal_data.get("tcp_offsets_m") or {}) if has_user_tcp else {}
     if isinstance(tcp_cal.get("left"), list) and len(tcp_cal["left"]) == 3:
         left_tcp = [float(v) for v in tcp_cal["left"]]
     if isinstance(tcp_cal.get("right"), list) and len(tcp_cal["right"]) == 3:

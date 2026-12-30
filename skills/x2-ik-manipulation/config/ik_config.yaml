@@ -55,20 +55,22 @@ collision_avoidance:
   voxel_size_m: 0.025
   safety_margin_m: 0.025          # 2.5cm preferred planning clearance between arm link capsules and obstacles
   hard_collision_margin_m: 0.005  # 5mm true physical guard (5~25mm clearance executes cautiously at reduced speed)
-  target_exclusion_radius_m: 0.065 # carve out only the target bottle cylinder above box surface
-  surface_keep_offset_m: 0.020    # keep box/table surface strictly as obstacle
+  # Robot-centric ACM contact envelope (OmniPicker open-finger aperture; never object-specific)
+  gripper_contact_aperture_m: 0.095
+  floor_penetration_tol_m: 0.015  # supporting-surface floor guard tolerance for open fingertips
   clearance_lift_above_surface_m: 0.11
   use_lidar_3d: true
   fail_closed_on_collision: true
 
 gravity_compensation:
   enabled: true
-  tol_m: 0.008                    # trigger closed-loop trim if actual FK(q_fb) sag > 8 mm
-  gain: 0.85                      # integral feed-forward gain canceling steady-state PD sag
-  max_iters: 2
-  max_joint_offset_rad: 0.18      # hard per-joint clamp around nominal IK solution
-  settle_wait_s: 0.25
-  trim_duration_s: 0.55
+  tol_m: 0.006                    # trigger closed-loop trim if actual FK(q_fb) sag > 6 mm
+  gain: 0.90                      # integral feed-forward gain canceling steady-state PD sag
+  continuous_ff_damping: 0.90
+  max_iters: 3
+  max_joint_offset_rad: 0.22      # hard per-joint clamp around nominal IK solution (prevents 0.13rad saturation at full reach)
+  settle_wait_s: 0.22
+  trim_duration_s: 0.50
 
 wrist_servo:
   enabled: true
@@ -78,13 +80,15 @@ wrist_servo:
   min_apply_m: 0.006
   standoff_m: 0.11
 
-# Plan A: Central Virtual-Pinhole Rectification + NVIDIA C-Fast-FoundationStereo TensorRT FP16
+# Plan A: Baseline-Axis Pitch-Rotated Virtual-Pinhole Rectification + NVIDIA C-Fast-FoundationStereo TRT FP16
 neural_stereo:
   enabled: true
   virtual_pinhole: true
+  virtual_pitch_rotate: true
   input_width: 480
   input_height: 320
-  fov_h_deg: 88.0
+  # Narrower 56 deg FoV doubles effective focal length (~451px vs 248px at 88 deg), halving Z error per px
+  fov_h_deg: 56.0
   engine_path: "/home/agi/embodied_edge/models/stereo/fast_foundationstereo_320x480_fp16.engine"
 
 # Plan B: Multi-Frame Vertical Chest E1R 3D LiDAR Cone Clustering + Shelf Plane RANSAC Fusion
@@ -95,3 +99,15 @@ lidar_fusion:
   chest_lidar_in_torso_m: [0.102633, 0.0, 0.181587]
   plane_inlier_thresh_m: 0.015
   plane_min_inliers: 14
+
+# Plan C: Downward 43-deg Head RGB-D Active Depth Tri-Modal Fusion (automatically active on tabletop/lower-shelf)
+rgbd_fusion:
+  enabled: true
+  use_factory_prior: true
+  max_depth_m: 1.65
+
+# Structured JSONL diagnostic probes for post-task millimeter-level error attribution
+diagnostics:
+  probe_enabled: true
+  locate_probe_file: "x2_locate_probe.jsonl"
+  grasp_probe_file: "x2_grasp_probe.jsonl"

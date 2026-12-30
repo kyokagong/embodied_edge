@@ -73,6 +73,20 @@ class PlanABFusionTests(unittest.TestCase):
         self.assertAlmostEqual(hit["p_contact_base_m"][0], 0.56, delta=0.002)
         self.assertAlmostEqual(hit["p_contact_base_m"][1], -0.05, delta=0.002)
         self.assertAlmostEqual(hit["z_shelf_m"], 0.30, delta=0.002)
+        # Verify exact horizontal-XY upright projection (old 3D dot-product overestimated by +5..7 cm!)
+        expected_t_waist = float(np.linalg.norm(p_waist_true - origin))
+        self.assertAlmostEqual(hit["t_m"], expected_t_waist, delta=0.002)
+        self.assertLess(hit["lateral_err_m"], 0.002)
+
+        # Steep tabletop geometry (camera z=0.60, bottle base z=0.15, waist z=0.25 at x=0.45): must stay < 2mm!
+        plane_low = {"ok": True, "normal": [0.0, 0.0, 1.0], "d": -0.15}
+        p_b_low = np.array([0.45, 0.0, 0.15], dtype=np.float64)
+        p_w_low = np.array([0.45, 0.0, 0.25], dtype=np.float64)
+        d_b_low = (p_b_low - origin) / np.linalg.norm(p_b_low - origin)
+        d_w_low = (p_w_low - origin) / np.linalg.norm(p_w_low - origin)
+        hit_low = lidar_fusion.intersect_bottom_ray_with_plane(origin, d_b_low, origin, d_w_low, plane_low)
+        self.assertTrue(hit_low["ok"])
+        self.assertAlmostEqual(hit_low["t_m"], float(np.linalg.norm(p_w_low - origin)), delta=0.002)
 
         # Upward ray (high shelf above camera) must be cleanly rejected instead of blowing up
         up_dir = np.array([0.95, 0.0, 0.31], dtype=np.float64)
@@ -172,6 +186,149 @@ class PlanABFusionTests(unittest.TestCase):
         self.assertEqual(res["frames_used"], 6)
         self.assertAlmostEqual(float(res["points"][0, 0]), 0.5026, delta=1e-3)
         self.assertAlmostEqual(float(res["points"][0, 2]), 0.3367, delta=1e-3)
+
+    def test_baseline_axis_virtual_pitch_rotation_preserves_epipolar_and_centers_tabletop(self):
+        # Tabletop ray 48 deg downward in factory rectified left frame
+        d_table = np.array([0.04, 1.11, 1.0], dtype=np.float64)
+        R_x, theta = neural_stereo.compute_virtual_pitch_rotation(d_table)
+        self.assertGreater(theta, 0.75)
+        # Baseline vector [B, 0, 0] MUST be strictly invariant under R_x(theta)
+        b_vec = np.array([0.0582, 0.0, 0.0], dtype=np.float64)
+        np.testing.assert_allclose(R_x @ b_vec, b_vec, atol=1e-12)
+        # Rotated target direction has y' ~= 0 so cy stays centered at H/2 with zero stretch
+        d_rot = R_x @ d_table
+        self.assertAlmostEqual(float(d_rot[1]), 0.0, places=6)
+        P_v = neural_stereo.build_virtual_pinhole_matrix(out_w=480, out_h=320, fov_h_deg=56.0, target_dir_rect=d_rot)
+        self.assertAlmostEqual(P_v[1, 2], 160.0, places=3)
+        self.assertGreater(P_v[0, 0], 440.0)  # ~451 px focal length at 56 deg FoV
+
+    def test_subpixel_local_epipolar_shift_estimation(self):
+        h, w = 240, 320
+        y = np.arange(h, dtype=np.float32)[:, None]
+        # Synthetic textured vertical profile shifted by +1.5 px in right image
+        prof_l = 128.0 + 60.0 * np.sin(2.0 * np.pi * y / 28.0) + 25.0 * np.cos(2.0 * np.pi * y / 13.0)
+        prof_r = 128.0 + 60.0 * np.sin(2.0 * np.pi * (y - 1.5) / 28.0) + 25.0 * np.cos(2.0 * np.pi * (y - 1.5) / 13.0)
+        img_l = np.broadcast_to(prof_l, (h, w)).astype(np.uint8)
+        img_r = np.broadcast_to(prof_r, (h, w)).astype(np.uint8)
+        dv_sub, corr, _ = neural_stereo.estimate_local_vertical_epipolar_shift(img_l, img_r, center_uv=(160, 120), max_dv=4)
+        self.assertGreater(corr, 0.90)
+        self.assertAlmostEqual(dv_sub, 1.5, delta=0.25)
+
+    def test_low_photo_neural_stereo_never_overrides_lidar_and_trimodal_consensus_rejects_outlier(self):
+        # 1) Low photometric neural stereo (hallucinated smooth output) MUST let LiDAR anchor even if spread is tiny
+        f_low_photo = lidar_fusion.fuse_stereo_and_lidar_depth(
+            {
+                "ok": True,
+                "t_m": 0.68,
+                "score": 0.82,
+                "photo_consistency": 0.32,
+                "spread_m": 0.008,
+                "neural_stereo": True,
+                "depth_source": "plan_a_fast_foundationstereo_trt",
+            },
+            {"ok": True, "t_m": 0.58, "score": 0.85, "inliers": 12, "spread_m": 0.012},
+        )
+        self.assertTrue(f_low_photo["ok"])
+        self.assertEqual(f_low_photo["depth_source"], "plan_ab_lidar_anchored_foreground")
+        self.assertLess(abs(f_low_photo["t_m"] - 0.58), 0.03)
+
+        # 2) Tri-modal 3-way agreement -> gold-standard tri-modal fusion
+        f_tri = lidar_fusion.fuse_stereo_and_lidar_depth(
+            {"ok": True, "t_m": 0.515, "score": 0.90, "photo_consistency": 0.85, "spread_m": 0.009, "neural_stereo": True},
+            {"ok": True, "t_m": 0.525, "score": 0.85, "inliers": 14, "spread_m": 0.012},
+            rgbd_res={"ok": True, "t_m": 0.520, "score": 0.91, "spread_m": 0.007},
+        )
+        self.assertTrue(f_tri["ok"])
+        self.assertEqual(f_tri["depth_source"], "plan_abc_tri_modal_fused")
+        self.assertAlmostEqual(f_tri["t_m"], 0.520, delta=0.006)
+
+        # 3) Tri-modal 2-of-3 consensus rejects biased stereo outlier when RGB-D + LiDAR agree!
+        f_cons = lidar_fusion.fuse_stereo_and_lidar_depth(
+            {"ok": True, "t_m": 0.640, "score": 0.84, "photo_consistency": 0.45, "spread_m": 0.010, "neural_stereo": True},
+            {"ok": True, "t_m": 0.525, "score": 0.84, "inliers": 12, "spread_m": 0.013},
+            rgbd_res={"ok": True, "t_m": 0.518, "score": 0.90, "spread_m": 0.008},
+        )
+        self.assertTrue(f_cons["ok"])
+        self.assertEqual(f_cons["depth_source"], "plan_abc_consensus_rgbd_lidar")
+        self.assertEqual(f_cons["rejected_outlier"], "stereo")
+        self.assertAlmostEqual(f_cons["t_m"], 0.520, delta=0.008)
+
+    def test_waist_fk_consistency_tcp_guard_and_probe_jsonl(self):
+        import json
+        import os
+        import tempfile
+        from common import READY_PICK_ARM_POSE, append_probe_jsonl, load_yaml_config
+        from ik_solver import X2ArmIKSolver
+        from obstacle_map import ObstacleMap
+
+        cfg = load_yaml_config(str(REPO / "skills/x2-ik-manipulation/config/ik_config.yaml"))
+        q_seed = np.array(READY_PICK_ARM_POSE, dtype=np.float64)
+
+        # Live waist_pitch=0.08 rad shifts TCP by ~36mm in Z compared to zero-waist; IK with waist_q must match < 2mm
+        wq = {"waist_yaw_joint": 0.0, "waist_pitch_joint": 0.08, "waist_roll_joint": 0.0}
+        s0 = X2ArmIKSolver(cfg)
+        sw = X2ArmIKSolver(cfg, waist_q=wq)
+        p0 = s0.fk_tcp("right", q_seed)[:3, 3]
+        pw = sw.fk_tcp("right", q_seed)[:3, 3]
+        self.assertGreater(abs(float(pw[2] - p0[2])), 0.015)
+
+        p_goal = pw + np.array([0.08, 0.0, 0.03])
+        q_sol, pos_err, _ = sw.solve_arm_pose("right", p_goal, None, q_seed)
+        self.assertLess(pos_err, 0.002)
+        np.testing.assert_allclose(sw.fk_tcp("right", q_sol)[:3, 3], p_goal, atol=0.002)
+
+        # Uncalibrated calibration YAML must NOT overwrite ik_config.yaml's measured -0.18m TCP!
+        with tempfile.TemporaryDirectory() as td:
+            old_cal = os.environ.get("EMBODIED_EDGE_CALIBRATION_DIR")
+            old_probe = os.environ.get("EMBODIED_EDGE_PROBE_DIR")
+            os.environ["EMBODIED_EDGE_CALIBRATION_DIR"] = td
+            os.environ["EMBODIED_EDGE_PROBE_DIR"] = td
+            try:
+                (Path(td) / "head_cameras_extrinsics.yaml").write_text(
+                    "calibrated: false\ntcp_offsets_m:\n  left: [0.0, 0.0, -0.14]\n  right: [0.0, 0.0, -0.14]\n",
+                    encoding="utf-8",
+                )
+                s_check = X2ArmIKSolver(cfg)
+                j_tcp = s_check.kin.joints_by_child["right_gripper_tcp"]
+                self.assertAlmostEqual(float(j_tcp.origin_T[2, 3]), -0.18, places=4)
+
+                # Probe writer appends valid JSONL line
+                pf = append_probe_jsonl("x2_locate_probe.jsonl", {"schema": "test", "ok": True, "diff_mm": 12.3})
+                self.assertIsNotNone(pf)
+                lines = Path(pf).read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(lines), 1)
+                rec = json.loads(lines[0])
+                self.assertEqual(rec["schema"], "test")
+                self.assertAlmostEqual(rec["diff_mm"], 12.3)
+            finally:
+                if old_cal is None:
+                    os.environ.pop("EMBODIED_EDGE_CALIBRATION_DIR", None)
+                else:
+                    os.environ["EMBODIED_EDGE_CALIBRATION_DIR"] = old_cal
+                if old_probe is None:
+                    os.environ.pop("EMBODIED_EDGE_PROBE_DIR", None)
+                else:
+                    os.environ["EMBODIED_EDGE_PROBE_DIR"] = old_probe
+
+        # ObstacleMap transforms raw lidar_chest_front frame_id points into base_link (+0.1026 X, +0.3367 Z)
+        xs, ys = np.meshgrid(np.linspace(0.30, 0.55, 16), np.linspace(-0.20, 0.20, 18))
+        raw_lidar_pts = np.stack([xs.ravel(), ys.ravel(), np.full(xs.size, -0.10)], axis=1)
+        pts_mm = (raw_lidar_pts * 1000.0).round().astype(int).ravel().tolist()
+
+        class _LidarOnlyCC:
+            def get_bytes(self, _path):
+                raise RuntimeError("no rgbd")
+
+            def get_json(self, path):
+                if "dense_3d" in path or "obstacles_3d" in path:
+                    return {"stale": False, "frame_id": "lidar_chest_front", "points_mm": pts_mm}
+                raise RuntimeError(path)
+
+        tel_zero = {"joints": [{"name": "waist_pitch_joint", "feedback": 0.0, "stale": False}]}
+        obs_l = ObstacleMap.from_live_sensors(cfg, _LidarOnlyCC(), tel_zero)
+        self.assertGreater(obs_l.voxels.shape[0], 10)
+        # Raw z=-0.10m in lidar_chest_front -> +0.2367m in base_link!
+        self.assertAlmostEqual(float(np.median(obs_l.voxels[:, 2])), 0.2367, delta=0.015)
 
 
 if __name__ == "__main__":

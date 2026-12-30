@@ -22,7 +22,7 @@ pub struct ActionExecutor {
     audit: Arc<AuditRecorder>,
     ui_tx: broadcast::Sender<UiEvent>,
     work_root: PathBuf,
-    active_handles: Mutex<Vec<JoinHandle<()>>>,
+    active_handles: Mutex<Vec<(String, JoinHandle<()>)>>,
 }
 
 impl ActionExecutor {
@@ -58,24 +58,53 @@ impl ActionExecutor {
     }
 
     pub async fn cancel_active_action(&self, reason: &str) -> Result<(), String> {
-        let handles: Vec<JoinHandle<()>> = {
+        self.cancel_active_actions_except(reason, None).await
+    }
+
+    /// Abort active background tool handles, optionally excluding the currently executing `call_id`
+    /// (CRITICAL for the `robot_stop` tool so it does not abort its own Tokio task before emitting
+    /// `tool_call_result` and returning control to `agent_loop`!).
+    async fn cancel_active_actions_except(
+        &self,
+        reason: &str,
+        exclude_call_id: Option<&str>,
+    ) -> Result<(), String> {
+        let handles_to_abort: Vec<JoinHandle<()>> = {
             let mut guard = self.active_handles.lock().await;
-            std::mem::take(&mut *guard)
+            let mut keep = Vec::new();
+            let mut abort_list = Vec::new();
+            for (cid, h) in std::mem::take(&mut *guard) {
+                if exclude_call_id.is_some_and(|ex| ex == cid) {
+                    keep.push((cid, h));
+                } else {
+                    abort_list.push(h);
+                }
+            }
+            *guard = keep;
+            abort_list
         };
-        let aborted = handles.len();
-        for h in handles {
+        let aborted = handles_to_abort.len();
+        for h in handles_to_abort {
             h.abort();
         }
         self.audit.record(
             "action_cancelled",
             None,
-            json!({ "reason": reason, "aborted_tools": aborted }),
+            json!({ "reason": reason, "aborted_tools": aborted, "excluded_call_id": exclude_call_id }),
         );
         Ok(())
     }
 
     pub async fn emergency_stop(&self, reason: &str) -> Result<Value, String> {
-        let _ = self.cancel_active_action(reason).await;
+        self.emergency_stop_inner(reason, None).await
+    }
+
+    async fn emergency_stop_inner(
+        &self,
+        reason: &str,
+        exclude_call_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let _ = self.cancel_active_actions_except(reason, exclude_call_id).await;
         let req_id = format!("agent-stop-{:08x}", rand::random::<u32>());
         let res = self.cc.stop(&req_id, reason).await;
         self.audit.record(
@@ -118,6 +147,7 @@ impl ActionExecutor {
             return;
         }
         let this = Arc::clone(self);
+        let call_id_key = call_id.clone();
         let handle = tokio::spawn(async move {
             if this.bus.current_epoch() != expected_epoch {
                 return;
@@ -192,8 +222,8 @@ impl ActionExecutor {
         });
 
         let mut guard = self.active_handles.lock().await;
-        guard.retain(|h| !h.is_finished());
-        guard.push(handle);
+        guard.retain(|(_, h)| !h.is_finished());
+        guard.push((call_id_key, handle));
     }
 
     async fn ensure_upper_body_mode(&self) -> Result<(), String> {
@@ -291,7 +321,7 @@ impl ActionExecutor {
 
             "robot_stop" => {
                 let reason = args["reason"].as_str().unwrap_or("agent_tool_stop");
-                let res = self.emergency_stop(reason).await?;
+                let res = self.emergency_stop_inner(reason, Some(call_id)).await?;
                 Ok(json!({ "ok": true, "stopped": true, "receipt": res }))
             }
 
@@ -660,6 +690,30 @@ impl ActionExecutor {
                 Ok(out)
             }
 
+            "x2_inspect_camera" => {
+                let camera = args["camera"].as_str().unwrap_or("rgbd_rgb").trim();
+                let grid = args["grid"].as_bool().unwrap_or(true);
+                let profile = match args["profile"].as_str().unwrap_or("roi_hd").trim() {
+                    "default" => "default",
+                    _ => "roi_hd",
+                };
+                let frame = self
+                    .cc
+                    .get_duplex_frame_jpeg(profile, "single", camera, grid, 82)
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "camera": camera,
+                    "profile": profile,
+                    "width": frame.width,
+                    "height": frame.height,
+                    "age_ms": frame.age_ms,
+                    "coord_grid": grid,
+                    "bytes": frame.jpeg.len(),
+                    "note": "已获取单路高清全幅画面（0..1000 坐标对应本相机全画幅），可直接基于该画面读取坐标或继续规划。"
+                }))
+            }
+
             "x2_observe_scene" => {
                 let mut cmd_args = vec![
                     self.script_path("skills/x2-ik-manipulation/scripts/scene_observe.py"),
@@ -699,7 +753,7 @@ impl ActionExecutor {
 
             "x2_ik_locate_target" => {
                 let target = args["target"].as_str().ok_or("target is required")?;
-                let camera = args["camera"].as_str().unwrap_or("stereo_left");
+                let camera = args["camera"].as_str().unwrap_or("rgbd_rgb");
                 let mut cmd_args = vec![
                     self.script_path("skills/x2-ik-manipulation/scripts/vision_locate.py"),
                     "--config".into(),
@@ -781,6 +835,16 @@ impl ActionExecutor {
                     cmd_args.push("--approach".into());
                     cmd_args.push(app.to_string());
                 }
+                if let Some(sz) = args["support_z_m"].as_f64() {
+                    cmd_args.push("--support-z".into());
+                    cmd_args.push(format!("{sz:.4}"));
+                }
+                if let Some(ex) = args["object_extents_m"].as_array().filter(|a| a.len() == 3) {
+                    cmd_args.push("--object-extents".into());
+                    for v in ex {
+                        cmd_args.push(format!("{:.4}", v.as_f64().unwrap_or(0.0)));
+                    }
+                }
                 if let Some(vp) = args["via_points_base"].as_array().filter(|a| !a.is_empty()) {
                     cmd_args.push("--via-points-json".into());
                     cmd_args.push(Value::Array(vp.clone()).to_string());
@@ -855,6 +919,242 @@ impl ActionExecutor {
                 );
                 let out = self.run_python_json(&cmd_args, None).await?;
                 self.emit_manipulation_result(task_id, call_id, &out);
+                Ok(out)
+            }
+
+            "x2_aim_observer_arm" => {
+                let observer_arm = args["observer_arm"]
+                    .as_str()
+                    .filter(|a| *a == "left" || *a == "right")
+                    .ok_or("observer_arm ('left' or 'right') is required")?;
+                let pt = args["look_at_base"]
+                    .as_array()
+                    .filter(|a| a.len() == 3)
+                    .ok_or("look_at_base [x,y,z] is required")?;
+                let preset = args["view_preset"].as_str().unwrap_or("high_side");
+                let standoff = args["standoff_m"].as_f64().unwrap_or(0.24).clamp(0.16, 0.36);
+                let mut cmd_args = vec![
+                    self.script_path("skills/x2-ik-manipulation/scripts/aim_observer.py"),
+                    "--config".into(),
+                    self.script_path("skills/x2-ik-manipulation/config/ik_config.yaml"),
+                    "--control-core-url".into(),
+                    self.cc.base_url().to_string(),
+                    "--observer-arm".into(),
+                    observer_arm.to_string(),
+                    "--view-preset".into(),
+                    preset.to_string(),
+                    "--standoff-m".into(),
+                    format!("{standoff:.3}"),
+                    "--look-at-base".into(),
+                ];
+                for v in pt {
+                    cmd_args.push(v.as_f64().unwrap_or(0.0).to_string());
+                }
+                if let Some(v) = args["max_vel_rad_s"].as_f64() {
+                    cmd_args.push("--max-vel".into());
+                    cmd_args.push(format!("{:.3}", v.clamp(0.1, 0.8)));
+                }
+                let eff_dry = self.effective_dry_run(dry_run).await;
+                if eff_dry {
+                    cmd_args.push("--dry-run".into());
+                }
+                self.emit(
+                    "manipulation_op",
+                    json!({
+                        "task_id": task_id,
+                        "call_id": call_id,
+                        "arm": observer_arm,
+                        "api": "POST /v1/skills/manipulation/sequence",
+                        "stage": "observer_aim",
+                        "semantic_state": if eff_dry { "dry_run_preview" } else { "executing_observer_aim" },
+                    }),
+                );
+                let out = self.run_python_json(&cmd_args, None).await?;
+                self.emit_manipulation_result(task_id, call_id, &out);
+                Ok(out)
+            }
+
+            "x2_wrist_measure_gap" => {
+                let active_arm = args["active_arm"]
+                    .as_str()
+                    .filter(|a| *a == "left" || *a == "right");
+                let observer_arm = args["observer_arm"]
+                    .as_str()
+                    .filter(|a| *a == "left" || *a == "right");
+                let mode = match args["mode"].as_str() {
+                    Some("active_self") => "active_self",
+                    Some("observer_side") => "observer_side",
+                    _ => {
+                        if observer_arm.is_some() && active_arm.is_none() {
+                            "observer_side"
+                        } else if active_arm.is_some() {
+                            "active_self"
+                        } else {
+                            return Err("mode ('active_self'|'observer_side') with active_arm or observer_arm is required".into());
+                        }
+                    }
+                };
+                if mode == "active_self" && active_arm.is_none() && observer_arm.is_none() {
+                    return Err("active_arm ('left' or 'right') is required for mode='active_self'".into());
+                }
+                if mode == "observer_side" && observer_arm.is_none() && active_arm.is_none() {
+                    return Err("observer_arm ('left' or 'right') is required for mode='observer_side'".into());
+                }
+                let tgt = args["target_norm1000"]
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or("target_norm1000 [u,v] is required")?;
+                let mut cmd_args = vec![
+                    self.script_path("skills/x2-ik-manipulation/scripts/wrist_measure.py"),
+                    "--config".into(),
+                    self.script_path("skills/x2-ik-manipulation/config/ik_config.yaml"),
+                    "--control-core-url".into(),
+                    self.cc.base_url().to_string(),
+                    "--mode".into(),
+                    mode.to_string(),
+                    "--target-norm1000".into(),
+                    tgt[0].as_f64().unwrap_or(500.0).to_string(),
+                    tgt[1].as_f64().unwrap_or(500.0).to_string(),
+                ];
+                if let Some(aa) = active_arm {
+                    cmd_args.push("--active-arm".into());
+                    cmd_args.push(aa.to_string());
+                }
+                if let Some(oa) = observer_arm {
+                    cmd_args.push("--observer-arm".into());
+                    cmd_args.push(oa.to_string());
+                }
+                if let Some(tip) = args["fingertip_norm1000"].as_array().filter(|a| a.len() == 2) {
+                    cmd_args.push("--fingertip-norm1000".into());
+                    cmd_args.push(tip[0].as_f64().unwrap_or(500.0).to_string());
+                    cmd_args.push(tip[1].as_f64().unwrap_or(500.0).to_string());
+                }
+                if let Some(atgt) = args["active_target_norm1000"].as_array().filter(|a| a.len() == 2) {
+                    cmd_args.push("--active-target-norm1000".into());
+                    cmd_args.push(atgt[0].as_f64().unwrap_or(500.0).to_string());
+                    cmd_args.push(atgt[1].as_f64().unwrap_or(500.0).to_string());
+                }
+                if let Some(s2c) = args["surface_to_center_m"].as_f64() {
+                    cmd_args.push("--surface-to-center-m".into());
+                    cmd_args.push(format!("{:.4}", s2c.clamp(0.0, 0.06)));
+                }
+                self.run_python_json(&cmd_args, None).await
+            }
+
+            "x2_base_move_relative" => {
+                let dx = args["dx_m"].as_f64().unwrap_or(0.0).clamp(-1.5, 2.0);
+                let dy = args["dy_m"].as_f64().unwrap_or(0.0).clamp(-1.0, 1.0);
+                let dyaw = args["dyaw_deg"].as_f64().unwrap_or(0.0).clamp(-180.0, 180.0);
+                let eff_dry = self.effective_dry_run(dry_run).await;
+                let mut cmd_args = vec![
+                    self.script_path("skills/x2-locomotion/scripts/move_primitive.py"),
+                    "--config".into(),
+                    self.script_path("skills/x2-locomotion/config/locomotion.yaml"),
+                    "--control-core-url".into(),
+                    self.cc.base_url().to_string(),
+                    "--mode".into(),
+                    "move_relative".into(),
+                    "--dx-m".into(),
+                    format!("{dx:.4}"),
+                    "--dy-m".into(),
+                    format!("{dy:.4}"),
+                    "--dyaw-deg".into(),
+                    format!("{dyaw:.2}"),
+                ];
+                if let Some(mc) = args["min_clearance_m"].as_f64() {
+                    cmd_args.push("--min-clearance-m".into());
+                    cmd_args.push(format!("{:.3}", mc.clamp(0.38, 0.80)));
+                }
+                if eff_dry {
+                    cmd_args.push("--dry-run".into());
+                }
+                self.emit(
+                    "locomotion_op",
+                    json!({
+                        "task_id": task_id,
+                        "call_id": call_id,
+                        "api": "POST /v1/skills/locomotion (closed-loop odom)",
+                        "primitive": "move_relative",
+                        "requested": { "dx_m": dx, "dy_m": dy, "dyaw_deg": dyaw },
+                        "status": if eff_dry { "dry_run" } else { "executing" },
+                    }),
+                );
+                let out = self.run_python_json(&cmd_args, None).await?;
+                self.emit(
+                    "locomotion_op",
+                    json!({
+                        "task_id": task_id,
+                        "call_id": call_id,
+                        "generation": out["generation"],
+                        "api": "POST /v1/skills/locomotion (closed-loop odom)",
+                        "primitive": "move_relative",
+                        "requested": { "dx_m": dx, "dy_m": dy, "dyaw_deg": dyaw },
+                        "actual_odom_delta": out["actual_odom_delta"],
+                        "stop_reason": out["stop_reason"],
+                        "elapsed_s": out["elapsed_s"],
+                        "status": if out["ok"].as_bool().unwrap_or(false) { "completed" } else { "error" },
+                    }),
+                );
+                Ok(out)
+            }
+
+            "x2_approach_target" => {
+                let pt = args["target_base"]
+                    .as_array()
+                    .filter(|a| a.len() == 3)
+                    .ok_or("target_base [x,y,z] is required")?;
+                let standoff_x = args["standoff_x_m"].as_f64().unwrap_or(0.46).clamp(0.36, 0.65);
+                let align_y = args["align_y_m"].as_f64().unwrap_or(0.0).clamp(-0.25, 0.25);
+                let eff_dry = self.effective_dry_run(dry_run).await;
+                let mut cmd_args = vec![
+                    self.script_path("skills/x2-locomotion/scripts/move_primitive.py"),
+                    "--config".into(),
+                    self.script_path("skills/x2-locomotion/config/locomotion.yaml"),
+                    "--control-core-url".into(),
+                    self.cc.base_url().to_string(),
+                    "--mode".into(),
+                    "approach_target".into(),
+                    "--target-base".into(),
+                    pt[0].as_f64().unwrap_or(0.8).to_string(),
+                    pt[1].as_f64().unwrap_or(0.0).to_string(),
+                    pt[2].as_f64().unwrap_or(0.25).to_string(),
+                    "--standoff-x-m".into(),
+                    format!("{standoff_x:.3}"),
+                    "--align-y-m".into(),
+                    format!("{align_y:.3}"),
+                ];
+                if let Some(mc) = args["min_clearance_m"].as_f64() {
+                    cmd_args.push("--min-clearance-m".into());
+                    cmd_args.push(format!("{:.3}", mc.clamp(0.38, 0.80)));
+                }
+                if eff_dry {
+                    cmd_args.push("--dry-run".into());
+                }
+                self.emit(
+                    "locomotion_op",
+                    json!({
+                        "task_id": task_id,
+                        "call_id": call_id,
+                        "api": "POST /v1/skills/locomotion (approach_target)",
+                        "primitive": "approach_target",
+                        "requested": { "target_base": pt, "standoff_x_m": standoff_x, "align_y_m": align_y },
+                        "status": if eff_dry { "dry_run" } else { "executing" },
+                    }),
+                );
+                let out = self.run_python_json(&cmd_args, None).await?;
+                self.emit(
+                    "locomotion_op",
+                    json!({
+                        "task_id": task_id,
+                        "call_id": call_id,
+                        "api": "POST /v1/skills/locomotion (approach_target)",
+                        "primitive": "approach_target",
+                        "requested": { "target_base": pt, "standoff_x_m": standoff_x, "align_y_m": align_y },
+                        "actual_odom_delta": out["actual_odom_delta"],
+                        "stop_reason": out["stop_reason"],
+                        "status": if out["ok"].as_bool().unwrap_or(false) { "completed" } else { "error" },
+                    }),
+                );
                 Ok(out)
             }
 
@@ -1148,6 +1448,10 @@ impl ActionExecutor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let audit_path_str = self.audit.log_file_path();
+        if let Some(log_root) = Path::new(&audit_path_str).parent().and_then(|p| p.parent()) {
+            cmd.env("EMBODIED_EDGE_LOG_DIR", log_root);
+        }
         if let Some(envs) = extra_env {
             for (k, v) in envs {
                 cmd.env(k, v);
@@ -1174,5 +1478,49 @@ impl ActionExecutor {
             ));
         }
         serde_json::from_str(&stdout).map_err(|e| format!("invalid_skill_json:{e}:stdout={stdout}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn cancel_active_actions_except_preserves_self_handle() {
+        let bus = Arc::new(DualQueueBus::new());
+        let cc = Arc::new(ControlCoreClient::new("http://127.0.0.1:8772"));
+        let cfg = Arc::new(RwLock::new(AgentConfig::default()));
+        let audit = Arc::new(AuditRecorder::open(&std::env::temp_dir().join("agent-test-audit")));
+        let (ui_tx, _) = broadcast::channel(8);
+        let exec = ActionExecutor::new(bus, cc, cfg, audit, ui_tx, PathBuf::from("."));
+
+        let self_alive = Arc::new(AtomicBool::new(false));
+        let other_aborted = Arc::new(AtomicBool::new(true));
+
+        let self_flag = Arc::clone(&self_alive);
+        let h_self = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            self_flag.store(true, Ordering::SeqCst);
+        });
+        let other_flag = Arc::clone(&other_aborted);
+        let h_other = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            other_flag.store(false, Ordering::SeqCst);
+        });
+
+        {
+            let mut g = exec.active_handles.lock().await;
+            g.push(("call_stop".into(), h_self));
+            g.push(("call_other".into(), h_other));
+        }
+
+        exec.cancel_active_actions_except("test_stop", Some("call_stop"))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(self_alive.load(Ordering::SeqCst), "excluded robot_stop task must not be aborted");
+        assert!(other_aborted.load(Ordering::SeqCst), "sibling task must be aborted");
     }
 }

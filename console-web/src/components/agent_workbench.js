@@ -24,6 +24,11 @@
   let calModalAutoShown = false;
   let pendingChatAfterCal = null;
   let calBusy = false;
+  const hudState = {
+    headLoc: null,
+    wristMeasure: null,
+    anchor: null,
+  };
   const MAX_UI_LOGS = 400;
 
   function setChip(el, text, cls) {
@@ -133,14 +138,83 @@
     if (countEl) countEl.textContent = `${toolSeq} Calls`;
     feed.scrollTop = feed.scrollHeight;
 
-    // Draw 2D localization box overlays on front_center + stereo_left + stereo_right (or fallback rgbd_rgb)
-    if (isResult && data.result && (data.result.overlays || data.result.loc?.overlays || data.result.bbox || data.result.loc?.bbox)) {
-      const loc = data.result.loc || data.result;
-      drawVisionOverlay(loc);
+    // Update 6-camera HUD overlays & TCP-target telemetry from locate / wrist_measure results
+    if (isResult && data.result) {
+      if (data.tool === 'x2_wrist_measure_gap' || data.result.mode === 'active_self' || data.result.mode === 'observer_side') {
+        hudState.wristMeasure = data.result;
+        if (data.result.ok && Array.isArray(data.result.target_base_m)) {
+          hudState.anchor = {
+            ...(hudState.anchor || {}),
+            target_base_m: data.result.target_base_m,
+            active_tcp_base_m: data.result.active_tcp_base_m || hudState.anchor?.active_tcp_base_m,
+            tcp_to_target_delta_m: data.result.recommended_delta_base_m,
+            source: `${data.result.mode || 'wrist'}:${data.result.method || 'd405'}`,
+            arm: data.result.active_arm,
+            observer_arm: data.result.observer_arm,
+            conflict_warning: data.result.conflict_warning || null,
+          };
+        }
+        renderAllHudOverlays();
+        updateTcpTargetDeltaPanel();
+      } else if (data.result.overlays || data.result.loc?.overlays || data.result.bbox || data.result.loc?.bbox) {
+        const loc = data.result.loc || data.result;
+        hudState.headLoc = loc;
+        if (loc.ok !== false && Array.isArray(loc.point_base_m)) {
+          const s3d = loc.object_3d_space && loc.object_3d_space.ok ? loc.object_3d_space : null;
+          hudState.anchor = {
+            ...(hudState.anchor || {}),
+            target_base_m: loc.point_base_m,
+            surface_point_base_m: loc.surface_point_base_m || hudState.anchor?.surface_point_base_m,
+            support_surface_z_m: loc.support_surface_z_m ?? s3d?.support_surface_z_m ?? null,
+            visible_3d_bounds_m: loc.visible_3d_bounds_m || s3d?.visible_3d_bounds_m || null,
+            inferred_3d_box_m: loc.inferred_3d_box_m || s3d?.inferred_3d_box_m || null,
+            grasp_hints: loc.grasp_hints || s3d?.grasp_hints || null,
+            source: loc.depth_source || 'tri_modal',
+            arm: loc.recommended_arm || hudState.anchor?.arm,
+            stereo_ready: loc.stereo_ready,
+            degraded_modalities: loc.degraded_modalities,
+            conflict_warning: loc.conflict_warning || null,
+          };
+        }
+        renderAllHudOverlays();
+        updateTcpTargetDeltaPanel();
+      }
     }
   }
 
-  function drawSingleCameraOverlay(camKey, entry, label, isPrimary) {
+  function fmtSignedCm(m) {
+    if (typeof m !== 'number' || !Number.isFinite(m)) return '—';
+    const cm = m * 100.0;
+    return `${cm >= 0 ? '+' : ''}${cm.toFixed(1)}cm`;
+  }
+
+  function drawHudBanner(ctx, w, lines) {
+    if (!Array.isArray(lines) || !lines.length) return;
+    ctx.save();
+    ctx.font = '11px monospace';
+    const padX = 6;
+    const padY = 4;
+    const lineH = 14;
+    let maxW = 0;
+    for (const ln of lines) {
+      const tw = ctx.measureText ? ctx.measureText(ln.text).width : ln.text.length * 6.5;
+      if (tw > maxW) maxW = tw;
+    }
+    const boxW = Math.min(w - 8, Math.ceil(maxW) + padX * 2);
+    const boxH = lines.length * lineH + padY * 2 - 2;
+    ctx.fillStyle = 'rgba(7, 13, 24, 0.78)';
+    ctx.fillRect(4, 4, boxW, boxH);
+    ctx.strokeStyle = 'rgba(92, 162, 214, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(4, 4, boxW, boxH);
+    lines.forEach((ln, idx) => {
+      ctx.fillStyle = ln.color || '#d8f1ff';
+      ctx.fillText(ln.text, 4 + padX, 4 + padY + 10 + idx * lineH, boxW - padX * 2);
+    });
+    ctx.restore();
+  }
+
+  function drawSingleCameraOverlay(camKey, entry, label, isPrimary, hudLines) {
     const canvas = $(`x2-vision-overlay-${camKey}`);
     const img = $(`x2-img-${camKey}`);
     if (!canvas || !img) return;
@@ -151,65 +225,239 @@
     canvas.width = w;
     canvas.height = h;
     ctx.clearRect(0, 0, w, h);
-    if (!entry) return;
 
-    const srcW = (entry.size && entry.size[0]) || img.naturalWidth || 640;
-    const srcH = (entry.size && entry.size[1]) || img.naturalHeight || 480;
-    // Account for CSS object-fit: contain letterboxing
-    const scale = Math.min(w / srcW, h / srcH);
-    const offX = (w - srcW * scale) * 0.5;
-    const offY = (h - srcH * scale) * 0.5;
-    const mapX = (x) => offX + x * scale;
-    const mapY = (y) => offY + y * scale;
+    if (entry) {
+      const srcW = (entry.size && entry.size[0]) || img.naturalWidth || 640;
+      const srcH = (entry.size && entry.size[1]) || img.naturalHeight || 480;
+      // Account for CSS object-fit: contain letterboxing
+      const scale = Math.min(w / srcW, h / srcH);
+      const offX = (w - srcW * scale) * 0.5;
+      const offY = (h - srcH * scale) * 0.5;
+      const mapX = (x) => offX + x * scale;
+      const mapY = (y) => offY + y * scale;
 
-    if (Array.isArray(entry.bbox) && entry.bbox.length === 4) {
-      const [x1, y1, x2, y2] = entry.bbox;
-      ctx.strokeStyle = isPrimary ? '#3ce7d2' : '#ffbe3d';
-      ctx.lineWidth = isPrimary ? 2.5 : 2;
-      ctx.strokeRect(mapX(x1), mapY(y1), (x2 - x1) * scale, (y2 - y1) * scale);
+      if (Array.isArray(entry.bbox) && entry.bbox.length === 4) {
+        const [x1, y1, x2, y2] = entry.bbox;
+        ctx.strokeStyle = isPrimary ? '#3ce7d2' : '#ffbe3d';
+        ctx.lineWidth = isPrimary ? 2.0 : 1.5;
+        ctx.strokeRect(mapX(x1), mapY(y1), (x2 - x1) * scale, (y2 - y1) * scale);
+      }
+      if (Array.isArray(entry.box_3d_corners_px) && entry.box_3d_corners_px.length === 8) {
+        const pts = entry.box_3d_corners_px.map((p) => [mapX(Number(p[0])), mapY(Number(p[1]))]);
+        const drawEdges = (pairs, color, width) => {
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          ctx.beginPath();
+          for (const [i, j] of pairs) {
+            ctx.moveTo(pts[i][0], pts[i][1]);
+            ctx.lineTo(pts[j][0], pts[j][1]);
+          }
+          ctx.stroke();
+          ctx.restore();
+        };
+        // Bottom support face (amber), vertical pillars (cyan), top face (mint)
+        drawEdges([[0, 1], [1, 2], [2, 3], [3, 0]], '#ffbe3d', 2.0);
+        drawEdges([[0, 4], [1, 5], [2, 6], [3, 7]], 'rgba(60, 231, 210, 0.85)', 1.5);
+        drawEdges([[4, 5], [5, 6], [6, 7], [7, 4]], '#7ef0be', 2.0);
+      }
+      if (Array.isArray(entry.pixel) && entry.pixel.length === 2) {
+        const px = mapX(entry.pixel[0]);
+        const py = mapY(entry.pixel[1]);
+        ctx.fillStyle = '#ff5268';
+        ctx.beginPath();
+        ctx.arc(px, py, 4, 0, Math.PI * 2);
+        ctx.fill();
+        const boxW = Math.min(w - 4, label.length * 6.5 + 10);
+        const bx = Math.max(2, Math.min(w - boxW - 2, px - 4));
+        const by = Math.max(2, py - 20);
+        ctx.fillStyle = 'rgba(7, 13, 24, 0.82)';
+        ctx.fillRect(bx, by, boxW, 16);
+        ctx.fillStyle = isPrimary ? '#7ef0be' : '#ffd87a';
+        ctx.font = '11px monospace';
+        ctx.fillText(label, bx + 4, by + 12);
+      }
     }
-    if (Array.isArray(entry.pixel) && entry.pixel.length === 2) {
-      const px = mapX(entry.pixel[0]);
-      const py = mapY(entry.pixel[1]);
-      ctx.fillStyle = '#ff5268';
-      ctx.beginPath();
-      ctx.arc(px, py, 4, 0, Math.PI * 2);
-      ctx.fill();
-      const boxW = Math.min(w - 4, label.length * 6.5 + 10);
-      const bx = Math.max(2, Math.min(w - boxW - 2, px - 4));
-      const by = Math.max(2, py - 20);
-      ctx.fillStyle = 'rgba(7, 13, 24, 0.82)';
-      ctx.fillRect(bx, by, boxW, 16);
-      ctx.fillStyle = isPrimary ? '#7ef0be' : '#ffd87a';
-      ctx.font = '11px monospace';
-      ctx.fillText(label, bx + 4, by + 12);
+
+    if (Array.isArray(hudLines) && hudLines.length > 0) {
+      drawHudBanner(ctx, w, hudLines);
+    }
+  }
+
+  function buildHeadHudLines() {
+    const loc = hudState.headLoc;
+    const anc = hudState.anchor;
+    if (!loc && !anc) return [];
+    const lines = [];
+    const activeMods = loc?.arbitration?.active_modalities;
+    const srcLabel = Array.isArray(activeMods) && activeMods.length
+      ? activeMods.filter((m) => m !== 'plane').join('+') || loc.depth_source || 'head'
+      : (anc?.source || loc?.depth_source || 'head');
+    const stereoOffline = loc?.stereo_ready === false || anc?.stereo_ready === false;
+    const warnTxt = anc?.conflict_warning || loc?.conflict_warning || (stereoOffline ? 'stereo_offline' : null);
+    if (warnTxt) {
+      lines.push({ text: `SRC: ${srcLabel} | WARN: ${String(warnTxt).slice(0, 34)}`, color: '#ffb84d' });
+    } else {
+      lines.push({ text: `SRC: ${srcLabel}`, color: '#7ef0be' });
+    }
+    const tgt = anc?.target_base_m || loc?.point_base_m;
+    if (Array.isArray(tgt) && tgt.length === 3) {
+      lines.push({
+        text: `TGT: [${tgt.map((v) => Number(v).toFixed(2)).join(',')}]m`,
+        color: '#d8f1ff',
+      });
+    }
+    const ib = anc?.inferred_3d_box_m || loc?.inferred_3d_box_m || loc?.object_3d_space?.inferred_3d_box_m;
+    const gh = anc?.grasp_hints || loc?.grasp_hints || loc?.object_3d_space?.grasp_hints;
+    const supZ = anc?.support_surface_z_m ?? loc?.support_surface_z_m ?? loc?.object_3d_space?.support_surface_z_m;
+    if (ib && Array.isArray(ib.extents_xyz) && ib.extents_xyz.length === 3) {
+      const ex = ib.extents_xyz.map((v) => (Number(v) * 100.0).toFixed(1));
+      const zb = Array.isArray(gh?.side_grasp_z_band_m) && gh.side_grasp_z_band_m.length === 2
+        ? ` Z带[${Number(gh.side_grasp_z_band_m[0]).toFixed(3)}..${Number(gh.side_grasp_z_band_m[1]).toFixed(3)}]`
+        : '';
+      const supStr = typeof supZ === 'number' ? ` 面${Number(supZ).toFixed(3)}m` : '';
+      const badFit = gh?.width_fits_gripper_10cm === false || gh?.top_down_recommended === true;
+      lines.push({
+        text: `3D: ${ex[0]}×${ex[1]}×${ex[2]}cm${zb}${supStr}`,
+        color: badFit ? '#ffb84d' : '#7ef0be',
+      });
+    }
+    const delta = computeLiveTcpDeltaM();
+    if (delta) {
+      const distCm = Math.hypot(delta[0], delta[1], delta[2]) * 100.0;
+      lines.push({
+        text: `TCP->TGT: Δx${fmtSignedCm(delta[0])} Δy${fmtSignedCm(delta[1])} Δz${fmtSignedCm(delta[2])} (|Δ|=${distCm.toFixed(1)}cm)`,
+        color: distCm <= 5.0 ? '#7ef0be' : '#9ed4ff',
+      });
+    }
+    return lines;
+  }
+
+  function buildWristHudLines(camKey) {
+    const wm = hudState.wristMeasure;
+    if (!wm) return [];
+    const side = camKey === 'wrist_left_rgb' ? 'left' : camKey === 'wrist_right_rgb' ? 'right' : null;
+    if (!side) return [];
+    const matchesActive = wm.mode === 'active_self' && wm.active_arm === side;
+    const matchesObserver = wm.mode === 'observer_side' && wm.observer_arm === side;
+    if (!matchesActive && !matchesObserver) return [];
+
+    const lines = [];
+    const zCm = typeof wm.d405_surface_z_m === 'number' ? `${(wm.d405_surface_z_m * 100.0).toFixed(1)}cm` : '—';
+    const modeTag = wm.mode === 'active_self' ? 'ACTIVE_SELF' : 'OBSERVER';
+    lines.push({
+      text: `D405: ${zCm} · ${modeTag} (${wm.method || wm.error || 'n/a'})`,
+      color: wm.ok ? '#7ef0be' : '#ff7b8a',
+    });
+    if (matchesActive && typeof wm.forward_gap_mm === 'number') {
+      lines.push({
+        text: `GAP: fwd ${(wm.forward_gap_mm / 10).toFixed(1)}cm lat ${(wm.lateral_offset_mm / 10).toFixed(1)}cm z ${(wm.vertical_offset_mm / 10).toFixed(1)}cm`,
+        color: '#d8f1ff',
+      });
+    } else if (Array.isArray(wm.recommended_delta_base_m) && wm.recommended_delta_base_m.length === 3) {
+      const [dx, dy, dz] = wm.recommended_delta_base_m;
+      const dCm = Math.hypot(dx, dy, dz) * 100.0;
+      lines.push({
+        text: `Δ: ${fmtSignedCm(dx)} ${fmtSignedCm(dy)} ${fmtSignedCm(dz)} (|Δ|=${dCm.toFixed(1)}cm)`,
+        color: '#d8f1ff',
+      });
+    }
+    if (typeof wm.d405_tip_vs_fk_residual_mm === 'number') {
+      const rejected = Boolean(wm.rejected_candidates && wm.rejected_candidates.d405_same_frame_relative_depth);
+      lines.push({
+        text: rejected
+          ? `tip_err=${wm.d405_tip_vs_fk_residual_mm.toFixed(0)}mm REJECTED (using FK TCP)`
+          : `tip_err=${wm.d405_tip_vs_fk_residual_mm.toFixed(0)}mm OK`,
+        color: rejected ? '#ff6b7a' : '#7ef0be',
+      });
+    } else if (wm.too_close_for_d405) {
+      lines.push({ text: 'D405 <7cm 盲区 (建议闭爪或启副手)', color: '#ffb84d' });
+    }
+    return lines;
+  }
+
+  function computeLiveTcpDeltaM() {
+    const anc = hudState.anchor;
+    if (!anc) return null;
+    if (Array.isArray(anc.tcp_to_target_delta_m) && anc.tcp_to_target_delta_m.length === 3) {
+      return anc.tcp_to_target_delta_m.map(Number);
+    }
+    if (Array.isArray(anc.target_base_m) && anc.target_base_m.length === 3 && Array.isArray(anc.active_tcp_base_m) && anc.active_tcp_base_m.length === 3) {
+      return [
+        Number(anc.target_base_m[0]) - Number(anc.active_tcp_base_m[0]),
+        Number(anc.target_base_m[1]) - Number(anc.active_tcp_base_m[1]),
+        Number(anc.target_base_m[2]) - Number(anc.active_tcp_base_m[2]),
+      ];
+    }
+    return null;
+  }
+
+  function updateTcpTargetDeltaPanel() {
+    const el = $('agent-hand-tcp-delta');
+    if (!el) return;
+    const anc = hudState.anchor;
+    const delta = computeLiveTcpDeltaM();
+    if (!anc && !delta) {
+      el.textContent = '—';
+      return;
+    }
+    const src = anc?.source ? ` [${anc.source}]` : '';
+    let boxSuffix = '';
+    const ib = anc?.inferred_3d_box_m;
+    const gh = anc?.grasp_hints;
+    if (ib && Array.isArray(ib.extents_xyz) && ib.extents_xyz.length === 3) {
+      const ex = ib.extents_xyz.map((v) => (Number(v) * 100.0).toFixed(1));
+      let zTag = '';
+      if (Array.isArray(gh?.side_grasp_z_band_m) && gh.side_grasp_z_band_m.length === 2) {
+        const zlo = Number(gh.side_grasp_z_band_m[0]);
+        const zhi = Number(gh.side_grasp_z_band_m[1]);
+        zTag = ` · Z带[${zlo.toFixed(3)}..${zhi.toFixed(3)}]m`;
+        if (Array.isArray(anc?.active_tcp_base_m) && anc.active_tcp_base_m.length === 3) {
+          const tz = Number(anc.active_tcp_base_m[2]);
+          if (tz > zhi) zTag += ` (Z偏高+${((tz - zhi) * 100).toFixed(1)}cm)`;
+          else if (tz < zlo) zTag += ` (Z偏低${((tz - zlo) * 100).toFixed(1)}cm)`;
+          else zTag += ' (Z带内✓)';
+        }
+      }
+      boxSuffix = ` | 3D:${ex[0]}×${ex[1]}×${ex[2]}cm${zTag}`;
+    }
+    if (delta) {
+      const distCm = Math.hypot(delta[0], delta[1], delta[2]) * 100.0;
+      el.textContent = `ΔX ${fmtSignedCm(delta[0])} · ΔY ${fmtSignedCm(delta[1])} · ΔZ ${fmtSignedCm(delta[2])} · |Δ|=${distCm.toFixed(1)}cm${src}${boxSuffix}`;
+    } else if (Array.isArray(anc?.target_base_m)) {
+      el.textContent = `目标 [${anc.target_base_m.map((v) => Number(v).toFixed(3)).join(',')}]m${src}${boxSuffix}`;
+    }
+  }
+
+  function renderAllHudOverlays() {
+    const allCams = ['front_center', 'stereo_left', 'stereo_right', 'rgbd_rgb', 'wrist_left_rgb', 'wrist_right_rgb'];
+    const loc = hudState.headLoc;
+    const primaryCam = loc?.camera || 'rgbd_rgb';
+    const label = loc && Array.isArray(loc.point_base_m)
+      ? `${loc.target || 'target'} [${loc.point_base_m.join(',')}]`
+      : String(loc?.target || 'target');
+    const headLines = buildHeadHudLines();
+
+    for (const camKey of allCams) {
+      const isWrist = camKey === 'wrist_left_rgb' || camKey === 'wrist_right_rgb';
+      let entry = null;
+      if (!isWrist && loc) {
+        if (loc.overlays && typeof loc.overlays === 'object' && loc.overlays[camKey]) {
+          entry = loc.overlays[camKey];
+        } else if (camKey === primaryCam && (loc.pixel || loc.bbox)) {
+          entry = { pixel: loc.pixel, bbox: loc.bbox, size: loc.rgb_size || [640, 480] };
+        }
+      }
+      const hudLines = isWrist
+        ? buildWristHudLines(camKey)
+        : (camKey === 'rgbd_rgb' || camKey === 'front_center' ? headLines : []);
+      drawSingleCameraOverlay(camKey, entry, label, camKey === primaryCam, hudLines);
     }
   }
 
   function drawVisionOverlay(loc) {
-    const allCams = ['front_center', 'stereo_left', 'stereo_right', 'rgbd_rgb'];
-    for (const c of allCams) {
-      drawSingleCameraOverlay(c, null, '', false);
-    }
-    const label = Array.isArray(loc.point_base_m)
-      ? `${loc.target || 'target'} [${loc.point_base_m.join(',')}]`
-      : String(loc.target || 'target');
-    const primaryCam = loc.camera || 'front_center';
-
-    if (loc.overlays && typeof loc.overlays === 'object' && Object.keys(loc.overlays).length > 0) {
-      for (const [camKey, entry] of Object.entries(loc.overlays)) {
-        drawSingleCameraOverlay(camKey, entry, label, camKey === primaryCam);
-      }
-      return;
-    }
-    // Legacy single-camera fallback
-    const fallbackCam = allCams.includes(primaryCam) ? primaryCam : 'rgbd_rgb';
-    drawSingleCameraOverlay(
-      fallbackCam,
-      { pixel: loc.pixel, bbox: loc.bbox, size: loc.rgb_size || [640, 480] },
-      label,
-      true
-    );
+    hudState.headLoc = loc;
+    renderAllHudOverlays();
   }
 
   function updateManipulationPanel(op) {
@@ -275,44 +523,141 @@
     set('agent-loco-elapsed', op.elapsed_s != null ? `${op.elapsed_s}s` : st);
   }
 
-  function populateModelSelectors(models, defaultModelId, defaultThinking) {
+  function currentInteractionMode() {
+    return agentState?.interaction_mode || agentConfig?.interaction_mode || 'classic';
+  }
+
+  function renderDuplexTelemetry(ds, policy) {
+    const strip = $('agent-duplex-telemetry-strip');
+    const mode = currentInteractionMode();
+    const isDuplex = mode === 'video_duplex' || agentState?.active_route === 'video_duplex';
+    if (strip) strip.hidden = !isDuplex;
+
+    // Toggle quick controls and send button label
+    const profWrap = $('agent-chat-duplex-profile-wrap');
+    const watchWrap = $('agent-chat-duplex-watch-wrap');
+    if (profWrap) profWrap.hidden = !isDuplex;
+    if (watchWrap) watchWrap.hidden = !isDuplex;
+
+    const sendBtn = $('agent-send-btn');
+    const inp = $('agent-chat-input');
+    const duplexActive = agentState?.active_route === 'video_duplex' || ds?.ws_state === 'connected';
+    if (sendBtn) {
+      sendBtn.textContent = (isDuplex && duplexActive) ? '⚡ 实时纠偏 (Steer)' : (isDuplex ? '启动双工任务' : '发送');
+    }
+    if (inp) {
+      inp.placeholder = (isDuplex && duplexActive)
+        ? '任务执行中：输入即时文字纠偏（~20ms 抢占重规划），回车发送…'
+        : (isDuplex ? '输入具身操作目标，启动 4×4090 实时双工会话…' : '输入对话或操作指令，回车发送…');
+    }
+
+    const classicBtn = $('agent-route-classic-btn');
+    const duplexBtn = $('agent-route-duplex-btn');
+    if (classicBtn) classicBtn.classList.toggle('is-active', mode !== 'video_duplex');
+    if (duplexBtn) duplexBtn.classList.toggle('is-active', mode === 'video_duplex');
+
+    if (!ds) return;
+    const wsState = String(ds.ws_state || 'idle').toUpperCase();
+    const wsCls = wsState === 'CONNECTED' ? 'ok' : (wsState === 'ERROR' ? 'danger' : (wsState === 'CONNECTING' || wsState === 'RECONNECTING' ? 'warn' : ''));
+    setChip(
+      $('agent-duplex-ws-chip'),
+      `Duplex WS: ${wsState}${ds.last_error && wsState === 'ERROR' ? ` (${String(ds.last_error).slice(0, 36)})` : ''}`,
+      wsCls
+    );
+
+    const layoutLabel = (ds.frame_layout || policy?.frame_layout) === 'separate_3cam' ? '3路独立帧' : 'T型3图';
+    const prof = ds.resolution_profile || policy?.resolution_profile || 'default';
+    const resStr = prof === 'cruise' ? '384×288' : (prof === 'roi_hd' ? '640×480' : '512×384');
+    const fps = typeof ds.current_fps === 'number' ? ds.current_fps.toFixed(1) : '0.0';
+    const headTag = ds.head_camera === 'rgbd_rgb' ? 'HEAD-D' : 'HEAD-F';
+    setChip(
+      $('agent-duplex-stream-chip'),
+      `3图流: ${layoutLabel}(${headTag}) · ${resStr} · ${fps}Hz`,
+      'blue'
+    );
+
+    const m = ds.last_metrics || {};
+    const cacheTxt = typeof m.cache_hit_pct === 'number' ? `${m.cache_hit_pct.toFixed(1)}%` : '—';
+    const ttftTxt = typeof m.ttft_ms === 'number' ? `${Math.round(m.ttft_ms)}ms` : '—';
+    const warmTxt = typeof m.warm_ms === 'number' ? `${Math.round(m.warm_ms)}ms` : '—';
+    setChip(
+      $('agent-duplex-metrics-chip'),
+      `Epoch #${ds.epoch_id ?? 0} (${ds.epoch_frames_sent ?? 0}/${ds.epoch_frame_watermark ?? 50}帧) · Cache ${cacheTxt} · Warm ${warmTxt} · TTFT ${ttftTxt}`,
+      typeof m.cache_hit_pct === 'number' && m.cache_hit_pct >= 70 ? 'ok' : ''
+    );
+
+    const watchOn = ds.watch_while_acting ?? policy?.watch_while_acting ?? true;
+    const alertMsg = ds.last_watch_alert?.message || ds.last_watch_alert?.name || '';
+    setChip(
+      $('agent-duplex-watch-chip'),
+      alertMsg ? `Watch 预警: ${String(alertMsg).slice(0, 28)}` : `Watch 巡检: ${watchOn ? 'ON' : 'OFF'}`,
+      alertMsg ? 'warn' : (watchOn ? 'ok' : '')
+    );
+  }
+
+  function populateModelSelectors(models, defaultModelId, defaultThinking, interactionMode, defaultDuplexModelId) {
+    const mode = interactionMode || currentInteractionMode();
+    const isDuplex = mode === 'video_duplex';
     const chatModelSel = $('agent-chat-model');
     const cfgDefModelSel = $('agent-cfg-default-model');
+    const cfgDefDuplexSel = $('agent-cfg-default-duplex-model');
     const prevChat = chatModelSel?.value;
 
-    for (const sel of [chatModelSel, cfgDefModelSel]) {
-      if (!sel) continue;
+    const allModels = models || [];
+    const classicModels = allModels.filter((m) => m.provider !== 'video_duplex');
+    const duplexModels = allModels.filter((m) => m.provider === 'video_duplex');
+    const chatList = isDuplex ? duplexModels : classicModels;
+    const activeDefaultId = isDuplex ? defaultDuplexModelId : defaultModelId;
+
+    const fillSel = (sel, list, emptyText) => {
+      if (!sel) return;
       sel.replaceChildren();
-      if (!models || !models.length) {
+      if (!list.length) {
         const opt = d.createElement('option');
         opt.value = '';
-        opt.textContent = '（尚未配置模型，请前往「Agent 配置」）';
+        opt.textContent = emptyText;
         sel.append(opt);
-        continue;
+        return;
       }
-      for (const m of models) {
+      for (const m of list) {
         const opt = d.createElement('option');
         opt.value = m.id;
-        const keyBadge = m.has_api_key ? '' : ' [未设Key]';
+        const keyBadge = m.has_api_key ? '' : ' [未设Token/Key]';
         opt.textContent = `${m.name} (${m.model})${keyBadge}`;
         sel.append(opt);
       }
-    }
-    if (chatModelSel && models?.length) {
-      if (prevChat && models.some((m) => m.id === prevChat)) {
+    };
+
+    fillSel(
+      chatModelSel,
+      chatList,
+      isDuplex
+        ? '（尚未配置 4×4090 双工模型，请前往「Agent 配置」添加）'
+        : '（尚未配置传统模型，请前往「Agent 配置」）'
+    );
+    fillSel(cfgDefModelSel, classicModels, '（尚未配置传统模型）');
+    fillSel(cfgDefDuplexSel, duplexModels, '（尚未配置双工模型）');
+
+    if (chatModelSel && chatList.length) {
+      if (prevChat && chatList.some((m) => m.id === prevChat)) {
         chatModelSel.value = prevChat;
-      } else if (defaultModelId && models.some((m) => m.id === defaultModelId)) {
-        chatModelSel.value = defaultModelId;
+      } else if (activeDefaultId && chatList.some((m) => m.id === activeDefaultId)) {
+        chatModelSel.value = activeDefaultId;
       }
     }
-    if (cfgDefModelSel && defaultModelId && models?.some((m) => m.id === defaultModelId)) {
+    if (cfgDefModelSel && defaultModelId && classicModels.some((m) => m.id === defaultModelId)) {
       cfgDefModelSel.value = defaultModelId;
+    }
+    if (cfgDefDuplexSel && defaultDuplexModelId && duplexModels.some((m) => m.id === defaultDuplexModelId)) {
+      cfgDefDuplexSel.value = defaultDuplexModelId;
     }
 
     const chatThink = $('agent-chat-thinking');
     if (chatThink && !chatThink.dataset.userChanged) {
-      const selectedModel = (models || []).find((m) => m.id === chatModelSel?.value);
-      chatThink.value = selectedModel?.default_thinking_level || defaultThinking || 'low';
+      const selectedModel = chatList.find((m) => m.id === chatModelSel?.value);
+      chatThink.value = isDuplex
+        ? (agentConfig?.duplex_policy?.default_reasoning_effort || selectedModel?.default_thinking_level || 'off')
+        : (selectedModel?.default_thinking_level || defaultThinking || 'low');
     }
   }
 
@@ -402,7 +747,14 @@
       }
     }
 
-    populateModelSelectors(st.models || [], st.default_model_id, st.default_thinking_level);
+    populateModelSelectors(
+      st.models || [],
+      st.default_model_id,
+      st.default_thinking_level,
+      st.interaction_mode,
+      st.default_duplex_model_id
+    );
+    renderDuplexTelemetry(st.duplex_status, st.duplex_policy);
     renderSkillsTable(st.loaded_skills || []);
   }
 
@@ -432,7 +784,13 @@
 
   function renderConfigPage(cfg) {
     agentConfig = cfg;
-    populateModelSelectors(cfg.models || [], cfg.default_model_id, cfg.default_thinking_level);
+    populateModelSelectors(
+      cfg.models || [],
+      cfg.default_model_id,
+      cfg.default_thinking_level,
+      cfg.interaction_mode,
+      cfg.default_duplex_model_id
+    );
 
     const tbody = $('agent-cfg-models-body');
     if (tbody) {
@@ -444,7 +802,10 @@
         tbody.append(tr);
       }
       for (const m of models) {
-        const isDef = m.id === cfg.default_model_id;
+        const isDuplex = m.provider === 'video_duplex';
+        const isDef = isDuplex
+          ? (m.id === cfg.default_duplex_model_id)
+          : (m.id === cfg.default_model_id);
         const tr = d.createElement('tr');
         const keyInfo = m.has_api_key
           ? m.api_key_source === 'config'
@@ -453,9 +814,11 @@
           : '<span class="agent-chip warn">未配置 Key</span>';
         const providerCell = m.provider === 'amazon_bedrock'
           ? `<code>amazon_bedrock</code>${m.aws_region ? `<br><small style="color:#7e9bb5">${escHtml(m.aws_region)}</small>` : ''}`
-          : `<code>${escHtml(m.provider)}</code>`;
+          : isDuplex
+            ? `<span class="agent-chip blue">Video-Duplex WS</span>`
+            : `<code>${escHtml(m.provider)}</code>`;
         tr.innerHTML =
-          `<td><code>${escHtml(m.id)}</code>${isDef ? ' <span class="agent-chip ok">默认</span>' : ''}</td>` +
+          `<td><code>${escHtml(m.id)}</code>${isDef ? `<span class="agent-chip ok" style="margin-left:4px;">${isDuplex ? '默认双工' : '默认'}</span>` : ''}</td>` +
           `<td>${escHtml(m.name)}<br><small style="color:#7e9bb5">${escHtml(m.model)}</small></td>` +
           `<td>${providerCell}</td>` +
           `<td><code>${escHtml(m.default_thinking_level || 'low')}</code></td>` +
@@ -474,6 +837,7 @@
     const setChk = (id, v) => { const el = $(id); if (el) el.checked = Boolean(v); };
     setChk('agent-cfg-action-only', cfg.action_only_mode);
     setChk('agent-cfg-dryrun-default', cfg.dry_run_default);
+    setVal('agent-cfg-interaction-mode', cfg.interaction_mode || 'classic');
     setVal('agent-cfg-default-thinking', cfg.default_thinking_level || 'low');
     setVal('agent-cfg-judger-mode', cfg.judger_mode || 'fast_rule');
     setVal('agent-cfg-max-steps', String(cfg.max_steps_per_turn ?? 100));
@@ -485,8 +849,21 @@
     setVal('agent-cfg-vision-window', String(vc.history_window_frames ?? 2));
     setVal('agent-cfg-vision-maxw', String(vc.max_width ?? 640));
     setVal('agent-cfg-vision-cameras', (vc.cameras || ['front_center', 'stereo_left', 'stereo_right']).join(', '));
+    const dp = cfg.duplex_policy || {};
+    setVal('agent-cfg-duplex-layout', dp.frame_layout || 't_mosaic_3cam');
+    setVal('agent-cfg-duplex-profile', dp.resolution_profile || 'default');
+    setVal('agent-cfg-duplex-idle-fps', String(dp.idle_fps ?? 1.0));
+    setVal('agent-cfg-duplex-loco-fps', String(dp.locomotion_fps ?? 2.5));
+    setVal('agent-cfg-duplex-manip-fps', String(dp.manipulation_fps ?? 1.5));
+    setVal('agent-cfg-duplex-settle-ms', String(dp.settle_delay_ms ?? 100));
+    setVal('agent-cfg-duplex-backoff', String(dp.epoch_backoff_frames ?? 32));
+    setVal('agent-cfg-duplex-effort', dp.default_reasoning_effort || 'off');
+    setChk('agent-cfg-duplex-watch', dp.watch_while_acting !== false);
+    setVal('agent-chat-duplex-profile', dp.resolution_profile || 'default');
+    setChk('agent-chat-duplex-watch', dp.watch_while_acting !== false);
     setVal('agent-cfg-system-prompt', cfg.system_prompt || '');
     setVal('agent-cfg-safety-keywords', (cfg.safety_keywords || []).join(', '));
+    renderDuplexTelemetry(agentState?.duplex_status, dp);
   }
 
   function bedrockBaseUrlForRegion(region) {
@@ -510,6 +887,7 @@
   function syncProviderFormUI(autoFillBaseUrl = false, defaultEmptyRegion = false) {
     const provider = $('agent-m-provider')?.value || 'openai_compat';
     const regionWrap = $('agent-m-aws-region-wrap');
+    const duplexWrap = $('agent-m-duplex-wrap');
     const regionInput = $('agent-m-aws-region');
     const baseInput = $('agent-m-base-url');
     const baseLabel = $('agent-m-base-url-label');
@@ -517,10 +895,26 @@
     const keyInput = $('agent-m-api-key');
     const envInput = $('agent-m-api-key-env');
     const isBedrock = provider === 'amazon_bedrock';
+    const isDuplex = provider === 'video_duplex';
 
     if (regionWrap) regionWrap.hidden = !isBedrock;
+    if (duplexWrap) duplexWrap.hidden = !isDuplex;
 
-    if (isBedrock) {
+    if (isDuplex) {
+      if (autoFillBaseUrl && baseInput && isDefaultOrAutoBaseUrl(baseInput.value)) {
+        baseInput.value = 'ws://192.168.3.239:31234/v1/video-agent/session';
+      }
+      if (autoFillBaseUrl && modelInput && !modelInput.value.trim()) {
+        modelInput.value = 'Qwen/Qwen4-35B-A3B-FP8';
+      }
+      if (baseLabel) {
+        baseLabel.innerHTML = '双工 WebSocket 地址（局域网 <code>ws://192.168.3.239:31234/v1/video-agent/session</code> 或公网映射地址）';
+      }
+      if (baseInput) baseInput.placeholder = 'ws://192.168.3.239:31234/v1/video-agent/session';
+      if (modelInput) modelInput.placeholder = 'Qwen/Qwen4-35B-A3B-FP8';
+      if (keyInput) keyInput.placeholder = 'Gateway Bearer Token（0600 落盘，不回显）';
+      if (envInput) envInput.placeholder = '留空默认读 GATEWAY_BEARER_TOKEN';
+    } else if (isBedrock) {
       if (defaultEmptyRegion && regionInput && !regionInput.value.trim()) {
         regionInput.value = inferBedrockRegionFromUrl(baseInput?.value) || 'us-east-1';
       }
@@ -575,6 +969,11 @@
     setVal('agent-m-temp', String(m.temperature ?? 0.1));
     const vis = $('agent-m-vision');
     if (vis) vis.checked = m.supports_vision !== false;
+    const ep = m.duplex_endpoint || {};
+    setVal('agent-m-duplex-robot-id', ep.robot_id || 'x2-01');
+    setVal('agent-m-duplex-healthz', ep.healthz_url || '');
+    const evictEl = $('agent-m-duplex-evict');
+    if (evictEl) evictEl.checked = ep.evict_previous !== false;
     syncProviderFormUI(false);
     const msg = $('agent-cfg-status');
     if (msg) msg.textContent = m.id ? `正在编辑模型 ${m.id}（API Key 留空将保留已保存密钥）` : '正在新建模型配置';
@@ -668,6 +1067,14 @@
 
     on('tool_call_start', (data) => upsertToolCard(data, false));
     on('tool_call_result', (data) => upsertToolCard(data, true));
+    on('localization_anchor', (data) => {
+      hudState.anchor = { ...(hudState.anchor || {}), ...data };
+      if (data.tool === 'x2_wrist_measure_gap') {
+        hudState.wristMeasure = { ...(hudState.wristMeasure || {}), ...data, ok: true };
+      }
+      renderAllHudOverlays();
+      updateTcpTargetDeltaPanel();
+    });
     on('manipulation_op', (data) => updateManipulationPanel(data));
     on('locomotion_op', (data) => updateLocomotionPanel(data));
     on('turn_status', (ts) => renderTurnStatus(ts));
@@ -690,6 +1097,47 @@
       void refreshAgentStateOnly();
     });
     on('config_updated', (cfg) => renderConfigPage(cfg));
+    on('mode_changed', (data) => {
+      if (agentState) agentState.interaction_mode = data.interaction_mode;
+      if (agentConfig) agentConfig.interaction_mode = data.interaction_mode;
+      appendChatCard(
+        'system',
+        [{ text: '运行模式切换', cls: 'blue' }],
+        `已切换至 ${data.interaction_mode === 'video_duplex' ? '⚡ 实时双工模式 (Video-Duplex)' : '传统回合模式 (Classic)'}`
+      );
+      void refreshAgent();
+    });
+    on('duplex_status', (ds) => {
+      if (agentState) agentState.duplex_status = ds;
+      renderDuplexTelemetry(ds, agentState?.duplex_policy || agentConfig?.duplex_policy);
+    });
+    on('duplex_metrics', (data) => {
+      if (agentState?.duplex_status && data?.metrics) {
+        agentState.duplex_status.last_metrics = data.metrics;
+        renderDuplexTelemetry(agentState.duplex_status, agentState?.duplex_policy);
+      }
+    });
+    on('watch_alert', (data) => {
+      appendChatCard(
+        'warn-banner',
+        [{ text: `⚠ Watch 巡检 (${data.action || 'advisory'})`, cls: 'warn' }],
+        `${data.name ? `[${data.name}] ` : ''}${data.message || '检测到过程风险'}`
+      );
+    });
+    on('epoch_rolled', (data) => {
+      appendChatCard(
+        'system',
+        [{ text: `Epoch ${data.old_epoch_id} → ${data.new_epoch_id}`, cls: 'blue' }],
+        `双工上下文自动摘要压缩（清理 ${data.cleaned_frames ?? 0} 帧）：${data.summary || ''}`
+      );
+    });
+    on('duplex_error', (data) => {
+      appendChatCard(
+        'error',
+        [{ text: `双工错误 ${data.code || ''}`, cls: data.recoverable ? 'warn' : 'danger' }],
+        String(data.message || 'duplex_error')
+      );
+    });
     on('agent_log', (entry) => {
       if ($('agent-log-autorefresh')?.checked !== false) {
         ingestLogEntries([entry], null, null);
@@ -1287,17 +1735,99 @@
     const dryChk = $('agent-dryrun-toggle');
     const modelSel = $('agent-chat-model');
     const thinkSel = $('agent-chat-thinking');
+    const mode = currentInteractionMode();
+    const isDuplex = mode === 'video_duplex';
+    const duplexActive = agentState?.active_route === 'video_duplex';
+
+    if (isDuplex && duplexActive) {
+      try {
+        await agentFetch('/v1/agent/steer', {
+          method: 'POST',
+          body: JSON.stringify({
+            text,
+            preempt: true,
+            reasoning_effort: thinkSel?.value || null,
+          }),
+        });
+      } catch (e) {
+        appendChatCard('error', [{ text: '双工纠偏失败', cls: 'danger' }], e.message);
+      }
+      return;
+    }
 
     const payload = {
       text,
       dry_run: Boolean(dryChk?.checked),
       model_id: modelSel?.value || null,
-      thinking_level: thinkSel?.value || 'low',
+      thinking_level: thinkSel?.value || (isDuplex ? 'off' : 'low'),
+      resolution_profile: isDuplex ? ($('agent-chat-duplex-profile')?.value || 'default') : null,
+      watch_while_acting: isDuplex ? Boolean($('agent-chat-duplex-watch')?.checked) : null,
     };
     try {
       await agentFetch('/v1/agent/chat', { method: 'POST', body: JSON.stringify(payload) });
     } catch (e) {
       appendChatCard('error', [{ text: '发送失败', cls: 'danger' }], e.message);
+    }
+  }
+
+  async function switchInteractionMode(targetMode) {
+    if (!targetMode || targetMode === currentInteractionMode()) return;
+    const postMode = async (forcePreempt) => {
+      const resp = await root.fetch('/v1/agent/mode', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          interaction_mode: targetMode,
+          force_preempt: Boolean(forcePreempt),
+        }),
+      });
+      let data = {};
+      try { data = await resp.json(); } catch (_) {}
+      return { ok: resp.ok, status: resp.status, data };
+    };
+    try {
+      let res = await postMode(false);
+      if (res.status === 409 && res.data?.code === 'ACTIVE_TASK_RUNNING') {
+        const confirmed = typeof root.confirm === 'function'
+          ? root.confirm('当前有任务正在执行，切换运行模式将立即触发安全急停并中止在途任务，是否继续？')
+          : false;
+        if (!confirmed) return;
+        res = await postMode(true);
+      }
+      if (!res.ok) {
+        appendChatCard('error', [{ text: '切换模式失败', cls: 'danger' }], res.data?.message || res.data?.error || `HTTP ${res.status}`);
+        return;
+      }
+      if (res.data?.config) renderConfigPage(res.data.config);
+      void refreshAgentStateOnly();
+    } catch (e) {
+      appendChatCard('error', [{ text: '切换模式失败', cls: 'danger' }], e.message);
+    }
+  }
+
+  async function probeDuplexHealthz() {
+    const chip = $('agent-duplex-gw-chip');
+    setChip(chip, '4090 后端: 探测中…', 'blue');
+    try {
+      const mid = $('agent-chat-model')?.value || '';
+      const q = mid ? `?model_id=${encodeURIComponent(mid)}` : '';
+      const res = await agentFetch(`/v1/agent/duplex/healthz${q}`);
+      const h = res.healthz || {};
+      const gpus = Array.isArray(h.gpus) ? h.gpus.length : 0;
+      const st = h.status || (res.ok ? 'ok' : 'unhealthy');
+      setChip(chip, `4090 后端: ${String(st).toUpperCase()} (${gpus}×GPU)`, res.ok ? 'ok' : 'warn');
+    } catch (e) {
+      setChip(chip, `4090 后端: FAIL (${String(e.message).slice(0, 28)})`, 'danger');
+    }
+  }
+
+  function openDuplexFramePreview() {
+    const prof = $('agent-chat-duplex-profile')?.value || agentConfig?.duplex_policy?.resolution_profile || 'default';
+    const head = agentState?.duplex_status?.head_camera || 'front_center';
+    const url = `/v1/x2/vision/duplex_frame.jpg?profile=${encodeURIComponent(prof)}&layout=t_mosaic_3cam&head=${encodeURIComponent(head)}&t=${Date.now()}`;
+    if (typeof root.open === 'function') {
+      root.open(url, '_blank', 'noopener');
     }
   }
 
@@ -1437,6 +1967,10 @@
     $('agent-open-config-btn')?.addEventListener('click', () => {
       d.querySelector('.console-tab[data-tab-target="agent-config"]')?.click();
     });
+    $('agent-route-classic-btn')?.addEventListener('click', () => void switchInteractionMode('classic'));
+    $('agent-route-duplex-btn')?.addEventListener('click', () => void switchInteractionMode('video_duplex'));
+    $('agent-duplex-healthz-btn')?.addEventListener('click', () => void probeDuplexHealthz());
+    $('agent-duplex-preview-btn')?.addEventListener('click', () => openDuplexFramePreview());
 
     $('agent-dryrun-toggle')?.addEventListener('change', (e) => {
       e.target.dataset.userTouched = '1';
@@ -1510,13 +2044,20 @@
         provider,
         aws_region,
         base_url,
-        model,
+        model: model || (provider === 'video_duplex' ? 'Qwen/Qwen4-35B-A3B-FP8' : ''),
         api_key: $('agent-m-api-key')?.value.trim() || null,
         api_key_env: $('agent-m-api-key-env')?.value.trim() || null,
-        default_thinking_level: $('agent-m-thinking')?.value || 'low',
+        default_thinking_level: $('agent-m-thinking')?.value || (provider === 'video_duplex' ? 'off' : 'low'),
         max_output_tokens: Number($('agent-m-max-tokens')?.value || 512),
         temperature: Number($('agent-m-temp')?.value || 0.1),
-        supports_vision: Boolean($('agent-m-vision')?.checked),
+        supports_vision: provider === 'video_duplex' ? true : Boolean($('agent-m-vision')?.checked),
+        duplex_endpoint: provider === 'video_duplex'
+          ? {
+              robot_id: $('agent-m-duplex-robot-id')?.value.trim() || 'x2-01',
+              evict_previous: Boolean($('agent-m-duplex-evict')?.checked),
+              healthz_url: $('agent-m-duplex-healthz')?.value.trim() || null,
+            }
+          : null,
       };
       try {
         const cfg = await agentFetch('/v1/agent/config', {
@@ -1560,12 +2101,16 @@
         if (m) fillModelEditor(m);
       } else if (act === 'default') {
         try {
+          const m = (agentConfig?.models || []).find((x) => x.id === id);
+          const payload = m?.provider === 'video_duplex'
+            ? { default_duplex_model_id: id }
+            : { default_model_id: id };
           const cfg = await agentFetch('/v1/agent/config', {
             method: 'POST',
-            body: JSON.stringify({ default_model_id: id }),
+            body: JSON.stringify(payload),
           });
           renderConfigPage(cfg);
-          if (status) status.textContent = `✓ 已将 ${id} 设为默认模型`;
+          if (status) status.textContent = `✓ 已将 ${id} 设为${m?.provider === 'video_duplex' ? '默认双工' : '默认传统'}模型`;
         } catch (e) {
           if (status) status.textContent = `✗ 设置失败: ${e.message}`;
         }
@@ -1608,7 +2153,9 @@
       const body = {
         action_only_mode: Boolean($('agent-cfg-action-only')?.checked),
         dry_run_default: Boolean($('agent-cfg-dryrun-default')?.checked),
+        interaction_mode: $('agent-cfg-interaction-mode')?.value || 'classic',
         default_model_id: $('agent-cfg-default-model')?.value || '',
+        default_duplex_model_id: $('agent-cfg-default-duplex-model')?.value || '',
         default_thinking_level: $('agent-cfg-default-thinking')?.value || 'low',
         judger_mode: $('agent-cfg-judger-mode')?.value || 'fast_rule',
         max_steps_per_turn: Number($('agent-cfg-max-steps')?.value || 100),
@@ -1620,6 +2167,18 @@
           history_window_frames: Number($('agent-cfg-vision-window')?.value || 2),
           max_width: Number($('agent-cfg-vision-maxw')?.value || 640),
           coord_grid_overlay: Boolean($('agent-cfg-vision-grid')?.checked),
+        },
+        duplex_policy: {
+          frame_layout: $('agent-cfg-duplex-layout')?.value || 't_mosaic_3cam',
+          resolution_profile: $('agent-cfg-duplex-profile')?.value || 'default',
+          idle_fps: Number($('agent-cfg-duplex-idle-fps')?.value || 1.0),
+          locomotion_fps: Number($('agent-cfg-duplex-loco-fps')?.value || 2.5),
+          manipulation_fps: Number($('agent-cfg-duplex-manip-fps')?.value || 1.5),
+          settle_delay_ms: Number($('agent-cfg-duplex-settle-ms')?.value || 100),
+          epoch_backoff_frames: Number($('agent-cfg-duplex-backoff')?.value || 32),
+          watch_while_acting: Boolean($('agent-cfg-duplex-watch')?.checked),
+          default_reasoning_effort: $('agent-cfg-duplex-effort')?.value || 'off',
+          ping_interval_secs: 10,
         },
         system_prompt: $('agent-cfg-system-prompt')?.value || '',
         safety_keywords: kws,
